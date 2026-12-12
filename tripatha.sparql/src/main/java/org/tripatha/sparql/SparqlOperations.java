@@ -1,0 +1,84 @@
+/*
+ * Copyright 2026 David Greco
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.tripatha.sparql;
+
+import java.io.IOException;
+
+import org.eclipse.rdf4j.query.Operation;
+import org.eclipse.rdf4j.query.Query;
+import org.eclipse.rdf4j.query.QueryLanguage;
+import org.eclipse.rdf4j.query.Update;
+import org.eclipse.rdf4j.query.impl.SimpleDataset;
+import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.springframework.stereotype.Service;
+import org.tripatha.rdftriplestore.RdfCloudTripleStoreConnection;
+import org.tripatha.store.trace.StoreTrace;
+
+/** Owns each connection through evaluation, including streaming the last result. */
+@Service
+final class SparqlOperations {
+    private final SailRepository repository;
+
+    SparqlOperations(final SailRepository repository) {
+        this.repository = repository;
+    }
+
+    void query(final String text, final SparqlRequest request, final SparqlResults results) throws IOException {
+        try (SailRepositoryConnection conn = repository.getConnection()) {
+            configureConnection(conn, request, false);
+            final Query query = conn.prepareQuery(QueryLanguage.SPARQL, text);
+            configureOperation(query, request);
+            results.write(query);
+        }
+    }
+
+    void update(final String text, final SparqlRequest request) {
+        try (SailRepositoryConnection conn = repository.getConnection()) {
+            configureConnection(conn, request, true);
+            final Update update = conn.prepareUpdate(QueryLanguage.SPARQL, text);
+            configureOperation(update, request);
+            update.execute();
+        }
+    }
+
+    private static void configureConnection(final SailRepositoryConnection conn, final SparqlRequest request,
+            final boolean write) {
+        if (!(conn.getSailConnection() instanceof RdfCloudTripleStoreConnection<?> tripatha)) {
+            throw new IllegalStateException("Not a Tripatha repository");
+        }
+        final var conf = tripatha.getConf();
+        conf.setAuths(request.authorizations().toArray(String[]::new));
+        if (request.visibility() != null) {
+            conf.setCv(request.visibility());
+        }
+        StoreTrace.note("settings", () -> "authorizations "
+                + (request.authorizations().isEmpty() ? "none" : String.join(",", request.authorizations()))
+                + (write && conf.getCv() != null ? ", writes labelled " + conf.getCv() : ""));
+    }
+
+    private static void configureOperation(final Operation operation, final SparqlRequest request) {
+        if (request.timeoutSeconds() > 0) {
+            operation.setMaxExecutionTime(request.timeoutSeconds());
+        }
+        if (!request.defaultGraphs().isEmpty() || !request.namedGraphs().isEmpty()) {
+            final SimpleDataset dataset = new SimpleDataset();
+            request.defaultGraphs().forEach(dataset::addDefaultGraph);
+            request.namedGraphs().forEach(dataset::addNamedGraph);
+            operation.setDataset(dataset);
+        }
+    }
+}

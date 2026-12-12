@@ -229,6 +229,11 @@ public class RyaStatement {
         return new RyaStatementBuilder();
     }
 
+    /**
+     * Edits the supplied statement in place. Each setter takes effect immediately and
+     * {@link RyaStatementBuilder#build()} returns the same instance. Use {@link #builder()}
+     * when constructing an independent statement.
+     */
     public static RyaStatementBuilder builder(final RyaStatement ryaStatement) {
         return new RyaStatementBuilder(ryaStatement);
     }

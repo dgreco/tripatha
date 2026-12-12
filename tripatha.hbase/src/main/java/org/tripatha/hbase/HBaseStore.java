@@ -1006,13 +1006,20 @@ public final class HBaseStore implements Store {
             }
         }
 
+        private static final String COMPACTION_HOLD = "tripatha.compaction.hold";
+
         @Override
         public void setCompactionsHeld(final String table, final boolean held) {
             try (Admin admin = connection.getAdmin()) {
                 final TableName name = name(table);
                 final org.apache.hadoop.hbase.client.TableDescriptor current = admin.getDescriptor(name);
-                if (current.isCompactionEnabled() == held) {
-                    admin.modifyTable(TableDescriptorBuilder.newBuilder(current).setCompactionEnabled(!held).build());
+                final boolean ours = "true".equals(current.getValue(COMPACTION_HOLD));
+                if (held && !ours && current.isCompactionEnabled()) {
+                    admin.modifyTable(TableDescriptorBuilder.newBuilder(current)
+                            .setValue(COMPACTION_HOLD, "true").setCompactionEnabled(false).build());
+                } else if (!held && ours) {
+                    admin.modifyTable(TableDescriptorBuilder.newBuilder(current)
+                            .removeValue(COMPACTION_HOLD).setCompactionEnabled(true).build());
                 }
             } catch (final IOException e) {
                 throw new RyaDAOException(e);
@@ -1022,7 +1029,7 @@ public final class HBaseStore implements Store {
         @Override
         public boolean isCompactionsHeld(final String table) {
             try (Admin admin = connection.getAdmin()) {
-                return !admin.getDescriptor(name(table)).isCompactionEnabled();
+                return "true".equals(admin.getDescriptor(name(table)).getValue(COMPACTION_HOLD));
             } catch (final IOException e) {
                 throw new RyaDAOException(e);
             }
@@ -1031,12 +1038,23 @@ public final class HBaseStore implements Store {
         @Override
         public void compact(final String table, final boolean wait) {
             try (Admin admin = connection.getAdmin()) {
-                admin.majorCompact(name(table));
+                final TableName name = name(table);
+                if (!admin.getDescriptor(name).isCompactionEnabled()) {
+                    throw new RyaDAOException("Compactions are disabled for " + table);
+                }
+                admin.majorCompact(name);
                 if (wait) {
-                    final long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MINUTES.toNanos(10);
-                    while (admin.getCompactionState(name(table)) != org.apache.hadoop.hbase.client.CompactionState.NONE
-                            && System.nanoTime() < deadline) {
+                    // HBase queues the request. An immediate NONE can precede its start, and an
+                    // empty table or a fast compaction may never be observed as active.
+                    final long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(10);
+                    int idle = 0;
+                    while (idle < 4) {
+                        if (System.nanoTime() >= deadline) {
+                            throw new RyaDAOException("Timed out waiting for major compaction of " + table);
+                        }
                         Thread.sleep(250);
+                        idle = admin.getCompactionState(name) == org.apache.hadoop.hbase.client.CompactionState.NONE
+                                ? idle + 1 : 0;
                     }
                 }
             } catch (final InterruptedException e) {

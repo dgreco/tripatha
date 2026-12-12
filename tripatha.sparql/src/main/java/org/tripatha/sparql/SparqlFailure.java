@@ -1,0 +1,60 @@
+/*
+ * Copyright 2026 David Greco
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.tripatha.sparql;
+
+import org.eclipse.rdf4j.query.MalformedQueryException;
+import org.eclipse.rdf4j.query.QueryInterruptedException;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.HttpStatusCode;
+import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.web.ErrorResponse;
+import org.tripatha.api.resolver.UnsupportedValueException;
+
+/** One interpretation of a failure for the HTTP response and the end of a trace. */
+record SparqlFailure(HttpStatusCode status, String message, HttpHeaders headers, String traceStatus) {
+    private SparqlFailure(final HttpStatus status, final String message) {
+        this(status, message, HttpHeaders.EMPTY, "error");
+    }
+
+    static SparqlFailure classify(final Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            switch (cause) {
+                case QueryInterruptedException interrupted -> {
+                    return new SparqlFailure(HttpStatus.SERVICE_UNAVAILABLE, "Query timed out: " + interrupted.getMessage(),
+                            HttpHeaders.EMPTY, "timeout");
+                }
+                case SparqlRequestException refused -> {
+                    return new SparqlFailure(refused.getStatus(), refused.getMessage());
+                }
+                case MalformedQueryException malformed -> {
+                    return new SparqlFailure(HttpStatus.BAD_REQUEST, "Malformed query: " + malformed.getMessage());
+                }
+                case UnsupportedValueException unsupported -> {
+                    return new SparqlFailure(HttpStatus.BAD_REQUEST, unsupported.getMessage());
+                }
+                case HttpMessageNotReadableException unreadable -> {
+                    return new SparqlFailure(HttpStatus.BAD_REQUEST, "Missing or unreadable request body");
+                }
+                case ErrorResponse mvc -> {
+                    return new SparqlFailure(mvc.getStatusCode(), mvc.getBody().getDetail(), mvc.getHeaders(), "error");
+                }
+                default -> { /* RDF4J can wrap a store or query exception. */ }
+            }
+        }
+        return new SparqlFailure(HttpStatus.INTERNAL_SERVER_ERROR, "Request failed");
+    }
+}

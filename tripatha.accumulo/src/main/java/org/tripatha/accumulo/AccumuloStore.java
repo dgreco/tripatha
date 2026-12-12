@@ -707,6 +707,8 @@ public final class AccumuloStore implements Store {
 
         private static final String MAJC_RATIO = "table.compaction.major.ratio";
         private static final String HELD_MAJC_RATIO = "100";
+        private static final String SAVED_RATIO = "table.custom.tripatha.previous.major.ratio";
+        private static final String INHERITED = "inherited";
         private static final String FILE_COMPRESS = "table.file.compress.type";
 
         @Override
@@ -722,11 +724,25 @@ public final class AccumuloStore implements Store {
         @Override
         public void setCompactionsHeld(final String table, final boolean held) {
             try {
-                if (held) {
-                    client.tableOperations().setProperty(table, MAJC_RATIO, HELD_MAJC_RATIO);
-                } else {
-                    client.tableOperations().removeProperty(table, MAJC_RATIO);
-                }
+                // A single table-property update survives retries, restarts and a later loader process.
+                // Save the explicit override only, so an inherited setting stays inherited.
+                client.tableOperations().modifyProperties(table, properties -> {
+                    if (held) {
+                        if (!properties.containsKey(SAVED_RATIO)) {
+                            properties.put(SAVED_RATIO, properties.getOrDefault(MAJC_RATIO, INHERITED));
+                            properties.put(MAJC_RATIO, HELD_MAJC_RATIO);
+                        }
+                    } else {
+                        final String previous = properties.remove(SAVED_RATIO);
+                        if (previous != null && HELD_MAJC_RATIO.equals(properties.get(MAJC_RATIO))) {
+                            if (INHERITED.equals(previous)) {
+                                properties.remove(MAJC_RATIO);
+                            } else {
+                                properties.put(MAJC_RATIO, previous);
+                            }
+                        }
+                    }
+                });
             } catch (final AccumuloException | AccumuloSecurityException e) {
                 throw new RyaDAOException(e);
             }
@@ -735,10 +751,9 @@ public final class AccumuloStore implements Store {
         @Override
         public boolean isCompactionsHeld(final String table) {
             try {
-                final String v = client.tableOperations().getConfiguration(table).get(MAJC_RATIO);
-                return v != null && Double.parseDouble(v) >= 50.0;
-            } catch (final AccumuloException | TableNotFoundException | NumberFormatException e) {
-                return false;
+                return client.tableOperations().getTableProperties(table).containsKey(SAVED_RATIO);
+            } catch (final AccumuloException | TableNotFoundException e) {
+                throw new RyaDAOException(e);
             }
         }
 

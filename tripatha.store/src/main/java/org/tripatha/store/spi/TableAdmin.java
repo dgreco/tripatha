@@ -69,23 +69,26 @@ public interface TableAdmin {
 
     /**
      * Holds or releases automatic major compactions on {@code table} (ARCH.md 20.6.7, O33):
-     * Accumulo raises {@code table.compaction.major.ratio} to 100 (or removes the override),
-     * HBase toggles {@code setCompactionEnabled(!held)}, RocksDB is a no-op.
+     * Accumulo saves and restores the previous table override,
+     * HBase re-enables compaction only if Tripatha disabled it. RocksDB ignores holds.
      */
     default void setCompactionsHeld(final String table, final boolean held) {
     }
 
-    /** Whether automatic major compactions are currently held on {@code table}. */
+    /** Whether Tripatha owns a hold to release on {@code table}. */
     default boolean isCompactionsHeld(final String table) {
         return false;
     }
 
-    /** Triggers a full compaction of {@code table}; waits for completion when {@code wait} is true. */
+    /**
+     * Requests a full compaction of {@code table}. With {@code wait}, Accumulo waits for completion
+     * and HBase waits for sustained table idleness. HBase cannot confirm an individual request.
+     */
     default void compact(final String table, final boolean wait) {
     }
 
     /**
-     * Sets the on-disk file compression codec for {@code table} (ARCH.md 20.8, O34): e.g.
+     * Sets the on-disk file compression codec for {@code table} (ARCH.md 20.6.11, O34): e.g.
      * {@code gz} (Accumulo default), {@code snappy}, {@code zstd}, {@code none}. A no-op where
      * the backend fixes its own codec (RocksDB).
      */

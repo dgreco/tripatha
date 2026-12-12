@@ -615,4 +615,26 @@ public class InferenceEngineIT extends RyaSailITBase {
         Assertions.assertTrue(inferenceEngine.isReflexiveProperty(knows));
         Assertions.assertTrue(inferenceEngine.isReflexiveProperty(sameAge));
     }
+
+    @Test
+    void failedRefreshKeepsTheWholePreviousOntology() throws Exception {
+        final IRI child = VF.createIRI("urn:child");
+        final IRI parent = VF.createIRI("urn:parent");
+        final IRI invalid = org.eclipse.rdf4j.model.vocabulary.OWL.INVERSEOF;
+        conn.add(child, org.eclipse.rdf4j.model.vocabulary.RDFS.SUBCLASSOF, parent);
+        inferenceEngine.refreshGraph();
+        final InferenceEngine pinned = inferenceEngine.snapshot();
+        final ValueGraph original = pinned.getSubClassOfGraph();
+        Assertions.assertThrows(IllegalStateException.class, () -> original.addEdge(parent, child));
+        conn.clear();
+        // An inverse property must be an IRI. This fails after both graphs have been read.
+        conn.add(child, invalid, VF.createLiteral("invalid"));
+        Assertions.assertThrows(RuntimeException.class, inferenceEngine::refreshGraph);
+        Assertions.assertSame(original, inferenceEngine.getSubClassOfGraph());
+        Assertions.assertTrue(inferenceEngine.getSuperClasses(child).contains(parent));
+        conn.clear();
+        inferenceEngine.refreshGraph();
+        Assertions.assertTrue(inferenceEngine.getSuperClasses(child).isEmpty());
+        Assertions.assertTrue(pinned.getSuperClasses(child).contains(parent));
+    }
 }

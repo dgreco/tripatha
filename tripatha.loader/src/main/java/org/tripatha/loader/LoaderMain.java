@@ -142,8 +142,9 @@ public final class LoaderMain {
                 compacted++;
             }
         }
-        out.println("Released held compactions and " + (wait ? "compacted " : "queued compaction on ")
-                + compacted + " tables (" + o.tablePrefix() + "*).");
+        final String result = !wait ? "queued compaction on "
+                : o.backend().equals("hbase") ? "requested compaction and observed idle state on " : "compacted ";
+        out.println("Released Tripatha holds and " + result + compacted + " tables (" + o.tablePrefix() + "*).");
     }
 
     private static int load(final Store store, final LoaderOptions o, final PrintStream out) throws Exception {

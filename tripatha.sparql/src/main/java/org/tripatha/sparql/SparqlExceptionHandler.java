@@ -19,9 +19,6 @@ package org.tripatha.sparql;
  * under the License.
  */
 
-import org.tripatha.api.resolver.UnsupportedValueException;
-import org.eclipse.rdf4j.query.MalformedQueryException;
-import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
@@ -30,39 +27,26 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 
+import jakarta.servlet.http.HttpServletResponse;
+
 /** Turns failures into plain-text error responses with the right status. */
 @RestControllerAdvice
 public class SparqlExceptionHandler {
     private static final Logger log = LoggerFactory.getLogger(SparqlExceptionHandler.class);
 
-    @ExceptionHandler(SparqlRequestException.class)
-    ResponseEntity<String> refused(final SparqlRequestException e) {
-        return text(e.getStatus(), e.getMessage());
-    }
-
-    @ExceptionHandler(MalformedQueryException.class)
-    ResponseEntity<String> malformed(final MalformedQueryException e) {
-        return text(HttpStatus.BAD_REQUEST, "Malformed query: " + e.getMessage());
-    }
-
-    @ExceptionHandler(QueryInterruptedException.class)
-    ResponseEntity<String> timedOut(final QueryInterruptedException e) {
-        return text(HttpStatus.SERVICE_UNAVAILABLE, "Query timed out: " + e.getMessage());
-    }
-
     @ExceptionHandler(Exception.class)
-    ResponseEntity<String> failed(final Exception e) {
-        // RDF4J wraps what the store throws, so look through the causes.
-        for (Throwable cause = e; cause != null; cause = cause.getCause()) {
-            if (cause instanceof UnsupportedValueException) {
-                return text(HttpStatus.BAD_REQUEST, cause.getMessage());
-            }
+    ResponseEntity<String> failed(final Exception error, final HttpServletResponse response) {
+        if (response.isCommitted()) {
+            // Appending a second representation would corrupt a partial RDF or result stream.
+            log.warn("SPARQL request failed after the response was committed", error);
+            return null;
         }
-        log.error("SPARQL request failed", e);
-        return text(HttpStatus.INTERNAL_SERVER_ERROR, "Request failed: " + e.getMessage());
-    }
-
-    private static ResponseEntity<String> text(final HttpStatus status, final String message) {
-        return ResponseEntity.status(status).contentType(MediaType.TEXT_PLAIN).body(message + "\n");
+        final SparqlFailure failure = SparqlFailure.classify(error);
+        if (failure.status() == HttpStatus.INTERNAL_SERVER_ERROR) {
+            log.error("SPARQL request failed", error);
+        }
+        response.resetBuffer();
+        return ResponseEntity.status(failure.status()).headers(failure.headers())
+                .contentType(MediaType.TEXT_PLAIN).body(failure.message() + "\n");
     }
 }

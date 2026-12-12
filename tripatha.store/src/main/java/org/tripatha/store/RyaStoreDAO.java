@@ -347,7 +347,7 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
     /**
      * {@code po} split rows strictly inside {@code predicate}'s key range, spread evenly to at
      * most {@code slices - 1} boundaries, for reading a whole predicate {@code ?s <p> ?o} in
-     * parallel slices (ARCH.md 20.8, O7b).
+     * parallel slices (ARCH.md 20.4.6, O7b).
      */
     public List<byte[]> predicateBoundaries(final RyaIRI predicate, final int slices) {
         if (slices <= 1 || Boolean.TRUE.equals(conf.isPrefixRowsWithHash())) {
@@ -398,7 +398,7 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
     /**
      * Reads the datatypes of {@code predicate}'s objects and, when the store keeps histograms and
      * {@code aconf.isValueRangeHistograms()} is on, its value histogram (family {@code h}) in one
-     * scan of {@code eval} (ARCH.md 20.8, O36).
+     * scan of {@code eval} (ARCH.md 20.3.10, O36).
      */
     public Optional<DatatypeMarkers.PredicateData> objectDatatypesAndHistogram(final RyaIRI predicate,
             final StoreRdfConfiguration aconf, final boolean needHistogram) {
@@ -420,42 +420,8 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
         checkWritable();
         try {
             flush();
-            final Set<String> predicates = new HashSet<>();
-            final ScanSpec markerSpec = ScanSpec.builder(Auths.ALL_HELD).family(DatatypeMarkers.FAMILY_BYTES).build();
-            try (CellScanner cells = store.scan(tables.getEval(), KeyRange.all(), markerSpec)) {
-                while (cells.hasNext()) {
-                    final Cell c = cells.next();
-                    if (store.counterValue(c.value()) > 0
-                            && ValueHistograms.isTrackedDatatype(new String(c.qualifier(), StandardCharsets.UTF_8))) {
-                        predicates.add(new String(c.row(), StandardCharsets.UTF_8));
-                    }
-                }
-            }
-            // Clear any prior histogram cells so backfill is idempotent.
-            store.deleteVisible(tables.getEval(), List.of(KeyRange.all()),
-                    ScanSpec.builder(Auths.ALL_HELD).family(ValueHistograms.FAMILY_BYTES).threads(NUM_THREADS).build(),
-                    writerOptions == null ? WriterOptions.DEFAULT : writerOptions);
-            final RyaTripleContext context = RyaTripleContext.getInstance(conf);
-            final ValueHistograms.Batch batch = new ValueHistograms.Batch();
-            final ScanSpec poSpec = ScanSpec.builder(Auths.ALL_HELD).build();
-            for (final String predicate : predicates) {
-                final byte[] prefix = (predicate + RdfCloudTripleStoreConstants.DELIM).getBytes(StandardCharsets.UTF_8);
-                try (CellScanner cells = store.scan(tables.getPo(), KeyRange.prefix(prefix), poSpec)) {
-                    while (cells.hasNext()) {
-                        final Cell c = cells.next();
-                        final RyaStatement st = context.deserializeTriple(TABLE_LAYOUT.PO,
-                                new org.tripatha.api.resolver.triple.TripleRow(c.row(), c.family(), c.qualifier(),
-                                        c.timestamp(), c.visibility(), c.value()));
-                        batch.add(st, 1);
-                        if (batch.size() >= MAX_PENDING_COUNTERS) {
-                            bwEval.write(batch.drain());
-                        }
-                    }
-                }
-            }
-            if (!batch.isEmpty()) {
-                bwEval.write(batch.drain());
-            }
+            new HistogramBackfill(store, tables, RyaTripleContext.getInstance(conf),
+                    writerOptions == null ? WriterOptions.DEFAULT : writerOptions, MAX_PENDING_COUNTERS).rebuild(bwEval);
             bwNs.write(new RowMutation(VERSION_ROW).put(HISTOGRAMS_CF, EMPTY, EMPTY, utf8(ValueHistograms.DEFINITION)));
             writer.flush();
             valueHistograms = true;
@@ -531,7 +497,7 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
                         bwEval.write(counts.drain());
                     }
                     if (writeEarly && histograms.size() >= MAX_PENDING_COUNTERS) {
-                        bwEval.write(histograms.drain());
+                        histograms.writeTo(bwEval);
                     }
                 }
                 indexes.add(stmt);
@@ -548,10 +514,7 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
                 if (!summed.isEmpty()) {
                     bwEval.write(summed);
                 }
-                final List<RowMutation> hist = histograms.drain();
-                if (!hist.isEmpty()) {
-                    bwEval.write(hist);
-                }
+                histograms.writeTo(bwEval);
             } catch (final Exception e) {
                 if (failure == null) {
                     failure = e;
@@ -662,8 +625,8 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
                 }
                 indexes.delete(match);
             }
-            if (deletedHistograms != null && !deletedHistograms.isEmpty()) {
-                bwEval.write(deletedHistograms.drain());
+            if (deletedHistograms != null) {
+                deletedHistograms.writeTo(bwEval);
             }
             indexes.flushCounts();
         } catch (final RyaDAOException e) {

@@ -16,7 +16,6 @@
 package org.tripatha.rdftriplestore.evaluation;
 
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -51,7 +50,6 @@ import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 import org.tripatha.api.RdfCloudTripleStoreConfiguration;
 import org.tripatha.api.domain.RyaValueRange;
 import org.tripatha.store.DatatypeMarkers;
-import org.tripatha.store.ValueHistograms;
 
 /**
  * Replaces a pattern {@code ?s p ?o} whose object a filter compares with constants by a
@@ -97,7 +95,7 @@ public final class ValueRangeOptimizer implements QueryOptimizer {
 
         /**
          * @return the datatypes and, when {@code needHistogram} is true and kept by the store, the
-         *         value histogram of the predicate's objects in one scan (ARCH.md 20.8, O36); empty
+         *         value histogram of the predicate's objects in one scan (ARCH.md 20.3.10, O36); empty
          *         when the store has no complete markers
          */
         default Optional<DatatypeMarkers.PredicateData> predicateData(final IRI predicate,
@@ -110,12 +108,8 @@ public final class ValueRangeOptimizer implements QueryOptimizer {
     }
 
     private final RdfCloudTripleStoreConfiguration conf;
-    private final Store store;
     private final EvaluationStatistics statistics;
-    /** The datatypes (and histogram, when available) of each predicate, read once per query. */
-    private final Map<IRI, Optional<DatatypeMarkers.PredicateData>> read = new HashMap<>();
-    /** The count of each predicate's ranges, made once per query. */
-    private final Map<List<Object>, Long> counted = new HashMap<>();
+    private final RangePlanningReads reads;
 
     /**
      * @param conf the query's configuration
@@ -125,13 +119,13 @@ public final class ValueRangeOptimizer implements QueryOptimizer {
     public ValueRangeOptimizer(final RdfCloudTripleStoreConfiguration conf, final Store store,
             final EvaluationStatistics statistics) {
         this.conf = conf;
-        this.store = store;
+        this.reads = store == null ? null : new RangePlanningReads(store);
         this.statistics = statistics;
     }
 
     @Override
     public void optimize(final TupleExpr tupleExpr, final Dataset dataset, final BindingSet bindings) {
-        if (conf == null || store == null || !conf.isValueRanges() || conf.getLimit() != null
+        if (conf == null || reads == null || !conf.isValueRanges() || conf.getLimit() != null
                 || Boolean.TRUE.equals(conf.isPrefixRowsWithHash()) || conf.getRegexSubject() != null
                 || conf.getRegexPredicate() != null || conf.getRegexObject() != null) {
             return;
@@ -166,44 +160,37 @@ public final class ValueRangeOptimizer implements QueryOptimizer {
                 if (!accepts(sp, e.getKey())) {
                     continue;
                 }
-                final IRI predicate = (IRI) sp.getPredicateVar().getValue();
-                final long ceiling = conf.getValueRangeCount();
-                final Join join = ceiling > 0
-                        && statistics instanceof RdfCloudTripleStoreEvaluationStatistics<?> ? joinOf(sp) : null;
-                final boolean needHistogram = join != null;
-                Optional<DatatypeMarkers.PredicateData> data = read.get(predicate);
-                if (data == null || (needHistogram && data.isPresent() && data.get().histogram() == null)) {
-                    data = store.predicateData(predicate, needHistogram);
-                    read.put(predicate, data);
-                }
-                if (data.isEmpty()) {
-                    continue;
-                }
-                final Set<String> types = data.get().datatypes();
-                final List<RyaValueRange> ranges = e.getValue().ranges(types);
-                if (ranges != null) {
-                    final Join activeJoin = !ranges.isEmpty() ? join : null;
-                    final long cap = activeJoin == null ? ceiling : countCap(activeJoin, sp, ceiling);
-                    Long count = null;
-                    Double histogramEstimate = null;
-                    if (activeJoin != null) {
-                        final ValueHistograms.PredicateHistogram histogram = data.get().histogram();
-                        if (histogram != null) {
-                            final double est = e.getValue().estimate(types, histogram);
-                            if (est > cap) {
-                                histogramEstimate = est;
-                            }
-                        }
-                        if (histogramEstimate == null) {
-                            count = counted.computeIfAbsent(List.of(predicate, ranges, cap),
-                                    k -> store.count(predicate, ranges, cap));
-                        }
-                    }
-                    sp.replaceWith(new ValueRangePattern(sp, ranges, String.join(", ", conditions.get(e.getKey())),
-                            count, cap, histogramEstimate));
-                }
+                plan(sp, e.getValue()).ifPresent(plan -> sp.replaceWith(new ValueRangePattern(sp, plan.ranges(),
+                        String.join(", ", conditions.get(e.getKey())), plan.estimate())));
             }
         }
+    }
+
+    private record Plan(List<RyaValueRange> ranges, RangeEstimate estimate) {
+    }
+
+    /** Decide on a replacement without editing the tree while inspecting join statistics. */
+    private Optional<Plan> plan(final StatementPattern sp, final ValueRanges.Bounds bounds) {
+        final IRI predicate = (IRI) sp.getPredicateVar().getValue();
+        final long ceiling = conf.getValueRangeCount();
+        final Join join = ceiling > 0 && statistics instanceof RdfCloudTripleStoreEvaluationStatistics<?> ? joinOf(sp) : null;
+        return reads.metadata(predicate, join != null).flatMap(data -> {
+            final List<RyaValueRange> ranges = bounds.ranges(data.datatypes());
+            if (ranges == null) {
+                return Optional.empty();
+            }
+            if (join == null || ranges.isEmpty()) {
+                return Optional.of(new Plan(ranges, new RangeEstimate.Uncounted(ceiling)));
+            }
+            final long cap = countCap(join, sp, ceiling);
+            if (data.histogram() != null) {
+                final double cells = bounds.estimate(data.datatypes(), data.histogram());
+                if (cells > cap) {
+                    return Optional.of(new Plan(ranges, new RangeEstimate.Histogram(cells, cap)));
+                }
+            }
+            return Optional.of(new Plan(ranges, new RangeEstimate.Counted(reads.count(predicate, ranges, cap), cap)));
+        });
     }
 
     /**
