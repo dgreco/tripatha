@@ -44,6 +44,7 @@ public final class ValueRangePattern extends StatementPattern {
     private final String condition;
     private final Long count;
     private final long cap;
+    private final Double histogramEstimate;
 
     /**
      * @param original the pattern replaced; its variables are copied
@@ -54,12 +55,31 @@ public final class ValueRangePattern extends StatementPattern {
      */
     public ValueRangePattern(final StatementPattern original, final List<RyaValueRange> ranges, final String condition,
             final Long count, final long cap) {
+        this(original, ranges, condition, count, cap, null);
+    }
+
+    /**
+     * @param original the pattern replaced; its variables are copied
+     * @param ranges the ranges to read, possibly none (no stored value can match)
+     * @param condition the comparisons the ranges were made for, for plans and traces
+     * @param count the cells counted in the ranges, up to {@code cap}; null when not counted
+     * @param cap the most cells counted
+     * @param histogramEstimate the histogram estimate when used above {@code cap} instead of counting; null otherwise
+     */
+    public ValueRangePattern(final StatementPattern original, final List<RyaValueRange> ranges, final String condition,
+            final Long count, final long cap, final Double histogramEstimate) {
         super(original.getScope(), clone(original.getSubjectVar()), clone(original.getPredicateVar()),
                 clone(original.getObjectVar()), clone(original.getContextVar()));
         this.ranges = List.copyOf(ranges);
         this.condition = condition;
         this.count = count;
         this.cap = cap;
+        this.histogramEstimate = histogramEstimate;
+    }
+
+    /** @return the histogram estimate when used above {@link #getCap()}; null otherwise */
+    public Double getHistogramEstimate() {
+        return histogramEstimate;
     }
 
     /** @return the cells counted in the ranges, up to {@link #getCap()}; null when not counted */
@@ -80,6 +100,9 @@ public final class ValueRangePattern extends StatementPattern {
     public double estimate(final double plain) {
         if (ranges.isEmpty()) {
             return 1;
+        }
+        if (histogramEstimate != null) {
+            return Math.max(1, histogramEstimate);
         }
         if (count == null) {
             return Math.max(1, plain * SELECTIVITY);
@@ -107,10 +130,18 @@ public final class ValueRangePattern extends StatementPattern {
 
     @Override
     public String getSignature() {
+        final String est;
+        if (histogramEstimate != null) {
+            est = "; ~" + Math.round(histogramEstimate) + " cells (histogram)";
+        } else if (count != null) {
+            est = count < cap ? "; " + count + " cells" : "; at least " + cap + " cells";
+        } else {
+            est = "";
+        }
         return super.getSignature() + " [" + condition + ": "
                 + (ranges.isEmpty() ? "no value can match" : ranges.stream().map(ValueRangePattern::describe)
                         .collect(Collectors.joining(", ")))
-                + (count == null ? "" : count < cap ? "; " + count + " cells" : "; at least " + cap + " cells") + "]";
+                + est + "]";
     }
 
     private static String describe(final RyaValueRange range) {
@@ -122,7 +153,7 @@ public final class ValueRangePattern extends StatementPattern {
     @Override
     public boolean equals(final Object other) {
         return other instanceof ValueRangePattern o && super.equals(o) && ranges.equals(o.ranges)
-                && Objects.equals(count, o.count);
+                && Objects.equals(count, o.count) && Objects.equals(histogramEstimate, o.histogramEstimate);
     }
 
     @Override

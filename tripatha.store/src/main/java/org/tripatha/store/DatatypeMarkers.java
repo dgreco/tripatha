@@ -16,7 +16,12 @@
 package org.tripatha.store;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.NavigableMap;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.TreeSet;
 
 import org.tripatha.api.domain.RyaStatement;
@@ -79,21 +84,62 @@ public final class DatatypeMarkers {
     }
 
     /**
+     * What one scan of a predicate's {@code eval} row returns: its object datatypes (family
+     * {@code t}) and, when the store keeps histograms and they were asked for, its value histogram
+     * (family {@code h}, ARCH.md 20.8, O36).
+     */
+    public record PredicateData(Set<String> datatypes, ValueHistograms.PredicateHistogram histogram) {
+    }
+
+    /**
      * @return the datatypes of the objects of {@code predicate} among the statements {@code auths}
      *         may see: the qualifiers of the visible markers
      */
     static Set<String> read(final Store store, final String evalTable, final String predicate, final Auths auths) {
-        final ScanSpec spec = ScanSpec.builder(auths).family(FAMILY_BYTES).build();
+        return read(store, evalTable, predicate, auths, false).datatypes();
+    }
+
+    /**
+     * Reads the predicate's datatype markers (family {@code t}) and, when {@code includeHistogram}
+     * is true, its value histogram (family {@code h}) in one scan of {@code eval}.
+     */
+    static PredicateData read(final Store store, final String evalTable, final String predicate, final Auths auths,
+            final boolean includeHistogram) {
+        final ScanSpec.Builder builder = ScanSpec.builder(auths).family(FAMILY_BYTES);
+        if (includeHistogram) {
+            builder.family(ValueHistograms.FAMILY_BYTES);
+        }
+        final ScanSpec spec = builder.build();
         final Set<String> types = new TreeSet<>();
+        final Map<String, NavigableMap<String, Long>> rawBuckets = includeHistogram ? new HashMap<>() : null;
         try (StoreTrace.Reason why = StoreTrace.reason(() -> "value ranges: the datatypes of <" + predicate + ">'s objects");
                 CellScanner cells = store.scan(evalTable, KeyRange.row(predicate.getBytes(StandardCharsets.UTF_8)), spec)) {
             while (cells.hasNext()) {
                 final Cell cell = cells.next();
-                if (store.counterValue(cell.value()) > 0) {
-                    types.add(new String(cell.qualifier(), StandardCharsets.UTF_8));
+                final long count = store.counterValue(cell.value());
+                if (Arrays.equals(cell.family(), FAMILY_BYTES)) {
+                    if (count > 0) {
+                        types.add(new String(cell.qualifier(), StandardCharsets.UTF_8));
+                    }
+                } else if (includeHistogram && Arrays.equals(cell.family(), ValueHistograms.FAMILY_BYTES)) {
+                    final String q = new String(cell.qualifier(), StandardCharsets.UTF_8);
+                    final int sep = q.indexOf(ValueHistograms.SEP);
+                    if (sep > 0 && sep + 1 < q.length()) {
+                        final String dt = q.substring(0, sep);
+                        final String bucket = q.substring(sep + 1);
+                        rawBuckets.computeIfAbsent(dt, k -> new TreeMap<>()).merge(bucket, count, Long::sum);
+                    }
                 }
             }
         }
-        return types;
+        if (!includeHistogram) {
+            return new PredicateData(types, null);
+        }
+        // Drop buckets whose summed deltas are <= 0 (e.g., deleted statements or zeroed counters).
+        for (final NavigableMap<String, Long> map : rawBuckets.values()) {
+            map.values().removeIf(v -> v == null || v <= 0);
+        }
+        rawBuckets.values().removeIf(Map::isEmpty);
+        return new PredicateData(types, new ValueHistograms.PredicateHistogram(rawBuckets));
     }
 }

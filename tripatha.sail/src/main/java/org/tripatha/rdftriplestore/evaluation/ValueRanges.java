@@ -45,6 +45,7 @@ import org.tripatha.api.resolver.impl.IntRyaTypeResolver;
 import org.tripatha.api.resolver.impl.IntegerRyaTypeResolver;
 import org.tripatha.api.resolver.impl.LongRyaTypeResolver;
 import org.tripatha.api.resolver.impl.ShortRyaTypeResolver;
+import org.tripatha.store.ValueHistograms;
 
 /**
  * The ranges of stored values that comparisons of a pattern's object with constants allow
@@ -87,21 +88,23 @@ final class ValueRanges {
 
     /** The datatypes whose data sorts like their values, and how each one's bounds are encoded. */
     enum Kind {
-        INT(IntRyaTypeResolver.class, true),
-        SHORT(ShortRyaTypeResolver.class, true),
-        LONG(LongRyaTypeResolver.class, true),
-        INTEGER(IntegerRyaTypeResolver.class, true),
-        BYTE(ByteRyaTypeResolver.class, true),
-        DOUBLE(DoubleRyaTypeResolver.class, true),
-        FLOAT(FloatRyaTypeResolver.class, true),
-        DATETIME(DateTimeRyaTypeResolver.class, false);
+        INT(IntRyaTypeResolver.class, true, true),
+        SHORT(ShortRyaTypeResolver.class, true, true),
+        LONG(LongRyaTypeResolver.class, true, true),
+        INTEGER(IntegerRyaTypeResolver.class, true, true),
+        BYTE(ByteRyaTypeResolver.class, true, true),
+        DOUBLE(DoubleRyaTypeResolver.class, true, false),
+        FLOAT(FloatRyaTypeResolver.class, true, false),
+        DATETIME(DateTimeRyaTypeResolver.class, false, false);
 
         private final Class<? extends RyaTypeResolver> resolver;
         private final boolean numeric;
+        private final boolean integerType;
 
-        Kind(final Class<? extends RyaTypeResolver> resolver, final boolean numeric) {
+        Kind(final Class<? extends RyaTypeResolver> resolver, final boolean numeric, final boolean integerType) {
             this.resolver = resolver;
             this.numeric = numeric;
+            this.integerType = integerType;
         }
 
         /** The kind of a datatype whose values the stock resolver stores, or null. */
@@ -119,9 +122,15 @@ final class ValueRanges {
     /** What the comparisons on one variable require of it. */
     static final class Bounds {
         private BigDecimal low;
+        private boolean lowInclusive = true;
         private BigDecimal high;
+        private boolean highInclusive = true;
         private Long lowMs;
         private Long highMs;
+        private Long exactLowMs;
+        private boolean timeLowInclusive = true;
+        private Long exactHighMs;
+        private boolean timeHighInclusive = true;
         private boolean numbers;
         private boolean times;
 
@@ -133,6 +142,7 @@ final class ValueRanges {
         void add(final CompareOp op, final Value constant) {
             final boolean lower = op == CompareOp.GT || op == CompareOp.GE || op == CompareOp.EQ;
             final boolean upper = op == CompareOp.LT || op == CompareOp.LE || op == CompareOp.EQ;
+            final boolean inclusive = op == CompareOp.GE || op == CompareOp.LE || op == CompareOp.EQ;
             if (!(lower || upper) || !(constant instanceof Literal literal)) {
                 return;
             }
@@ -145,24 +155,80 @@ final class ValueRanges {
                 if (c != null) {
                     numbers = true;
                     if (lower) {
-                        low = low == null ? c : low.max(c);
+                        if (low == null || c.compareTo(low) > 0) {
+                            low = c;
+                            lowInclusive = inclusive;
+                        } else if (c.compareTo(low) == 0) {
+                            lowInclusive &= inclusive;
+                        }
                     }
                     if (upper) {
-                        high = high == null ? c : high.min(c);
+                        if (high == null || c.compareTo(high) < 0) {
+                            high = c;
+                            highInclusive = inclusive;
+                        } else if (c.compareTo(high) == 0) {
+                            highInclusive &= inclusive;
+                        }
                     }
                 }
             } else if (type == CoreDatatype.XSD.DATETIME) {
                 final long[] around = millis(literal);
                 if (around != null) {
                     times = true;
+                    final long exact = around[2];
                     if (lower) {
                         lowMs = lowMs == null ? around[0] : Math.max(lowMs, around[0]);
+                        if (exactLowMs == null || exact > exactLowMs) {
+                            exactLowMs = exact;
+                            timeLowInclusive = inclusive;
+                        } else if (exact == exactLowMs) {
+                            timeLowInclusive &= inclusive;
+                        }
                     }
                     if (upper) {
                         highMs = highMs == null ? around[1] : Math.min(highMs, around[1]);
+                        if (exactHighMs == null || exact < exactHighMs) {
+                            exactHighMs = exact;
+                            timeHighInclusive = inclusive;
+                        } else if (exact == exactHighMs) {
+                            timeHighInclusive &= inclusive;
+                        }
                     }
                 }
             }
+        }
+
+        /**
+         * Estimates how many statements of {@code datatypes} satisfy these comparisons using the
+         * predicate's value histogram (ARCH.md 20.8, O36).
+         */
+        double estimate(final Collection<String> datatypes, final ValueHistograms.PredicateHistogram histogram) {
+            if (!bounded() || (numbers && times) || histogram == null) {
+                return 0.0;
+            }
+            double total = 0.0;
+            final Double numLow = low == null ? null : low.doubleValue();
+            final Double numHigh = high == null ? null : high.doubleValue();
+            for (final String datatype : datatypes) {
+                final IRI iri;
+                try {
+                    iri = SimpleValueFactory.getInstance().createIRI(datatype);
+                } catch (final IllegalArgumentException e) {
+                    continue;
+                }
+                final Kind kind = Kind.of(iri);
+                if (kind == null || kind.numeric != numbers) {
+                    continue;
+                }
+                if (numbers) {
+                    total += histogram.estimateNumeric(datatype, kind.integerType, numLow, lowInclusive,
+                            numHigh, highInclusive);
+                } else {
+                    total += histogram.estimateDateTime(datatype, exactLowMs, timeLowInclusive,
+                            exactHighMs, timeHighInclusive);
+                }
+            }
+            return total;
         }
 
         /** Whether any comparison bounds the variable. */
@@ -322,7 +388,7 @@ final class ValueRanges {
                 cal.setTimezone(0);
             }
             final long ms = cal.toGregorianCalendar().getTimeInMillis();
-            return new long[] { ms - TIME_MARGIN_MS, ms + TIME_MARGIN_MS };
+            return new long[] { ms - TIME_MARGIN_MS, ms + TIME_MARGIN_MS, ms };
         } catch (final RuntimeException e) {
             return null;
         }
