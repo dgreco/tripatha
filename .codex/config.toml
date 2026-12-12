@@ -1,0 +1,4 @@
+# Project-level Codex configuration.
+# Codex loads AGENTS.md (and git-ignored AGENTS.override.md) automatically.
+project_doc_max_bytes = 32768
+project_doc_fallback_filenames = ["CLAUDE.md"]
