@@ -705,11 +705,69 @@ public final class AccumuloStore implements Store {
             }
         }
 
+        private static final String MAJC_RATIO = "table.compaction.major.ratio";
+        private static final String HELD_MAJC_RATIO = "100";
+        private static final String FILE_COMPRESS = "table.file.compress.type";
+
         @Override
         public long targetSize(final String table) {
             try {
                 final String v = client.tableOperations().getConfiguration(table).get(SPLIT_THRESHOLD);
                 return v == null ? -1 : org.apache.accumulo.core.conf.ConfigurationTypeHelper.getFixedMemoryAsBytes(v);
+            } catch (final AccumuloException | TableNotFoundException e) {
+                throw new RyaDAOException(e);
+            }
+        }
+
+        @Override
+        public void setCompactionsHeld(final String table, final boolean held) {
+            try {
+                if (held) {
+                    client.tableOperations().setProperty(table, MAJC_RATIO, HELD_MAJC_RATIO);
+                } else {
+                    client.tableOperations().removeProperty(table, MAJC_RATIO);
+                }
+            } catch (final AccumuloException | AccumuloSecurityException e) {
+                throw new RyaDAOException(e);
+            }
+        }
+
+        @Override
+        public boolean isCompactionsHeld(final String table) {
+            try {
+                final String v = client.tableOperations().getConfiguration(table).get(MAJC_RATIO);
+                return v != null && Double.parseDouble(v) >= 50.0;
+            } catch (final AccumuloException | TableNotFoundException | NumberFormatException e) {
+                return false;
+            }
+        }
+
+        @Override
+        public void compact(final String table, final boolean wait) {
+            try {
+                client.tableOperations().compact(table,
+                        new org.apache.accumulo.core.client.admin.CompactionConfig().setFlush(true).setWait(wait));
+            } catch (final AccumuloException | AccumuloSecurityException | TableNotFoundException e) {
+                throw new RyaDAOException(e);
+            }
+        }
+
+        @Override
+        public void setCompression(final String table, final String codec) {
+            if (codec == null || codec.isBlank()) {
+                throw new IllegalArgumentException("Compression codec must not be blank");
+            }
+            try {
+                client.tableOperations().setProperty(table, FILE_COMPRESS, codec.trim().toLowerCase(java.util.Locale.ROOT));
+            } catch (final AccumuloException | AccumuloSecurityException e) {
+                throw new RyaDAOException(e);
+            }
+        }
+
+        @Override
+        public String compression(final String table) {
+            try {
+                return client.tableOperations().getConfiguration(table).get(FILE_COMPRESS);
             } catch (final AccumuloException | TableNotFoundException e) {
                 throw new RyaDAOException(e);
             }

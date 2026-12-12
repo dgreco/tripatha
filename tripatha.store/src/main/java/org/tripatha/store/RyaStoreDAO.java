@@ -345,6 +345,29 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
     }
 
     /**
+     * {@code po} split rows strictly inside {@code predicate}'s key range, spread evenly to at
+     * most {@code slices - 1} boundaries, for reading a whole predicate {@code ?s <p> ?o} in
+     * parallel slices (ARCH.md 20.8, O7b).
+     */
+    public List<byte[]> predicateBoundaries(final RyaIRI predicate, final int slices) {
+        if (slices <= 1 || Boolean.TRUE.equals(conf.isPrefixRowsWithHash())) {
+            return List.of();
+        }
+        final byte[] start = (predicate.getData() + RdfCloudTripleStoreConstants.DELIM).getBytes(StandardCharsets.UTF_8);
+        final byte[] stop = new byte[start.length + RdfCloudTripleStoreConstants.LAST_BYTES.length];
+        System.arraycopy(start, 0, stop, 0, start.length);
+        System.arraycopy(RdfCloudTripleStoreConstants.LAST_BYTES, 0, stop, start.length,
+                RdfCloudTripleStoreConstants.LAST_BYTES.length);
+        final List<byte[]> inside = new ArrayList<>();
+        for (final byte[] row : store.tables().splitRows(tables.getPo(), Integer.MAX_VALUE)) {
+            if (Arrays.compareUnsigned(row, start) > 0 && Arrays.compareUnsigned(row, stop) < 0) {
+                inside.add(row);
+            }
+        }
+        return TableAdmin.spread(inside, slices - 1);
+    }
+
+    /**
      * Whether the store's datatype markers are complete, so that {@link #objectDatatypes} can be
      * trusted: the store was created by code that writes them.
      */

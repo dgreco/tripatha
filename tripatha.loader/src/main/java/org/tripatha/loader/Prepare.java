@@ -83,6 +83,25 @@ public final class Prepare {
                     out.println("Splitting the entity index at its " + rows.size() + " shards…");
                     store.tables().addSplits(entity, SplitPlanner.shardSplits(store, rows));
                 }
+                final List<String> dataTables = new java.util.ArrayList<>(splits.keySet());
+                dataTables.add(entity);
+                dataTables.add(conf.getTableLayoutStrategy().getTextCount());
+                if (o.fileCompression() != null) {
+                    for (final String table : dataTables) {
+                        if (store.tables().exists(table)) {
+                            store.tables().setCompression(table, o.fileCompression());
+                        }
+                    }
+                    out.println("Set file compression on the store's tables to " + o.fileCompression() + ".");
+                }
+                if (o.holdCompactions()) {
+                    for (final String table : dataTables) {
+                        if (store.tables().exists(table)) {
+                            store.tables().setCompactionsHeld(table, true);
+                        }
+                    }
+                    out.println("Held automatic major compactions (O33); run 'compact' after loading all parts.");
+                }
             }
 
             if (stored == null) {
