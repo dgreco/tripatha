@@ -68,6 +68,36 @@ public interface TableAdmin {
     }
 
     /**
+     * Holds or releases automatic major compactions on {@code table} (ARCH.md 20.6.7, O33):
+     * Accumulo raises {@code table.compaction.major.ratio} to 100 (or removes the override),
+     * HBase toggles {@code setCompactionEnabled(!held)}, RocksDB is a no-op.
+     */
+    default void setCompactionsHeld(final String table, final boolean held) {
+    }
+
+    /** Whether automatic major compactions are currently held on {@code table}. */
+    default boolean isCompactionsHeld(final String table) {
+        return false;
+    }
+
+    /** Triggers a full compaction of {@code table}; waits for completion when {@code wait} is true. */
+    default void compact(final String table, final boolean wait) {
+    }
+
+    /**
+     * Sets the on-disk file compression codec for {@code table} (ARCH.md 20.8, O34): e.g.
+     * {@code gz} (Accumulo default), {@code snappy}, {@code zstd}, {@code none}. A no-op where
+     * the backend fixes its own codec (RocksDB).
+     */
+    default void setCompression(final String table, final String codec) {
+    }
+
+    /** The configured file compression codec of {@code table}, or null if unspecified/unsupported. */
+    default String compression(final String table) {
+        return null;
+    }
+
+    /**
      * Rows that divide a table into parts of similar size, sorted: its split points, or what the
      * backend knows instead. For reading one range in slices on several threads (ARCH.md
      * 20.4.2, O24). A hint only: any rows are correct, they only balance the slices better or worse.

@@ -256,6 +256,11 @@ public final class RocksStore implements Store {
         }
 
         @Override
+        public void compact(final String table, final boolean wait) {
+            database.compact(table);
+        }
+
+        @Override
         public void ensureSettings(final String table, final TableKind kind) {
             // Every table has the add operator, and a table's kind is stored when it is created.
         }

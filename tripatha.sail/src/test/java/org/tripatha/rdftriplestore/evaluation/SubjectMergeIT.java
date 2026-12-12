@@ -559,6 +559,54 @@ public class SubjectMergeIT extends RyaSailITBase {
         }
     }
 
+    @Test
+    public void aWholePredicateIsReadInPoSlices() {
+        // Add po split points strictly inside <urn:name>'s key range so O7b cuts it into slices.
+        final java.util.SortedSet<byte[]> poSplits = new TreeSet<>(java.util.Arrays::compareUnsigned);
+        poSplits.add(("urn:name\u0000n15").getBytes(StandardCharsets.UTF_8));
+        poSplits.add(("urn:name\u0000n25").getBytes(StandardCharsets.UTF_8));
+        poSplits.add(("urn:name\u0000n30").getBytes(StandardCharsets.UTF_8));
+        getStore().tables().addSplits(getTablePrefix() + "po", poSplits);
+
+        final String query = "SELECT ?s ?n WHERE { ?s <urn:name> ?n }";
+        final StoreRdfConfiguration plainConf = newConf();
+        plainConf.setJoinMergeSingle(0);
+        plainConf.setJoinMergeSlices(1);
+        final SailRepository plain = new SailRepository(newStore(plainConf, false));
+        plain.init();
+        repositories.add(plain);
+
+        final StoreRdfConfiguration slicedConf = newConf();
+        slicedConf.setJoinMergeSingle(1);
+        slicedConf.setJoinMergeSlices(4);
+        final SailRepository sliced = new SailRepository(newStore(slicedConf, false));
+        sliced.init();
+        repositories.add(sliced);
+
+        final List<String> expected = rows(plain, query);
+        assertTrue(expected.size() >= 30, String.valueOf(expected.size()));
+        assertEquals(expected, rows(sliced, query));
+
+        final int[] sliceScans = new int[1];
+        final StringBuilder plan = new StringBuilder();
+        try (StoreTrace.Scope scope = StoreTrace.start(e -> {
+            if (e instanceof TraceEvent.ScanStart s && s.reason().contains("on PO, one slice")) {
+                sliceScans[0]++;
+            } else if (e instanceof TraceEvent.Plan p && p.stage().equals("optimized")) {
+                plan.append(p.tree());
+            }
+        })) {
+            rows(sliced, query);
+        }
+        assertTrue(plan.toString().contains("PredicateSlicePattern"), plan.toString());
+        assertEquals(4, sliceScans[0], "3 po split points inside <urn:name> -> 4 slices\n" + plan);
+
+        // A LIMIT closes the slices early and returns a valid subset.
+        final List<String> limited = rows(sliced, query + " LIMIT 5");
+        assertEquals(5, limited.size());
+        assertTrue(expected.containsAll(limited));
+    }
+
     // ------------------------------------------------------------------ helpers
 
     private record Read(int mergedLists, long prefetches, long entityPrefetches, long lookups, String plan) {

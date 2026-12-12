@@ -264,6 +264,11 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
         if (expr instanceof SubjectMergeJoin merge) {
             return prepare(merge, context);
         }
+        if (expr instanceof PredicateSlicePattern slice) {
+            final QueryEvaluationStep fallback = precompile(slice.getPattern(), context);
+            return tripleSource instanceof StoreTripleSource<?> source
+                    ? new PredicateSliceStep(slice, source, fallback, context) : fallback;
+        }
         if (expr instanceof SubjectMergeCount count) {
             final QueryEvaluationStep group = precompile(count.getGroup(), context);
             return tripleSource instanceof StoreTripleSource<?> source ? new SubjectMergeCountStep(count, source, group, context)

@@ -137,23 +137,33 @@ public final class SubjectMergeOptimizer implements QueryOptimizer {
         }
     }
 
-    /** Makes each long star pattern evaluated once per query a merge of one list. */
+    /** Makes each long star pattern (O7a) or whole-predicate pattern (O7b) evaluated once per query run in slices. */
     private void mergeAlone(final TupleExpr tupleExpr, final long single) {
-        final List<StatementPattern> alone = new ArrayList<>();
+        final List<StatementPattern> aloneStar = new ArrayList<>();
+        final List<StatementPattern> alonePred = new ArrayList<>();
         tupleExpr.visit(new AbstractQueryModelVisitor<RuntimeException>() {
             @Override
             public void meet(final StatementPattern node) {
-                // A pattern with a scope of its own (a UNION's arm, a group) passes it on to the merge.
+                // A pattern with a scope of its own (a UNION's arm, a group) passes it on to the sliced node.
                 if (isStarShape(node) && evaluatedOnce(node, single) && statistics.getCardinality(node) >= single) {
-                    alone.add(node);
+                    aloneStar.add(node);
+                } else if (isWholePredicateShape(node) && evaluatedOnce(node, single)
+                        && statistics.getCardinality(node) >= single) {
+                    alonePred.add(node);
                 }
             }
         });
-        for (final StatementPattern sp : alone) {
+        for (final StatementPattern sp : aloneStar) {
             final QueryModelNode parent = sp.getParentNode();
             final SubjectMergeJoin merge = new SubjectMergeJoin(sp.getSubjectVar().getName(), List.of(sp));
             merge.setVariableScopeChange(sp.isVariableScopeChange());
             parent.replaceChildNode(sp, merge);
+        }
+        for (final StatementPattern sp : alonePred) {
+            final QueryModelNode parent = sp.getParentNode();
+            final PredicateSlicePattern sliced = new PredicateSlicePattern(sp);
+            sliced.setVariableScopeChange(sp.isVariableScopeChange());
+            parent.replaceChildNode(sp, sliced);
         }
     }
 
@@ -248,6 +258,19 @@ public final class SubjectMergeOptimizer implements QueryOptimizer {
      */
     static boolean isStarPattern(final StatementPattern sp) {
         return isStarShape(sp) && !TupleExprs.isVariableScopeChange(sp);
+    }
+
+    /** {@code ?s <p> ?o} in the default scope with distinct variable subject and object (O7b). */
+    private static boolean isWholePredicateShape(final StatementPattern sp) {
+        if (sp.getClass() != StatementPattern.class || sp.getScope() != StatementPattern.Scope.DEFAULT_CONTEXTS
+                || sp.getContextVar() != null) {
+            return false;
+        }
+        final Var s = sp.getSubjectVar();
+        final Var p = sp.getPredicateVar();
+        final Var o = sp.getObjectVar();
+        return s != null && !s.hasValue() && p != null && p.getValue() instanceof IRI
+                && o != null && !o.hasValue() && !s.getName().equals(o.getName());
     }
 
     /** A star pattern, maybe with a scope of its own. */

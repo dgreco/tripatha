@@ -194,6 +194,45 @@ public class RyaStoreQueryEngine implements RyaQueryEngine<StoreRdfConfiguration
     }
 
     /**
+     * Reads one slice of a whole predicate {@code ?s <p> ?o} from {@code po} (ARCH.md 20.8, O7b),
+     * decoding statements as they are iterated (so a slice thread decodes its own statements).
+     *
+     * @param fromRow first {@code po} row included (inclusive), or null from the predicate's start
+     * @param toRow first {@code po} row excluded (exclusive), or null to the predicate's end
+     */
+    public CloseableIteration<RyaStatement> predicateSlice(final RyaIRI predicate, final byte[] fromRow,
+            final byte[] toRow, StoreRdfConfiguration conf) {
+        Preconditions.checkNotNull(predicate);
+        if (conf == null) {
+            conf = configuration;
+        }
+        Preconditions.checkArgument(!Boolean.TRUE.equals(conf.isPrefixRowsWithHash()),
+                "Predicate slices don't support the hashed row layout");
+        try {
+            final byte[] prefix = Bytes.concat(predicate.getData().getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                    RdfCloudTripleStoreConstants.DELIM_BYTES);
+            final byte[] start = fromRow == null ? prefix : fromRow;
+            final byte[] stop = toRow == null ? Bytes.concat(prefix, RdfCloudTripleStoreConstants.LAST_BYTES) : toRow;
+            final TripleRowRegex regex = conf.getRegexSubject() == null && conf.getRegexPredicate() == null
+                    && conf.getRegexObject() == null ? null
+                    : ryaContext.retrieveStrategy(TABLE_LAYOUT.PO).buildRegex(
+                            conf.getRegexSubject(), conf.getRegexPredicate(), conf.getRegexObject(), null, null);
+            final ScanSpec spec = spec(null, null, regex, null, conf, conf.getBatchSize());
+            final RyaStatement pattern = new RyaStatement(null, predicate, null);
+            final CellScanner cells;
+            try (StoreTrace.Reason why = StoreTrace.reason(() -> "lookup " + TraceText.pattern(pattern)
+                    + " on PO" + (fromRow == null && toRow == null ? "" : ", one slice"))) {
+                cells = store.scan(table(TABLE_LAYOUT.PO, conf), KeyRange.rows(start, true, stop, false), spec);
+            }
+            return new RyaStatementCellIterator(TABLE_LAYOUT.PO, ryaContext, cells);
+        } catch (final RyaDAOException e) {
+            throw e;
+        } catch (final Exception e) {
+            throw new RyaDAOException(e);
+        }
+    }
+
+    /**
      * The subjects filed under one term (a predicate and an object) in one shard of the entity
      * index (ARCH.md 20.4.4, O23), in subject order, once per posting: so a subject with several
      * statements (graphs, labels) comes once per statement, as in a po range.

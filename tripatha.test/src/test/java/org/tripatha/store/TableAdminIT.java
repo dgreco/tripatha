@@ -16,6 +16,7 @@
 package org.tripatha.store;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.charset.StandardCharsets;
@@ -119,6 +120,36 @@ class TableAdminIT extends StoreITBase {
         }
         write(table, 0, 10);
         assertTrue(tables.exists(table));
+    }
+
+    @Test
+    void compactionsCanBeHeldReleasedAndTriggered() {
+        final String table = getTablePrefix() + "comp";
+        final TableAdmin tables = getStore().tables();
+        tables.create(table, TableKind.STATEMENTS);
+        write(table, 0, 10);
+        assertFalse(tables.isCompactionsHeld(table));
+        tables.setCompactionsHeld(table, true);
+        if (!onBackend("rocksdb")) {
+            assertTrue(tables.isCompactionsHeld(table));
+        }
+        tables.setCompactionsHeld(table, false);
+        assertFalse(tables.isCompactionsHeld(table));
+        tables.compact(table, true);
+        assertEquals(10, count(table));
+    }
+
+    @Test
+    void compressionCodecCanBeConfigured() {
+        final String table = getTablePrefix() + "codec";
+        final TableAdmin tables = getStore().tables();
+        tables.create(table, TableKind.STATEMENTS);
+        tables.setCompression(table, "gz");
+        if (!onBackend("rocksdb")) {
+            assertEquals("gz", tables.compression(table));
+        }
+        write(table, 0, 10);
+        assertEquals(10, count(table));
     }
 
     private void write(final String table, final int from, final int to) {

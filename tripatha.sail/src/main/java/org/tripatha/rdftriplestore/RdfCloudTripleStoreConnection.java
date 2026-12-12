@@ -812,6 +812,23 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
             return ryaDAO instanceof RyaStoreDAO dao ? dao.subjectBoundaries(slices) : List.of();
         }
 
+        /** {@code po} split rows strictly inside {@code predicate}'s range, for {@link PredicateSliceStep} (O7b). */
+        public List<byte[]> predicateBoundaries(final IRI predicate, final int slices) {
+            return ryaDAO instanceof RyaStoreDAO dao
+                    ? dao.predicateBoundaries(RdfToRyaConversions.convertIRI(predicate), slices) : List.of();
+        }
+
+        /** One {@code po} slice of {@code ?s predicate ?o}, decoded as iterated (O7b). */
+        public CloseableIteration<RyaStatement> predicateSlice(final IRI predicate, final byte[] fromRow,
+                final byte[] toRow) {
+            storeLookups++;
+            if (!(ryaDAO.getQueryEngine() instanceof org.tripatha.store.query.RyaStoreQueryEngine engine)
+                    || !(conf instanceof StoreRdfConfiguration storeConf)) {
+                throw new UnsupportedOperationException("Predicate slices require RyaStoreQueryEngine");
+            }
+            return engine.predicateSlice(RdfToRyaConversions.convertIRI(predicate), fromRow, toRow, storeConf);
+        }
+
         /**
          * The subjects of the statements {@code ?s predicate object} of every graph, in subject
          * order, as their UTF-8 bytes, once per statement: one range of {@code po}, or the slice of

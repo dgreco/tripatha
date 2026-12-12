@@ -42,8 +42,8 @@ import org.tripatha.loader.gen.GenConfig;
 public final class LoaderOptions {
 
     public enum Command {
-        PREPARE("prepare"), LOAD("load"), BUILD("build"), REBUILD("rebuild"), DRY_RUN("dry-run"), VERIFY("verify"), DROP("drop"),
-        CHECK("check"), LABELS("labels");
+        PREPARE("prepare"), LOAD("load"), BUILD("build"), REBUILD("rebuild"), COMPACT("compact"),
+        DRY_RUN("dry-run"), VERIFY("verify"), DROP("drop"), CHECK("check"), LABELS("labels");
 
         private final String word;
 
@@ -61,12 +61,13 @@ public final class LoaderOptions {
                     return c;
                 }
             }
-            throw new IllegalArgumentException("unknown command '" + word + "' (prepare, load, build, rebuild, dry-run, verify, drop, check, labels)");
+            throw new IllegalArgumentException("unknown command '" + word + "' (prepare, load, build, rebuild, compact, dry-run, verify, drop, check, labels)");
         }
     }
 
     /** Options without a value. */
-    private static final Set<String> FLAGS = Set.of("text-index", "geo-index", "entity-index", "resume", "grant-auths", "help");
+    private static final Set<String> FLAGS = Set.of("text-index", "geo-index", "entity-index", "resume", "grant-auths",
+            "hold-compactions", "no-wait", "help");
     /** Every option with a value. */
     private static final Set<String> VALUED = Set.of("table-prefix", "accumulo-properties", "zookeepers", "instance", "user",
             "backend", "rocksdb-path", "hbase-properties", "hbase-site", "hbase-conf", "hbase-user", "hbase-counters", "hbase-counters-jar",
@@ -75,7 +76,7 @@ public final class LoaderOptions {
             "default-graph-fraction", "labels", "labelled-fraction", "geo-scale", "polygon-fraction", "text-scale",
             "link-skew", "word-skew", "class-weights", "rdf12-fraction", "base-iri", "part", "parts", "threads", "block-size",
             "commit-interval", "batch-memory-mb", "writer-threads", "max-latency", "writer-timeout", "durability",
-            "max-rate", "report-interval", "progress-file", "splits", "tablet-size", "compression", "print", "link-mbps",
+            "max-rate", "report-interval", "progress-file", "splits", "tablet-size", "compression", "file-compression", "print", "link-mbps",
             "work-dir", "spill-memory-mb", "phase",
             "counter-sample", "sample", "auths", "confirm");
     /** Options that change the generated data: repeated in the commands printed by prepare. */
@@ -667,6 +668,21 @@ public final class LoaderOptions {
             throw new IllegalArgumentException("--compression is a ratio of at least 1 (got " + c + ")");
         }
         return c;
+    }
+
+    /** Optional on-disk file compression codec ({@code --file-compression}, e.g. {@code gz}, {@code snappy}, {@code zstd}, {@code none}; null leaves backend default). */
+    public String fileCompression() {
+        return values.get("file-compression");
+    }
+
+    /** Whether to hold automatic major compactions on the large tables during a load (ARCH.md 20.6.7, O33). */
+    public boolean holdCompactions() {
+        return flag("hold-compactions");
+    }
+
+    /** For {@code compact}: return without waiting for compactions to finish. */
+    public boolean noWait() {
+        return flag("no-wait");
     }
 
     /** Entities whose counters dry-run sums in full, to report what is stored (0: none). */
