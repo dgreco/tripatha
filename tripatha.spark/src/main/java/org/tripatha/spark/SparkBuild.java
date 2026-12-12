@@ -572,6 +572,12 @@ public final class SparkBuild {
         for (final String table : data) {
             if (store.tables().exists(table)) {
                 store.tables().setTargetSize(table, o.tabletSize());
+                if (o.fileCompression() != null) {
+                    store.tables().setCompression(table, o.fileCompression());
+                }
+                if (o.holdCompactions()) {
+                    store.tables().setCompactionsHeld(table, true);
+                }
             }
         }
         // A shard is one row: one tablet each, as prepare splits them (unless --splits 0).

@@ -94,6 +94,10 @@ public final class LoaderMain {
                     case LOAD -> load(store, o, out);
                     case BUILD -> new BulkBuild(store, o, out).run() ? 0 : 1;
                     case REBUILD -> new IndexRebuild(store, o, out).run() ? 0 : 1;
+                    case COMPACT -> {
+                        compact(store, o, out);
+                        yield 0;
+                    }
                     case VERIFY -> Verify.run(store, o, out) ? 0 : 1;
                     case DROP -> {
                         drop(store, o, out);
@@ -123,6 +127,23 @@ public final class LoaderMain {
             e.printStackTrace(err);
             return 1;
         }
+    }
+
+    private static void compact(final Store store, final LoaderOptions o, final PrintStream out) {
+        final boolean wait = !o.noWait();
+        int compacted = 0;
+        for (final String suffix : SUFFIXES) {
+            final String table = o.tablePrefix() + suffix;
+            if (store.tables().exists(table)) {
+                if (store.tables().isCompactionsHeld(table)) {
+                    store.tables().setCompactionsHeld(table, false);
+                }
+                store.tables().compact(table, wait);
+                compacted++;
+            }
+        }
+        out.println("Released held compactions and " + (wait ? "compacted " : "queued compaction on ")
+                + compacted + " tables (" + o.tablePrefix() + "*).");
     }
 
     private static int load(final Store store, final LoaderOptions o, final PrintStream out) throws Exception {

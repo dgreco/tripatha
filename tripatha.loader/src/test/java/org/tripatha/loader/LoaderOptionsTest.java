@@ -57,6 +57,9 @@ class LoaderOptionsTest {
         assertEquals(CounterPolicy.SKIP_SUBJECT_ONES, o.statsOnes());
         assertFalse(o.textIndex());
         assertFalse(o.resume());
+        assertFalse(o.holdCompactions());
+        assertFalse(o.noWait());
+        assertNull(o.fileCompression());
         assertEquals(0, o.maxRate());
         assertEquals("tripatha-loader-t_part0of1.progress", o.progressFile().toString());
         assertEquals("tripatha-loader-t_e10-500_part1of2.progress", parse("load", "--table-prefix", "t_", "--entities", "1000",
@@ -94,6 +97,13 @@ class LoaderOptionsTest {
         assertEquals(512L << 20, set.tabletSize());
         assertEquals(5, set.compression());
         assertEquals(0, set.counterSample());
+        final LoaderOptions comp = parse("prepare", "--table-prefix", "t_", "--triples", "1M",
+                "--hold-compactions", "--file-compression", "snappy");
+        assertTrue(comp.holdCompactions());
+        assertEquals("snappy", comp.fileCompression());
+        final LoaderOptions compact = parse("compact", "--table-prefix", "t_", "--no-wait");
+        assertEquals(LoaderOptions.Command.COMPACT, compact.command);
+        assertTrue(compact.noWait());
         assertEquals(20L << 30, parse("prepare", "--table-prefix", "t_", "--triples", "1M", "--tablet-size", "20GB").tabletSize());
         assertThrows(IllegalArgumentException.class, () -> parse("prepare", "--table-prefix", "t_", "--triples", "1M", "--tablet-size", "10K").tabletSize());
         assertThrows(IllegalArgumentException.class, () -> parse("prepare", "--table-prefix", "t_", "--triples", "1M", "--compression", "0.5").compression());
