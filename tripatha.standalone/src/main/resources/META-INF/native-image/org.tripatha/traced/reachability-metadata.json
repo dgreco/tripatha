@@ -4094,6 +4094,16 @@
       "type": "org.springframework.web.util.pattern.PathPatternParser"
     },
     {
+      "jniAccessible": true,
+      "allDeclaredConstructors": true,
+      "type": "org.rocksdb.LiveFileMetaData"
+    },
+    {
+      "jniAccessible": true,
+      "allDeclaredConstructors": true,
+      "type": "org.rocksdb.SstFileMetaData"
+    },
+    {
       "type": "org.tripatha.api.RdfCloudTripleStoreConfiguration"
     },
     {

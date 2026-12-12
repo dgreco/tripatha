@@ -63,7 +63,7 @@ absolute() {
   esac
 }
 
-OXIGRAPH_VERSION=0.5.13
+OXIGRAPH_VERSION=0.5.14
 WATDIV_TAR=watdiv_v06.tar
 WATDIV_SHA256=fb8d930b74b3fbc8f948101bfaf658a90d2f74002f1fefda465c45ffd33a71d2
 WATDIV_TEMPLATES="L1 L2 L3 L4 L5 S1 S2 S3 S4 S5 S6 S7 F1 F2 F3 F4 F5 C1 C2 C3"
@@ -171,10 +171,10 @@ oxigraph_binary() {
   fi
   local asset sha file
   case "$(uname -s)-$(uname -m)" in
-    Darwin-arm64) asset=aarch64_apple; sha=531e7052df7a7a1a7b06be6329f1db1fa5d1e0401377e28ccd8d9d580ea6299b ;;
-    Darwin-x86_64) asset=x86_64_apple; sha=4389a9f2b15d76403aa3772773a735435c93afc545e23fa814b4b1b11a9f8da6 ;;
-    Linux-aarch64) asset=aarch64_linux_gnu; sha=9d3f6ee2e78a3914d563c6109041eab7ecbc6e1aec5b8db285479f7f312ef55d ;;
-    Linux-x86_64) asset=x86_64_linux_gnu; sha=05f54af6d7ebd73888a600bcf25017ef304c51726428f6dae10d32e9185618be ;;
+    Darwin-arm64) asset=aarch64_apple; sha=d4cca380ea1ad39dbd57ab9de5b6a394efc17440b522f7c4030ec12ec907bde6 ;;
+    Darwin-x86_64) asset=x86_64_apple; sha=1d15f746a749c6d8fe9a968f2c17083adbea6259992e60ced8a078492e668c67 ;;
+    Linux-aarch64) asset=aarch64_linux_gnu; sha=6c5c5b2472a74b658d91360624503f7f0b4cee477c37f74af0d173d1f0745c55 ;;
+    Linux-x86_64) asset=x86_64_linux_gnu; sha=0798be325c7dde0faa58392435653736b67bf4c7b897d39267feb20e4d740ae2 ;;
     *) echo "no Oxigraph $OXIGRAPH_VERSION release for $(uname -sm): set OXIGRAPH" >&2; exit 2 ;;
   esac
   file="$cache/oxigraph_v${OXIGRAPH_VERSION}_$asset"
