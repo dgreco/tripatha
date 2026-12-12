@@ -63,8 +63,14 @@ delme*
 **/.vagrant/
 **/src/gen/**
 
-## Claude Code local notes
+## Coding agent local notes & overrides
 CLAUDE.local.md
+.claude/settings.local.json
+AGENTS.local.md
+AGENTS.override.md
+GEMINI.local.md
+.codex/config.local.toml
+opencode.local.json
 
 # Tripatha: loader progress files and the files the configuration wizards write
 tripatha-loader-*.progress
