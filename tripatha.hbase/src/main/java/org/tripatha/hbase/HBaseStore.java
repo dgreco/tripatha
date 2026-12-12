@@ -1007,6 +1007,85 @@ public final class HBaseStore implements Store {
         }
 
         @Override
+        public void setCompactionsHeld(final String table, final boolean held) {
+            try (Admin admin = connection.getAdmin()) {
+                final TableName name = name(table);
+                final org.apache.hadoop.hbase.client.TableDescriptor current = admin.getDescriptor(name);
+                if (current.isCompactionEnabled() == held) {
+                    admin.modifyTable(TableDescriptorBuilder.newBuilder(current).setCompactionEnabled(!held).build());
+                }
+            } catch (final IOException e) {
+                throw new RyaDAOException(e);
+            }
+        }
+
+        @Override
+        public boolean isCompactionsHeld(final String table) {
+            try (Admin admin = connection.getAdmin()) {
+                return !admin.getDescriptor(name(table)).isCompactionEnabled();
+            } catch (final IOException e) {
+                throw new RyaDAOException(e);
+            }
+        }
+
+        @Override
+        public void compact(final String table, final boolean wait) {
+            try (Admin admin = connection.getAdmin()) {
+                admin.majorCompact(name(table));
+                if (wait) {
+                    final long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MINUTES.toNanos(10);
+                    while (admin.getCompactionState(name(table)) != org.apache.hadoop.hbase.client.CompactionState.NONE
+                            && System.nanoTime() < deadline) {
+                        Thread.sleep(250);
+                    }
+                }
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new RyaDAOException(e);
+            } catch (final IOException e) {
+                throw new RyaDAOException(e);
+            }
+        }
+
+        @Override
+        public void setCompression(final String table, final String codec) {
+            if (codec == null || codec.isBlank()) {
+                throw new IllegalArgumentException("Compression codec must not be blank");
+            }
+            final org.apache.hadoop.hbase.io.compress.Compression.Algorithm algo = switch (codec.trim().toLowerCase(java.util.Locale.ROOT)) {
+                case "gz", "gzip" -> org.apache.hadoop.hbase.io.compress.Compression.Algorithm.GZ;
+                case "snappy" -> org.apache.hadoop.hbase.io.compress.Compression.Algorithm.SNAPPY;
+                case "zstd" -> org.apache.hadoop.hbase.io.compress.Compression.Algorithm.ZSTD;
+                case "lz4" -> org.apache.hadoop.hbase.io.compress.Compression.Algorithm.LZ4;
+                case "none" -> org.apache.hadoop.hbase.io.compress.Compression.Algorithm.NONE;
+                default -> throw new IllegalArgumentException("Unsupported HBase compression codec: " + codec);
+            };
+            try (Admin admin = connection.getAdmin()) {
+                final TableName name = name(table);
+                final org.apache.hadoop.hbase.client.TableDescriptor current = admin.getDescriptor(name);
+                final org.apache.hadoop.hbase.client.ColumnFamilyDescriptor cf = current.getColumnFamily(HBaseCodec.FAMILY);
+                if (cf != null && cf.getCompressionType() != algo) {
+                    admin.modifyTable(TableDescriptorBuilder.newBuilder(current)
+                            .modifyColumnFamily(ColumnFamilyDescriptorBuilder.newBuilder(cf).setCompressionType(algo).build())
+                            .build());
+                }
+            } catch (final IOException e) {
+                throw new RyaDAOException(e);
+            }
+        }
+
+        @Override
+        public String compression(final String table) {
+            try (Admin admin = connection.getAdmin()) {
+                final org.apache.hadoop.hbase.client.ColumnFamilyDescriptor cf = admin.getDescriptor(name(table))
+                        .getColumnFamily(HBaseCodec.FAMILY);
+                return cf == null ? null : cf.getCompressionType().getName().toLowerCase(java.util.Locale.ROOT);
+            } catch (final IOException e) {
+                throw new RyaDAOException(e);
+            }
+        }
+
+        @Override
         public int splitCount(final String table) {
             try (Admin admin = connection.getAdmin()) {
                 return admin.getRegions(name(table)).size() - 1;
