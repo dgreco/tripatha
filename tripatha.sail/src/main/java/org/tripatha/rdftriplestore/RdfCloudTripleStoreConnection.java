@@ -271,6 +271,13 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
                     }
 
                     @Override
+                    public Optional<org.tripatha.store.DatatypeMarkers.PredicateData> predicateData(final IRI predicate,
+                            final boolean needHistogram) {
+                        return dao.objectDatatypesAndHistogram(RdfToRyaConversions.convertIRI(predicate), storeConf,
+                                needHistogram);
+                    }
+
+                    @Override
                     public long count(final IRI predicate, final List<RyaValueRange> ranges, final long cap) {
                         try (StoreTrace.Reason why = StoreTrace.reason(() -> "value ranges: count the cells, up to " + cap
                                 + ", to order the joins")) {

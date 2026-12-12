@@ -50,6 +50,8 @@ import org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 import org.tripatha.api.RdfCloudTripleStoreConfiguration;
 import org.tripatha.api.domain.RyaValueRange;
+import org.tripatha.store.DatatypeMarkers;
+import org.tripatha.store.ValueHistograms;
 
 /**
  * Replaces a pattern {@code ?s p ?o} whose object a filter compares with constants by a
@@ -93,6 +95,16 @@ public final class ValueRangeOptimizer implements QueryOptimizer {
          */
         Optional<Set<String>> datatypes(IRI predicate);
 
+        /**
+         * @return the datatypes and, when {@code needHistogram} is true and kept by the store, the
+         *         value histogram of the predicate's objects in one scan (ARCH.md 20.8, O36); empty
+         *         when the store has no complete markers
+         */
+        default Optional<DatatypeMarkers.PredicateData> predicateData(final IRI predicate,
+                final boolean needHistogram) {
+            return datatypes(predicate).map(types -> new DatatypeMarkers.PredicateData(types, null));
+        }
+
         /** @return the cells of the predicate's statements in the ranges, counted up to {@code cap} */
         long count(IRI predicate, List<RyaValueRange> ranges, long cap);
     }
@@ -100,8 +112,8 @@ public final class ValueRangeOptimizer implements QueryOptimizer {
     private final RdfCloudTripleStoreConfiguration conf;
     private final Store store;
     private final EvaluationStatistics statistics;
-    /** The datatypes of each predicate, read once per query. */
-    private final Map<IRI, Optional<Set<String>>> read = new HashMap<>();
+    /** The datatypes (and histogram, when available) of each predicate, read once per query. */
+    private final Map<IRI, Optional<DatatypeMarkers.PredicateData>> read = new HashMap<>();
     /** The count of each predicate's ranges, made once per query. */
     private final Map<List<Object>, Long> counted = new HashMap<>();
 
@@ -155,19 +167,40 @@ public final class ValueRangeOptimizer implements QueryOptimizer {
                     continue;
                 }
                 final IRI predicate = (IRI) sp.getPredicateVar().getValue();
-                final Optional<Set<String>> types = read.computeIfAbsent(predicate, store::datatypes);
-                if (types.isEmpty()) {
+                final long ceiling = conf.getValueRangeCount();
+                final Join join = ceiling > 0
+                        && statistics instanceof RdfCloudTripleStoreEvaluationStatistics<?> ? joinOf(sp) : null;
+                final boolean needHistogram = join != null;
+                Optional<DatatypeMarkers.PredicateData> data = read.get(predicate);
+                if (data == null || (needHistogram && data.isPresent() && data.get().histogram() == null)) {
+                    data = store.predicateData(predicate, needHistogram);
+                    read.put(predicate, data);
+                }
+                if (data.isEmpty()) {
                     continue;
                 }
-                final List<RyaValueRange> ranges = e.getValue().ranges(types.get());
+                final Set<String> types = data.get().datatypes();
+                final List<RyaValueRange> ranges = e.getValue().ranges(types);
                 if (ranges != null) {
-                    final long ceiling = conf.getValueRangeCount();
-                    final Join join = ceiling > 0 && !ranges.isEmpty()
-                            && statistics instanceof RdfCloudTripleStoreEvaluationStatistics<?> ? joinOf(sp) : null;
-                    final long cap = join == null ? ceiling : countCap(join, sp, ceiling);
-                    final Long count = join == null ? null
-                            : counted.computeIfAbsent(List.of(predicate, ranges, cap), k -> store.count(predicate, ranges, cap));
-                    sp.replaceWith(new ValueRangePattern(sp, ranges, String.join(", ", conditions.get(e.getKey())), count, cap));
+                    final Join activeJoin = !ranges.isEmpty() ? join : null;
+                    final long cap = activeJoin == null ? ceiling : countCap(activeJoin, sp, ceiling);
+                    Long count = null;
+                    Double histogramEstimate = null;
+                    if (activeJoin != null) {
+                        final ValueHistograms.PredicateHistogram histogram = data.get().histogram();
+                        if (histogram != null) {
+                            final double est = e.getValue().estimate(types, histogram);
+                            if (est > cap) {
+                                histogramEstimate = est;
+                            }
+                        }
+                        if (histogramEstimate == null) {
+                            count = counted.computeIfAbsent(List.of(predicate, ranges, cap),
+                                    k -> store.count(predicate, ranges, cap));
+                        }
+                    }
+                    sp.replaceWith(new ValueRangePattern(sp, ranges, String.join(", ", conditions.get(e.getKey())),
+                            count, cap, histogramEstimate));
                 }
             }
         }

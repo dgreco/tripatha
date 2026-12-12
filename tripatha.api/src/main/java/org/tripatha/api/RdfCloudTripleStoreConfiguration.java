@@ -108,6 +108,11 @@ public abstract class RdfCloudTripleStoreConfiguration extends Configuration {
      */
     public static final String CONF_QUERY_VALUE_RANGE_COUNT = "query.valueranges.count";
     /**
+     * Whether value-range planning uses the per-predicate histograms stored in {@code eval}
+     * (family {@code h}) above the counting cap (ARCH.md 20.8, O36). On by default.
+     */
+    public static final String CONF_QUERY_VALUE_RANGE_HISTOGRAMS = "query.valueranges.histograms";
+    /**
      * Merge joins of a star's constant patterns (ARCH.md 20.4.1, O22): a pattern {@code ?x p o}
      * whose list of subjects is at most this many times the shortest such list of the star is
      * read in subject order and intersected with it, instead of being looked up once per row.
@@ -996,5 +1001,14 @@ public abstract class RdfCloudTripleStoreConfiguration extends Configuration {
 
     public void setValueRangeCount(final int cap) {
         setInt(CONF_QUERY_VALUE_RANGE_COUNT, cap);
+    }
+
+    /** Whether value-range planning reads histograms from {@code eval} when the store keeps them. */
+    public boolean isValueRangeHistograms() {
+        return getBoolean(CONF_QUERY_VALUE_RANGE_HISTOGRAMS, true);
+    }
+
+    public void setValueRangeHistograms(final boolean enabled) {
+        setBoolean(CONF_QUERY_VALUE_RANGE_HISTOGRAMS, enabled);
     }
 }

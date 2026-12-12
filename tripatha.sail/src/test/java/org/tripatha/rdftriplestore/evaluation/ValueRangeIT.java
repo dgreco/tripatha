@@ -39,6 +39,7 @@ import org.tripatha.rdftriplestore.RdfCloudTripleStore;
 import org.tripatha.store.DatatypeMarkers;
 import org.tripatha.store.RyaStoreDAO;
 import org.tripatha.store.StoreRdfConfiguration;
+import org.tripatha.store.ValueHistograms;
 import org.tripatha.store.spi.CellWriter;
 import org.tripatha.store.spi.RowMutation;
 import org.tripatha.store.spi.WriterOptions;
@@ -189,7 +190,7 @@ public class ValueRangeIT extends RyaSailITBase {
     public void aCountedRangeDrivesItsStarOnlyWhenItIsShort() {
         final String selective = String.format(STAR, "?v > 58");
         final String wide = String.format(STAR, "?v > 0");
-        final SailRepository counted = repository(false, true, false, 10);
+        final SailRepository counted = repository(false, true, false, 10, false);
         final Read narrow = read(counted, selective);
         assertTrue(narrow.counted, "a pattern in a join is counted");
         assertEquals("ValueRangePattern", driver(narrow.plan), narrow.plan);
@@ -199,16 +200,16 @@ public class ValueRangeIT extends RyaSailITBase {
         assertTrue(broad.plan.contains("at least 8 cells"), broad.plan);
         assertFalse(driver(broad.plan).equals("ValueRangePattern"), "60 scores pass: the group drives\n" + broad.plan);
         // A tenth of the 60 scores, below the group's 8: the fixed estimate drives with the range.
-        assertEquals("ValueRangePattern", driver(read(repository(false, true, false, 0), wide).plan));
-        assertEquals(rows(repository(false, false, false, 10), wide), rows(counted, wide));
+        assertEquals("ValueRangePattern", driver(read(repository(false, true, false, 0, false), wide).plan));
+        assertEquals(rows(repository(false, false, false, 10, false), wide), rows(counted, wide));
     }
 
     @Test
     public void aCountSeesOnlyWhatTheReaderMaySee() {
         final String selective = String.format(STAR, "?v > 58");
-        assertEquals("ValueRangePattern", driver(read(repository(false, true, false, 10), selective).plan),
+        assertEquals("ValueRangePattern", driver(read(repository(false, true, false, 10, false), selective).plan),
                 "without label A, 4 scores are counted");
-        final Read withA = read(repository(true, true, false, 10), selective);
+        final Read withA = read(repository(true, true, false, 10, false), selective);
         assertTrue(withA.plan.contains("at least 8 cells"), "with label A, the 20 high scores count too\n" + withA.plan);
     }
 
@@ -217,16 +218,87 @@ public class ValueRangeIT extends RyaSailITBase {
         // The range of ?v > 50 holds 12 scores (it is widened, from 49), against the class's 60
         // members: more than a cap of 5, fewer than the class.
         final String star = "SELECT ?x ?v WHERE { ?x a <urn:K> ; <urn:score> ?v FILTER(?v > 50) }";
-        final Read byDefault = read(repository(false, true, false), star);
+        final Read byDefault = read(repository(false, true, false, null, false), star);
         assertTrue(byDefault.plan.contains("; 12 cells]"), "counted up to the class's 60, so exactly\n" + byDefault.plan);
         assertEquals("ValueRangePattern", driver(byDefault.plan), byDefault.plan);
-        final Read capped = read(repository(false, true, false, 5), star);
+        final Read capped = read(repository(false, true, false, 5, false), star);
         assertTrue(capped.plan.contains("at least 5 cells"), "the setting is a ceiling\n" + capped.plan);
         assertFalse(driver(capped.plan).equals("ValueRangePattern"), "unknown beyond 5: the class drives\n" + capped.plan);
         // With the group (8 members) in the star, the count stops at 8: the range can't drive past it.
-        final Read grouped = read(repository(false, true, false), String.format(STAR, "?v > 0"));
+        final Read grouped = read(repository(false, true, false, null, false), String.format(STAR, "?v > 0"));
         assertTrue(grouped.plan.contains("at least 8 cells"), grouped.plan);
         assertEquals(rows(repository(false, false, false), star), rows(repository(false, true, false), star));
+    }
+
+    @Test
+    public void aHistogramEstimatesAboveTheCapWithoutScanning() {
+        // With cap 5 and ?v > 50 (10 scores against the class's 60), the histogram estimates ~10
+        // (> cap 5), skips the count scan, and still lets the range drive (O36).
+        final String star = "SELECT ?x ?v WHERE { ?x a <urn:K> ; <urn:score> ?v FILTER(?v > 50) }";
+        final Read hist = read(repository(false, true, false, 5, true), star);
+        assertFalse(hist.counted, "above cap: histogram skips the count scan\n" + hist.plan);
+        assertTrue(hist.plan.contains("(histogram)"), hist.plan);
+        assertEquals("ValueRangePattern", driver(hist.plan), hist.plan);
+        assertEquals(rows(repository(false, false, false), star), rows(repository(false, true, false, 5, true), star));
+
+        // Wide range (?v > 0, 60 scores vs group's 8): histogram skips the count scan and group drives.
+        final String wide = String.format(STAR, "?v > 0");
+        final Read broad = read(repository(false, true, false, 10, true), wide);
+        assertFalse(broad.counted, "wide range skips count scan\n" + broad.plan);
+        assertTrue(broad.plan.contains("(histogram)"), broad.plan);
+        assertFalse(driver(broad.plan).equals("ValueRangePattern"), broad.plan);
+
+        // Selective range (?v > 58, 2 scores <= cap 8): stage 2 exact count runs.
+        final Read narrow = read(repository(false, true, false, 10, true), String.format(STAR, "?v > 58"));
+        assertTrue(narrow.counted, "below cap: exact count runs\n" + narrow.plan);
+        assertEquals("ValueRangePattern", driver(narrow.plan), narrow.plan);
+    }
+
+    @Test
+    public void aHistogramSeesOnlyWhatTheReaderMaySee() {
+        final String selective = String.format(STAR, "?v > 58");
+        final Read noLabel = read(repository(false, true, false, 10, true), selective);
+        assertTrue(noLabel.counted, "without label A, histogram sees only 2 scores (<= cap 8)\n" + noLabel.plan);
+        assertEquals("ValueRangePattern", driver(noLabel.plan), noLabel.plan);
+
+        final Read withA = read(repository(true, true, false, 10, true), selective);
+        assertFalse(withA.counted, "with label A, histogram sees 22 scores (> cap 8) and skips count\n" + withA.plan);
+        assertTrue(withA.plan.contains("(histogram)"), withA.plan);
+        assertFalse(driver(withA.plan).equals("ValueRangePattern"), withA.plan);
+    }
+
+    @Test
+    public void backfillPopulatesHistogramsForAnExistingStore() throws Exception {
+        final StoreRdfConfiguration conf = newConf();
+        // Simulate a store created before O36: remove the ns flag and all h cells.
+        try (CellWriter writer = getStore().newWriter(WriterOptions.DEFAULT)) {
+            writer.table(conf.getTableLayoutStrategy().getNs()).write(new RowMutation("tripatha".getBytes(StandardCharsets.UTF_8))
+                    .delete(ValueHistograms.FLAG_CF.getBytes(StandardCharsets.UTF_8), new byte[0], new byte[0]));
+            writer.flush();
+        }
+        getStore().deleteVisible(conf.getTableLayoutStrategy().getEval(),
+                List.of(org.tripatha.store.spi.KeyRange.all()),
+                org.tripatha.store.spi.ScanSpec.builder(org.tripatha.store.spi.Auths.ALL_HELD)
+                        .family(ValueHistograms.FAMILY.getBytes(StandardCharsets.UTF_8)).build(),
+                WriterOptions.DEFAULT);
+
+        final String star = "SELECT ?x ?v WHERE { ?x a <urn:K> ; <urn:score> ?v FILTER(?v > 50) }";
+        final Read before = read(repository(false, true, false, 5, true), star);
+        assertTrue(before.counted, "without histograms flag, falls back to capped count\n" + before.plan);
+        assertTrue(before.plan.contains("at least 5 cells"), before.plan);
+
+        final RyaStoreDAO dao = newDao(newConf());
+        try {
+            dao.backfillValueHistograms();
+            assertTrue(dao.hasValueHistograms());
+        } finally {
+            dao.destroy();
+        }
+
+        final Read after = read(repository(false, true, false, 5, true), star);
+        assertFalse(after.counted, "after backfill, histogram estimates above cap without scanning\n" + after.plan);
+        assertTrue(after.plan.contains("(histogram)"), after.plan);
+        assertEquals("ValueRangePattern", driver(after.plan), after.plan);
     }
 
     @Test
@@ -318,8 +390,14 @@ public class ValueRangeIT extends RyaSailITBase {
     /** @param cap the most cells counted to estimate a range; null for the default */
     private SailRepository repository(final boolean labelled, final boolean valueRanges, final boolean inference,
             final Integer cap) {
+        return repository(labelled, valueRanges, inference, cap, true);
+    }
+
+    private SailRepository repository(final boolean labelled, final boolean valueRanges, final boolean inference,
+            final Integer cap, final boolean histograms) {
         final StoreRdfConfiguration conf = newConf();
         conf.setValueRanges(valueRanges);
+        conf.setValueRangeHistograms(histograms);
         if (cap != null) {
             conf.setValueRangeCount(cap);
         }
