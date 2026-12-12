@@ -38,7 +38,9 @@ import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInfo;
 import org.tripatha.RyaSailITBase;
 import org.tripatha.api.RdfCloudTripleStoreConfiguration;
 import org.tripatha.api.domain.RyaIRI;
@@ -115,7 +117,7 @@ public class SubjectMergeIT extends RyaSailITBase {
     private final List<String> subjects = new ArrayList<>();
 
     @BeforeEach
-    public void load() {
+    public void load(final TestInfo test) {
         grantAuthorizations("A");
         for (int i = 0; i < 40; i++) {
             subjects.add("urn:s" + i);
@@ -124,6 +126,14 @@ public class SubjectMergeIT extends RyaSailITBase {
         final SailRepository repo = repository(true, 0);
         // While spo is empty: HBase can't split a region again before compacting it.
         split();
+        if (test.getTags().contains("predicate-slices")) {
+            // Add po split points strictly inside <urn:name>'s key range so O7b cuts it into slices.
+            final java.util.SortedSet<byte[]> poSplits = new TreeSet<>(java.util.Arrays::compareUnsigned);
+            poSplits.add(("urn:name\u0000n15").getBytes(StandardCharsets.UTF_8));
+            poSplits.add(("urn:name\u0000n25").getBytes(StandardCharsets.UTF_8));
+            poSplits.add(("urn:name\u0000n30").getBytes(StandardCharsets.UTF_8));
+            getStore().tables().addSplits(getTablePrefix() + "po", poSplits);
+        }
         try (RepositoryConnection conn = repo.getConnection()) {
             for (int i = 0; i < subjects.size(); i++) {
                 final IRI s = VF.createIRI(subjects.get(i));
@@ -560,14 +570,8 @@ public class SubjectMergeIT extends RyaSailITBase {
     }
 
     @Test
+    @Tag("predicate-slices")
     public void aWholePredicateIsReadInPoSlices() {
-        // Add po split points strictly inside <urn:name>'s key range so O7b cuts it into slices.
-        final java.util.SortedSet<byte[]> poSplits = new TreeSet<>(java.util.Arrays::compareUnsigned);
-        poSplits.add(("urn:name\u0000n15").getBytes(StandardCharsets.UTF_8));
-        poSplits.add(("urn:name\u0000n25").getBytes(StandardCharsets.UTF_8));
-        poSplits.add(("urn:name\u0000n30").getBytes(StandardCharsets.UTF_8));
-        getStore().tables().addSplits(getTablePrefix() + "po", poSplits);
-
         final String query = "SELECT ?s ?n WHERE { ?s <urn:name> ?n }";
         final StoreRdfConfiguration plainConf = newConf();
         plainConf.setJoinMergeSingle(0);

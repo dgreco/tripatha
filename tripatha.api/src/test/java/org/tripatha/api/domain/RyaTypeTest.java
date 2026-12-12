@@ -113,4 +113,21 @@ public class RyaTypeTest {
         Assertions.assertEquals(nullType.hashCode(), new RyaType(null, "http://www.example.com/Alice").hashCode(), "Same data and both null type should yield same hash code.");
         Assertions.assertEquals(nullBoth.hashCode(), new RyaType(null, null).hashCode(), "Null type and null data should yield same hash code.");
     }
+
+    @Test
+    void mutableValuesAndImmutableTermsUseTheSameReadContract() {
+        final RyaTerm literal = new RyaType("label");
+        final RyaTerm term = new RyaTripleTerm(new RyaIRI("urn:s"), new RyaIRI("urn:p"), new RyaType("label"));
+        final var value = org.tripatha.api.resolver.RyaToRdfConversions.convertValue(literal);
+        final var triple = org.tripatha.api.resolver.RyaToRdfConversions.convertValue(term);
+        Assertions.assertEquals(value, Assertions.assertInstanceOf(org.eclipse.rdf4j.model.TripleTerm.class, triple).getObject());
+    }
+
+    @Test
+    void existingStatementBuilderEditsTheOriginal() {
+        final RyaStatement statement = RyaStatement.builder().setTimestamp(1L).build();
+        final var builder = RyaStatement.builder(statement).setTimestamp(2L);
+        Assertions.assertEquals(2L, statement.getTimestamp());
+        Assertions.assertSame(statement, builder.build());
+    }
 }

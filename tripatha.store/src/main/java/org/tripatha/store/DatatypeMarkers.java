@@ -86,7 +86,7 @@ public final class DatatypeMarkers {
     /**
      * What one scan of a predicate's {@code eval} row returns: its object datatypes (family
      * {@code t}) and, when the store keeps histograms and they were asked for, its value histogram
-     * (family {@code h}, ARCH.md 20.8, O36).
+     * (family {@code h}, ARCH.md 20.3.10, O36).
      */
     public record PredicateData(Set<String> datatypes, ValueHistograms.PredicateHistogram histogram) {
     }

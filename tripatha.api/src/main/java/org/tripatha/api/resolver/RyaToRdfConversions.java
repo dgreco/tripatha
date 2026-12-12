@@ -21,6 +21,7 @@ package org.tripatha.api.resolver;
 import org.tripatha.api.domain.RyaIRI;
 import org.tripatha.api.domain.RyaSchema;
 import org.tripatha.api.domain.RyaStatement;
+import org.tripatha.api.domain.RyaTerm;
 import org.tripatha.api.domain.RyaTripleTerm;
 import org.tripatha.api.domain.RyaType;
 import org.tripatha.api.utils.LiteralLanguageUtils;
@@ -69,6 +70,10 @@ public class RyaToRdfConversions {
      * @return the {@link Literal} representation of the {@code ryaType}.
      */
     public static Literal convertLiteral(final RyaType ryaType) {
+        return convertLiteral((RyaTerm) ryaType);
+    }
+
+    private static Literal convertLiteral(final RyaTerm ryaType) {
         if (XMLSchema.STRING.equals(ryaType.getDataType())) {
             return VF.createLiteral(ryaType.getData());
         } else if (RDF.LANGSTRING.equals(ryaType.getDataType())) {
@@ -111,9 +116,14 @@ public class RyaToRdfConversions {
         return VF.createIRI(data);
     }
 
+    /** Retains the existing binary signature for callers compiled against RyaType. */
     public static Value convertValue(final RyaType ryaType) {
-        if (ryaType instanceof RyaTripleTerm) {
-            final RyaTripleTerm term = (RyaTripleTerm) ryaType;
+        return convertValue((RyaTerm) ryaType);
+    }
+
+    /** Converts a stored RDF term without requiring a mutable representation. */
+    public static Value convertValue(final RyaTerm ryaType) {
+        if (ryaType instanceof RyaTripleTerm term) {
             return VF.createTripleTerm(convertResource(term.getSubject()), convertIRI(term.getPredicate()),
                     convertValue(term.getObject()));
         }

@@ -164,4 +164,27 @@ public class TripleTermResolverTest {
     private static String hex(final String text) {
         return HexFormat.of().formatHex(text.getBytes(StandardCharsets.UTF_8));
     }
+
+    @Test
+    void mutablePartsCannotChangeAnEncodedTerm() throws Exception {
+        final RyaIRI subject = new RyaIRI("urn:s");
+        final RyaIRI predicate = new RyaIRI("urn:p");
+        final RyaType literal = new RyaType(RDF.LANGSTRING, "first", "en");
+        final RyaTripleTerm inner = new RyaTripleTerm(subject, predicate, literal);
+        final RyaTripleTerm outer = new RyaTripleTerm(S, P, inner);
+        final byte[] bytes = CONTEXT.serialize(outer);
+        subject.setData("urn:other");
+        predicate.setData("urn:other");
+        literal.setData("second");
+        literal.setLanguage("fr");
+        inner.getSubject().setData("urn:modified");
+        inner.getPredicate().setData("urn:modified");
+        inner.getObject().setData("third");
+        assertEquals(S, inner.getSubject());
+        assertEquals(P, inner.getPredicate());
+        assertEquals(new RyaType(RDF.LANGSTRING, "first", "en"), inner.getObject());
+        assertArrayEquals(bytes, CONTEXT.serialize(outer));
+        assertEquals(org.tripatha.api.resolver.RyaToRdfConversions.convertValue(CONTEXT.deserialize(bytes)),
+                org.tripatha.api.resolver.RyaToRdfConversions.convertValue(outer));
+    }
 }
