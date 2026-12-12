@@ -30,7 +30,7 @@ import org.eclipse.rdf4j.model.vocabulary.XMLSchema;
  * Date: 7/16/12
  * Time: 11:45 AM
  */
-public class RyaType implements Comparable<RyaType> {
+public class RyaType implements Comparable<RyaType>, RyaTerm {
 
     private IRI dataType;
     private String data;
@@ -73,15 +73,12 @@ public class RyaType implements Comparable<RyaType> {
         this.language = language;
     }
 
-    /**
-     * TODO: Can we get away without using the RDF4J IRI
-     *
-     * @return
-     */
+    @Override
     public IRI getDataType() {
         return dataType;
     }
 
+    @Override
     public String getData() {
         return data;
     }
@@ -97,6 +94,7 @@ public class RyaType implements Comparable<RyaType> {
     /**
      * @return the language code.
      */
+    @Override
     public String getLanguage() {
         return language;
     }

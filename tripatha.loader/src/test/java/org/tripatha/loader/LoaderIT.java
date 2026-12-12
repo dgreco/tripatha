@@ -88,6 +88,7 @@ import org.tripatha.store.spi.KeyRange;
 import org.tripatha.store.spi.RowMutation;
 import org.tripatha.store.spi.ScanSpec;
 import org.tripatha.store.spi.Store;
+import org.tripatha.store.spi.TableKind;
 import org.tripatha.store.spi.WriterOptions;
 import org.tripatha.test.StoreITBase;
 import org.tripatha.test.accumulo.AccumuloTestBackend;
@@ -182,6 +183,22 @@ class LoaderIT extends StoreITBase {
 
     private LoaderOptions options() {
         return LoaderOptions.parse(Stream.concat(Stream.of("load"), dataset().stream()).toArray(String[]::new), env());
+    }
+
+    @Test
+    void compactReleasesAnExistingHoldThroughANewConnection() {
+        final String table = getTablePrefix() + "spo";
+        final var tables = getStore().tables();
+        tables.create(table, TableKind.STATEMENTS);
+        tables.setCompactionsHeld(table, true);
+        assertEquals(!onBackend("rocksdb"), tables.isCompactionsHeld(table));
+
+        final Run result = run(env(), "compact", dataset());
+        assertEquals(0, result.code(), result.all());
+        assertFalse(tables.isCompactionsHeld(table));
+        if (onBackend("hbase")) {
+            assertTrue(result.out().contains("observed idle state"), result.out());
+        }
     }
 
     @Test

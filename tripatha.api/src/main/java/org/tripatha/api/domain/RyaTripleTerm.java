@@ -30,8 +30,8 @@ import org.tripatha.api.resolver.impl.TripleTermResolver;
  * It is immutable.
  */
 public final class RyaTripleTerm extends RyaType {
-    private final RyaIRI subject;
-    private final RyaIRI predicate;
+    private final String subject;
+    private final String predicate;
     private final RyaType object;
 
     /**
@@ -47,9 +47,9 @@ public final class RyaTripleTerm extends RyaType {
     /** For {@link TripleTermResolver}, which already has the encoded form it read. */
     public RyaTripleTerm(final RyaIRI subject, final RyaIRI predicate, final RyaType object, final String data) {
         super(RyaSchema.TRIPLE_TERM, data);
-        this.subject = Objects.requireNonNull(subject);
-        this.predicate = Objects.requireNonNull(predicate);
-        this.object = Objects.requireNonNull(object);
+        this.subject = Objects.requireNonNull(subject.getData());
+        this.predicate = Objects.requireNonNull(predicate.getData());
+        this.object = copy(object);
     }
 
     private static String encode(final RyaIRI subject, final RyaIRI predicate, final RyaType object) {
@@ -64,15 +64,26 @@ public final class RyaTripleTerm extends RyaType {
     }
 
     public RyaIRI getSubject() {
-        return subject;
+        return new RyaIRI(subject);
     }
 
     public RyaIRI getPredicate() {
-        return predicate;
+        return new RyaIRI(predicate);
     }
 
     public RyaType getObject() {
-        return object;
+        return copy(object);
+    }
+
+    // RyaIRI and literal values are mutable. Only another triple term is safe to share.
+    private static RyaType copy(final RyaType value) {
+        if (value instanceof RyaTripleTerm) {
+            return value;
+        }
+        if (value instanceof RyaIRI iri) {
+            return new RyaIRI(iri.getData());
+        }
+        return new RyaType(value.getDataType(), value.getData(), value.getLanguage());
     }
 
     @Override
@@ -92,6 +103,6 @@ public final class RyaTripleTerm extends RyaType {
 
     @Override
     public String toString() {
-        return "RyaTripleTerm{" + subject.getData() + ' ' + predicate.getData() + ' ' + object + '}';
+        return "RyaTripleTerm{" + subject + ' ' + predicate + ' ' + object + '}';
     }
 }

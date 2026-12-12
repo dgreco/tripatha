@@ -141,6 +141,12 @@ WatDiv is the work of G. Aluç, O. Hartig, M. T. Özsu and K. Daudjee. When repo
 - **Some queries find nothing.** WatDiv picks a query's constants from its model's distributions, so some combinations don't occur in the data: at scale factor 100, every query of S3, S5 and S7 came back empty, on every engine.
 - It is built as C++14: its code uses `std::random_shuffle`, which C++17 removed.
 
+## Holding compactions during multi-part loads
+
+Add `--hold-compactions` to `prepare` on Accumulo or HBase. After the last import, run `tripatha.loader/run.sh compact` with the same connection options and `--table-prefix`. It releases Tripatha's holds and requests a major compaction on each table. Use `--no-wait` for submission only. HBase reports table activity, so an idle result cannot confirm that a particular request finished.
+
+Accumulo restores the previous ratio or inheritance if the held ratio is unchanged. HBase leaves tables disabled by an administrator alone and refuses to compact them. A hold from a version that did not record ownership needs manual review. Check the original settings before restoring those tables. RocksDB ignores holds.
+
 ## Measuring on a cluster
 
 The cluster measurements behind [ARCH.md section 20](../ARCH.md#20-speed-and-scale-the-optimizations) (bytes on disk, the load's rates, one client's scan rates, the query suite, maintenance) run the same tools against a store loaded on the cluster. Run `bench.sh` with the loader's connection options and it reads that store instead of a test cluster: it checks that the store holds the benchmark's dataset, and never loads or deletes anything. It needs this repository, JDK 25 and Maven on a machine that reaches the cluster's ZooKeeper and tablet servers, the same access the loader needs.

@@ -395,10 +395,12 @@ Inside Tripatha, a statement is a `RyaStatement` (`tripatha.api`):
 
 A `RyaType` holds three strings: the data (the lexical form), the datatype IRI, and the language tag. `RyaIRI` is a `RyaType` with datatype `xsd:anyURI`.
 
+`RyaTerm` exposes the read-only view used in RDF4J conversion. Mutable `RyaType` values and immutable triple terms implement it. The original `convertValue(RyaType)` entry point remains available to compiled callers. `RyaStatement.builder(existing)` edits that statement in place and returns the same instance. Use the no-argument builder for a fresh statement.
+
 `RdfToRyaConversions` and `RyaToRdfConversions` translate between RDF4J values and Tripatha types.
 
 **RDF 1.2 values.**
-- A **triple term** (`<<( s p o )>>`) is a `RyaTripleTerm`: a `RyaType` with the reserved datatype `RyaSchema.TRIPLE_TERM`, whose data is the term's encoded form ([section 7.3](#73-value-encoding)). It is immutable and can only be an object. Its own object can be another triple term. A literal that claims the reserved datatype is refused.
+- A **triple term** (`<<( s p o )>>`) is a `RyaTripleTerm`: a `RyaType` with the reserved datatype `RyaSchema.TRIPLE_TERM`, whose data is the term's encoded form ([section 7.3](#73-value-encoding)). It can only be an object. It snapshots mutable components and returns defensive copies so the RDF value stays consistent with its encoded bytes. Its own object can be another triple term. A literal that claims the reserved datatype is refused.
 - A **literal with a base direction** (`"..."@ar--rtl`) has the datatype `rdf:dirLangString`, and its language field holds the tag with the direction (`ar--rtl`).
 
 **Blank nodes become IRIs.** `_:b1` is stored as the IRI `urn:tripatha/bnode/2012/07#b1` (`RyaSchema.BNODE_NAMESPACE`), and the Sail returns it as that IRI. The inference engine relies on this: it casts these values to `IRI` throughout. Only the endpoint turns them back into blank nodes, and only in its output (`BlankNodeOutput`, [section 17](#17-the-sparql-endpoint)).
@@ -1054,7 +1056,7 @@ The statistics count a triple term like any other object, and estimate a `Triple
 
 **At run time,** when the pattern's subject or object is bound (in a join, for example), the lookup is already narrow and goes to the store as usual. In a batched join such a pattern is batched only once its subject or object is bound, like an indexed pattern.
 
-**Tests:** `ObjectPrefixIT` compares every query with the setting on and off.
+**Precedence.** Before wrapping a pattern for whole-predicate slicing, `SubjectMergeOptimizer` checks for the prefix while the original filter and join parents are still visible. A slice wrapper would otherwise hide the filter even when execution fell back to one scan. `ObjectPrefixIT` compares result multisets with prefix ranges on and off, forces the single-pattern threshold to one and checks the trace with and without explicit predicate splits.
 
 ### 12.9 Comparisons as value ranges
 
@@ -1273,7 +1275,7 @@ Join … ?x a :Person                       347,303 subjects: looked up for the 
    - **A slice** reads every list as the range of its subjects in `[b_i, b_i+1)`: `p 00 o 00 b_i` up to `p 00 o 00 b_i+1`, excluded. A row is in a slice exactly when its subject is, since subjects hold no `00` or `01`.
    - **Threads:** the scans are all opened on the query thread, so the trace reports them under the merge's reason. Each slice is intersected on a daemon thread, and its matches come back in chunks, each in subject order, through a bounded queue.
    - **Order:** when lookups follow the merge (it is a join's or an OPTIONAL's left side, maybe under filters and `BIND`s), each slice has a queue of its own and the slices are emitted in subject order: the rows and their order are those of one slice, and the lookups read nearby rows. Otherwise every slice feeds one queue and the chunks come as they are ready. Emitted in order, a later slice gets only its queue's chunks (about 4,000 matches) ahead of the query thread, and nothing slow drains the first: at 100M triples 4 slices were 11 % faster than one, against 3 times at 10M ([section 20.4.2](#2042-slices-and-subjects-only-o24)). With lookups, they are the slow part, so in-order emission costs nothing there.
-   - **Closing:** a slice's thread reads and closes its own scans (RocksDB's native scanners must not be closed while another thread reads them). A slice that hasn't started when the merge is closed (a `LIMIT`) is closed by the query thread instead, and a running one is stopped and waited for.
+   - **Closing:** a slice's thread reads and closes its own scans (RocksDB's native scanners must not be closed while another thread reads them). A slice that hasn't started when the merge is closed (a `LIMIT`) is closed by the query thread instead, and running workers retain ownership of their scans. Closing cancels all `SliceQueue` instances before waiting up to five seconds in total for merge workers. Cancellation or worker failure wakes a blocked reader even before the first chunk. Workers check for cancellation while a queue is full. A failure propagates to the reader.
    - **The setting:** `query.join.mergeslices` caps the slices; 1 reads every list whole on the query thread.
 6. **Above the merge,** `SubjectMergeJoin` binds the subject on every row (`getAssuredBindingNames`), so the attribute patterns form a `BatchedJoinStep` or an entity chain over it, as over any driver.
 7. **A pattern on its own** (O7a, [section 20.4.3](#2043-a-large-pattern-on-its-own-read-as-a-merge-o7a)): a star pattern that no other list joins, such as `SELECT ?x { ?x a :C }`, its count without the entity index, or a class that drives a chain of lookups, is one subject-sorted list too. Read as a statement pattern, its cells are decoded into statements on the query thread, one after another. Read as a merge of one list, it gets items 4 and 5: subjects only, in slices on threads of their own, in order when lookups follow.
@@ -1281,6 +1283,8 @@ Join … ?x a :Person                       347,303 subjects: looked up for the 
    - **Not under a `LIMIT`** (plus its offset) shorter than the setting: one scan returns those rows sooner than slices are opened.
    - **Its rows** are the pattern's: a subject with `n` statements (graphs, labels) gives `n` rows. A pattern with a scope of its own (a `UNION`'s arm, a group) passes it on to the merge.
    - With the entity index READY, the list is read from its shards like a star's, and a count of it stays the store's (section 13.7).
+
+8. **A whole predicate** (O7b, section 20.4.6). For `?s :p ?o` with distinct unbound variables, the same size, scope and evaluation rules apply. Object-prefix and triple-term range scans take precedence. Merge workers read through `SubjectMergeSource`, which provides ordered subjects and entity-index matches without exposing the connection or DAO. `PredicateSlicePattern` retains the ordinary pattern for fallback. `RyaStoreDAO.predicateBoundaries` selects internal `po` split rows. `PredicateSliceStep` uses `PredicateSliceSource` to call `RyaStoreQueryEngine.predicateSlice` for adjacent half-open intervals on the query thread, and workers decode the statements into a shared `SliceQueue`. Bound variables or no internal split means one ordinary lookup.
 
 **Not merged:** without counters (the choice needs them), with a dataset or `query.limit`, under RDF4J's result-size or time tracking, and with the hashed row layout, whose `po` rows are not in subject order. Patterns built by inference or for an index, named-graph patterns and value conditions are left alone. A prefix or value range of `po` is sorted by value, so it can't be intersected as it streams.
 
@@ -1412,7 +1416,7 @@ Inference makes queries also return statements that follow from an **ontology** 
 | property maps | `owl:inverseOf`, `owl:propertyChainAxiom`, `rdfs:domain`, `rdfs:range` |
 | class expressions | `owl:intersectionOf`, `owl:oneOf`, and restrictions with `owl:hasValue`, `owl:someValuesFrom`, `owl:allValuesFrom`, `owl:hasSelf` |
 
-Changes to the ontology are invisible until the next refresh. Tests call `refreshGraph()` explicitly. A scheduled refresh that fails is logged and retried on the next tick. The parts are reloaded one after another, so until a refresh succeeds the ontology in memory may be partly updated.
+Changes to the ontology are invisible until the next refresh. Tests call `refreshGraph()` explicitly. A scheduled refresh that fails is logged and retried on the next tick. `OntologyLoader` builds a separate ontology for each refresh. After every stage succeeds, `InferenceEngine` publishes that generation with a single volatile assignment. A query pins one generation for both planning and lazy evaluation. A failed refresh leaves the previous generation intact. Older generations stay live while queries use them.
 
 Two kinds of reasoning still read the store at query time:
 - **Transitive closures**, followed one hop at a time from the bound end.
@@ -1734,7 +1738,9 @@ flowchart LR
 
    It shuts down with the application.
 
-The store belongs to Spring, which closes it (and its client) after the repository.
+During binding, `RyaProperties` checks the selected backend's connection settings, positive thread, batch, slice and shard counts, finite nonnegative merge ratios and nonnegative single-pattern thresholds. Unset tuning options keep their backend defaults. Refresh periods must be positive whole milliseconds. Query limits take whole seconds from 0 to 2,147,483,647. The override ceiling is independent of the default.
+
+After opening the store, the factory checks the configured labels before handing the store to Spring. Failure closes the store and preserves the original error. Spring closes an accepted store and its client after the repository.
 
 ### 17.2 Handling a request
 
@@ -1747,11 +1753,11 @@ flowchart TD
     kind -- "POST form: update=" --> u["update"]
     kind -- "POST application/sparql-update" --> u
     kind -- "GET ?update=" --> e400["400: updates need POST"]
-    q --> sec["new connection, applySecurity:<br/>auths= must be within the configured auths (else 403)"]
-    u --> secu["new connection, applySecurity:<br/>auths=, and visibility= if allowed (else 403)"]
-    sec --> ds["default-graph-uri / named-graph-uri<br/>become an RDF4J dataset"]
-    secu --> dsu["using-graph-uri / using-named-graph-uri"]
-    ds --> form{"query form"}
+    q --> sec["SparqlRequest validates query options and graph IRIs"]
+    u --> secu["SparqlRequest validates update options and graph IRIs"]
+    sec --> ds["SparqlOperations opens a connection and prepares the query"]
+    secu --> dsu["SparqlOperations opens a connection and prepares the update"]
+    ds --> form{"SparqlResults selects the writer"}
     form -- "SELECT" --> t["JSON (default), XML, CSV, TSV"]
     form -- "ASK" --> b["JSON (default), XML"]
     form -- "CONSTRUCT / DESCRIBE" --> g["Turtle (default), N-Triples, N-Quads,<br/>JSON-LD, RDF/XML, TriG"]
@@ -1760,19 +1766,24 @@ flowchart TD
     dsu --> exec["execute, then 204 No Content"]
 ```
 
-- **Tracing:** `trace=<id>` streams the request's Accumulo operations to `/sparql/trace/<id>` ([section 17.5](#175-tracing-a-query)).
-- **Formats:** `ContentNegotiation` picks the format from `Accept`, by quality and then by the client's order. The first format of each list is the default. If nothing supported is acceptable, the answer is `406`.
+`SparqlController` maps HTTP operations and scopes tracing. `SparqlRequest` captures validated immutable options before acquiring a connection. Graph parameters can repeat. The scalar `auths`, `visibility`, `timeout` and `trace` options accept one value each. `SparqlOperations` applies the options to each new connection and operation. It closes the connection after writing the last result or on failure.
+
+- **Tracing:** `trace=<id>` streams the request's storage operations to `/sparql/trace/<id>` ([section 17.5](#175-tracing-a-query)).
+- **Formats:** `ContentNegotiation` finds the most specific applicable `Accept` range for each representation, including exclusions with `q=0`. It then compares quality, client order and server order. Wildcards select primary media types. Explicitly requested aliases are emitted under their own media type. The first format of each list is the default. If nothing supported is acceptable, the answer is `406`.
 - **Time limit:** every query and update gets RDF4J's maximum execution time:
   - by default `tripatha.sparql.query-timeout` (120 s);
   - or the request's `timeout=` parameter, in whole seconds, up to `tripatha.sparql.max-query-timeout` (30 min by default; `0s` for no limit). The query page sends it from its **Timeout** field.
 - **RDF 1.2 output:** `BlankNodeOutput` restores blank nodes inside triple terms too. `DirectionJsonWriter` writes a literal's direction in SPARQL JSON as `"its:dir": "rtl"`, where RDF4J 6.1 writes `"--rtl"`.
-- **Errors:** `SparqlExceptionHandler` maps them to plain-text answers:
+- **Errors.** HTTP responses and trace status use the same `SparqlFailure` classification, including wrapped timeouts. Before the response is committed, `SparqlExceptionHandler` discards unfinished output and writes a plain-text error. After commitment it logs the failure and leaves the partial stream untouched.
 
   | Status | Cause |
   |---|---|
-  | `400` | malformed query, or a bad parameter (including a `timeout=` that isn't a positive whole number) |
+  | `400` | missing request body, malformed query, or a bad parameter (including a `timeout=` that isn't a positive whole number) |
   | `403` | `auths=` beyond the configured auths, `visibility=` while it is disabled, or `timeout=` above the maximum |
+  | `405` | unsupported method, with the `Allow` header |
   | `406` | no acceptable result format |
+  | `409` | trace id already in use |
+  | `415` | unsupported request media type, with the supported types in `Accept` |
   | `503` | timeout |
   | `500` | anything else |
 
@@ -1832,9 +1843,9 @@ sequenceDiagram
     H-->>B: end, then the stream closes
 ```
 
-- **Pairing:** the page chooses a random id and opens the stream before sending the request. `TraceHub` pairs the two, whichever arrives first. Events that arrive before the stream connects are kept (up to 5,000).
+- **Pairing:** the page chooses a random id and opens the stream before sending the request. `TraceHub` pairs the two, whichever arrives first. A late subscriber receives up to 5,000 buffered events plus a reserved final `end` event carrying the status and the number of dropped events.
 - **Expiry:** a channel whose other half never shows up is dropped after 2 minutes.
-- **The reader never slows the query:** a failed or slow send only stops the stream, never the query.
+- **Delivery.** A virtual thread per attached stream sends events in order outside the channel lock. Query threads enqueue at most 5,000 pending data events. A slow reader can lose data events, counted in `end`, while the query continues. Disconnect and shutdown wake waiting readers.
 - **Clean-up:** the request always closes the trace in a `finally`, so a pooled server thread is never left traced. Otherwise it could report another user's next request.
 - **Turning it off:** `tripatha.sparql.allow-trace=false` refuses both sides with `403`.
 
@@ -1886,7 +1897,10 @@ So any process can generate any range of entities, and a rerun after a failure o
    - **The backend's own threshold:** `TableAdmin.setTargetSize` makes `--tablet-size` the size at which the backend splits a tablet or region itself (Accumulo's `table.split.threshold`, HBase's `MAX_FILESIZE`), so tables don't split smaller as they grow. RocksDB doesn't split, and gets no split points.
    - **HBase splits in rounds:** each round splits every region holding planned points at its middle one, all at once, so n points take about log2(n) waits.
    - **The entity index** gets a tablet per shard.
-3. **`ReferenceData`** writes the ontology, 200 countries and a description of the dataset that includes its fingerprint.
+3. **Optional compaction hold** (O33). `--hold-compactions` persists ownership with each changed table, including across retries and process restarts. On Accumulo one `modifyProperties` call saves the previous explicit ratio (or inheritance) in `table.custom.tripatha.previous.major.ratio` and sets the ratio to 100. Release restores it only if the held value is unchanged. On HBase a single descriptor change disables compaction and marks `tripatha.compaction.hold` only if compaction was enabled. RocksDB ignores holds.
+4. **`ReferenceData`** writes the ontology, 200 countries and a description of the dataset that includes its fingerprint.
+
+After the last import, `compact` releases only recorded holds and requests a full compaction. `--no-wait` returns after submission. On HBase a table disabled independently stays disabled and refuses the request. HBase reports table activity asynchronously, so the loader waits for four consecutive idle polls 250 ms apart and reports a timeout after ten minutes. Idle polling cannot prove completion of a delayed request. Holds created before the ownership markers require manual review and release.
 
 ### 18.3 `load`
 
@@ -2077,12 +2091,14 @@ Each optimization has a short tag, such as `O26`, by which the code, the commit 
 | 20.3.7 | Text and geo indexes | | [15](#15-text-and-geo-search) |
 | 20.3.8 | Text planning from posting counts | O6 | [15.4](#154-text-queries-and-their-candidates) |
 | 20.3.9 | Approximate counts from the counters | O8 | [11.4](#114-graph-sizes-from-the-counters), [11.5](#115-class-and-predicate-sizes) |
+| 20.3.10 | Value-range histograms | O36 | [12.9](#129-comparisons-as-value-ranges) |
 | **20.4** | **Stars: merged, then intersected in the servers** | | |
 | 20.4.1 | Merge joins | O22 | [13.6](#136-merge-joins-a-stars-constant-patterns-intersected) |
 | 20.4.2 | Slices, and subjects only | O24 | [13.6](#136-merge-joins-a-stars-constant-patterns-intersected) |
 | 20.4.3 | A large pattern on its own, read as a merge | O7a | [13.6](#136-merge-joins-a-stars-constant-patterns-intersected) |
 | 20.4.4 | The entity index: stars intersected by the store | O23 | [13.7](#137-the-entity-index-stars-shard-by-shard) |
 | 20.4.5 | Counts by the store | O23 | [13.7](#137-the-entity-index-stars-shard-by-shard) |
+| 20.4.6 | Whole-predicate slices | O7b | [13.6](#136-merge-joins-a-stars-constant-patterns-intersected) |
 | **20.5** | **One machine: RocksDB and the native executable** | | |
 | 20.5.1 | The RocksDB backend | | [BACKENDS-STUDY.md 10](BACKENDS-STUDY.md#10-rocksdb-as-a-third-backend) |
 | 20.5.2 | Key decoding in runs | O19 | |
@@ -2099,8 +2115,9 @@ Each optimization has a short tag, such as `O26`, by which the code, the commit 
 | 20.6.8 | The Spark build's sort: keys as bytes, sorted in Spark's memory pages | O30 | [18.7](#187-the-spark-build) |
 | 20.6.9 | The Spark build's counters added up across calls without objects | O32 | [18.7](#187-the-spark-build) |
 | 20.6.10 | The DAO's counter sums keyed by bytes | O35 | [9.3](#93-counters-are-summed-before-they-are-written) |
+| 20.6.11 | File compression | O34 | `TableAdmin.setCompression` |
 | **20.7** | **10^12 triples: the work goes to the servers** (a summary across the entries) | | |
-| **20.8** | **Not done, and why** | O4, O7b, O9, O11, O12, O18, O31, O34, O36 | |
+| **20.8** | **Not done, and why** | O4, O9, O11, O12, O18, O31 | |
 
 ### 20.1 Words, measurements, and where Tripatha stands
 
@@ -2405,6 +2422,8 @@ Also part of the base ([section 11](#11-statistics-and-join-ordering)):
 
 **Measured** (join benchmark, 10M): `prefix` read 522 cells instead of 133,579; 92 → 0.7 ms on RocksDB and 72 → 2.2 ms on the Accumulo test cluster.
 
+**Interaction with O7b** (2026-12-12, RocksDB 10M, Java 25, 4 warm-ups and 12 timed runs). At `0afa3c1` the default plan hid the prefix and took 57.75 ms for 521 rows, reading 133,579 cells. With prefix precedence restored, the default took 0.75 ms for those 521 rows, reading 522 cells. In the same run, turning both prefix ranges and single-pattern rewriting off took 56.04 ms and 133,579 cells. Timings are local medians and background tests were running.
+
 #### 20.3.5 Comparisons as value ranges (O14)
 
 **The problem.** `?obs :hasResult ?v FILTER(?v > 60)` read every `:hasResult` statement for the filter to keep a few. `range-date`, a one-hour window of dates, read 240,443 cells for 5 rows, and RDF4J parsing every date for the filter took 27 to 32 % of its CPU.
@@ -2456,7 +2475,7 @@ A selective condition now drives its star: `class-value` reads the results above
 
 **Measured:** `class-value-wide` is back within 1 to 6 % of the plan without ranges, and the selective stars keep their gains. A condition most values pass pays 1 to 7.5 % for the longer count.
 
-**At scale:** the cap of a million cells misplans `class-value-mid` from 500M on, and a count that reaches it streams a million cells to the client. Histograms kept with the counters are designed for that, not built (O36, 20.8).
+**At scale:** the cap of a million cells misplans `class-value-mid` from 500M on, and a count that reaches it streams a million cells to the client. Histograms can avoid that scan (O36, section 20.3.10).
 
 **At 10^12** a ceiling of a million cells is too few for ranges of billions (20.8).
 
@@ -2523,10 +2542,26 @@ The exact count grows with the class and the counter read doesn't, so at 10^12 t
   - `xsd:dateTime`: UTC epoch day (`day ^ Integer.MIN_VALUE` as 8 hex digits).
 - **Writing:** `RyaStoreDAO` sums deltas per call in `add` and `deleteMatches` (when statistics are on) and clears `h` on `dropGraph()` of all graphs. The bulk build and Spark build capture them through the DAO; `BulkBuild.leftOut` never drops `h` 1-counters.
 - **Reading:** `DatatypeMarkers.read` fetches family `t` and (only for joined patterns, when the store's `ns` record `valueranges.histograms` matches `ValueHistograms.DEFINITION` and `query.valueranges.histograms` is on) family `h` in one scan of `eval` — zero extra round trips (`PlanningReadsIT`).
-- **Two-stage estimate (`ValueRangeOptimizer`, `ValueRangePattern`):** compute the histogram estimate first. Above `cap`, use the histogram estimate directly without scanning `po`. At or below `cap`, run O25's capped count (exact for small ranges, and corrects date-time bursts).
-- **Old stores & backfill:** no storage-version bump; stores without `valueranges.histograms` fall back to O25's capped count. `RyaStoreDAO.backfillValueHistograms()` backfills `h` by scanning `po` for predicates with tracked datatype markers.
+- **Planning reads.** `RangePlanningReads` caches metadata per predicate for a single query. A marker-only read may be upgraded once to include a histogram. The cache remembers an unavailable histogram. A count key comprises the predicate, ordered ranges and cap.
+- **Two-stage estimate.** `ValueRangeOptimizer` plans a replacement before editing the tree. `RangeEstimate` records exactly one of three alternatives for `ValueRangePattern` (uncounted, capped count or histogram). For eligible joins, compute the histogram estimate first. Above `cap`, use the histogram estimate directly without scanning `po`. At or below `cap`, run O25's capped count (exact for small ranges, and corrects date-time bursts).
+- **Old stores & backfill:** no storage-version bump; stores without `valueranges.histograms` fall back to O25's capped count. `RyaStoreDAO.backfillValueHistograms()` coordinates the flush and completion marker. `HistogramBackfill` rebuilds `h` by scanning `po` for predicates with tracked datatype markers.
 
 **Setting:** `query.valueranges.histograms` (on).
+
+**Planner refactor measurements (2026-12-12).** On RocksDB 10M, Java 25, `JoinBench` alternated defaults and `query.valueranges.histograms=false` for four warm-ups and twelve timed runs per variant. All twelve before/after comparisons had identical row, scan, range and cell counts. Medians in milliseconds follow.
+
+| Query | Default before | Default after | Histograms off after |
+|---|---:|---:|---:|
+| `range-number` | 1.27 | 1.31 | 1.20 |
+| `range-date` | 1.23 | 1.21 | 1.24 |
+| `class-value` | 7.15 | 7.24 | 6.80 |
+| `class-value-int` | 10.68 | 10.78 | 10.64 |
+| `class-value-mid` | 79.39 | 79.21 | 79.89 |
+| `class-value-wide` | 126.83 | 128.87 | 148.12 |
+
+These measurements show similar times across the refactor. The broad range read 353,095 cells with histograms and 408,964 without them. The narrower `class-value` lookup read 304 extra cells for the histogram. `RangePlanningReadsTest` verifies that two histogram requests following a marker-only read perform two metadata reads total even when the histogram is unavailable. The previous condition performed three.
+
+**Planning overhead.** A separate Java 25 probe built and optimized two joined patterns on the same integer predicate with no histogram, using an in-memory test double. Each run built a fresh query tree and optimizer. Across two JVMs per version, with 300,000 warm-up iterations and seven timed batches of 40,000 per JVM, the median per plan went from 10,212 to 10,232 allocated bytes, 977 to 999 ns of query-thread CPU and 1,001 to 1,039 ns of wall time. These small differences vary between JVMs. The measurable change in work was two metadata calls falling to one, with one capped count in both cases. This probe excludes network and storage costs.
 
 **Verified:** `ValueHistogramsTest` (ordering, accuracy within 1.5% on continuous ranges, exact integer point masses, NaN/Inf, dateTime windows), `ValueRangeIT` (with/without histograms, visibility labels, backfill on RocksDB and Accumulo), `PlanningReadsIT`, `BulkBuildLeftOutTest`, `LoaderIT` (bulk vs load cell-by-cell), and `SparkBuildIT` (Spark build vs load cell-by-cell, `h` included). Cluster measurements at 500M and 1B remain under open questions below.
 
@@ -2596,6 +2631,8 @@ Merging a list 137 times the shortest, the whole Person class, was 20 % slower t
 
 **At 10^12** this divides the time by a constant: every list still crosses to one client. That is what 20.4.4 is for.
 
+**Cancellation check** (2026-12-12). Both blocked-reader tests in `SliceCancellationTest` exceeded two seconds before the change. Both now finish within that bound. With the shared queue implementation on RocksDB 10M, `class-large` took 29.36 ms with four slices and 85.75 ms with one, returning 14,379 rows either way (4 warm-ups and 12 timed runs).
+
 #### 20.4.3 A large pattern on its own, read as a merge (O7a)
 
 **The problem.** A star pattern that no other list joins was read as one `po` range through one scanner, every cell decoded into a statement on the query thread:
@@ -2619,7 +2656,7 @@ At 100M a class of 534,313 members took 270 ms, all of it CPU on that thread.
 
 At 500M on the user's cluster, `class-scan` returned 2.67M rows in 4.2 s.
 
-**Not done:** the same for `?s :p ?o`, a whole predicate (20.8).
+Whole-predicate scans use the separate path in section 20.4.6.
 
 #### 20.4.4 The entity index: stars intersected by the store (O23)
 
@@ -2685,6 +2722,19 @@ At 500M on the user's cluster, `class-scan` returned 2.67M rows in 4.2 s.
 - `count-class` (a class's size): 45.9 → 11.6 ms (−75 %), on RocksDB 26.3 → 4.4 ms (−83 %).
 
 At 10^12 a count returns one cell per shard instead of one per matching entity.
+
+#### 20.4.6 Whole-predicate slices (O7b)
+
+A large scan with both subject and object unbound can decode statements on several threads. Section 13.6 describes eligibility and cancellation. The trace shows how many slices actually ran. `SubjectMergeIT` checks four scans, row equality and early close.
+
+On RocksDB 10M, `QueryProfile` read all 1,153,585 `rdfs:label` rows in each run. Four slices were requested and the trace showed two scans. These are separate JVMs with two warm-ups and five timed runs each.
+
+| Version | One scan, wall / JVM CPU | Two scans, wall / JVM CPU |
+|---|---:|---:|
+| Before the cancellation fix | 738.6 / 749.2 ms | 422.4 / 825.2 ms |
+| With `SliceQueue` | 758.2 / 797.1 ms | 433.0 / 841.5 ms |
+
+The second pair ran alongside integration tests. Both pairs show a wall-time gain at higher CPU cost. Differences between versions are too small to separate from machine load here. The same store had no internal split for `rdf:type`, so both configurations used one scan. See section 20.3.4 for the measured cost of losing a selective prefix.
 
 ### 20.5 One machine: RocksDB and the native executable
 
@@ -2884,6 +2934,8 @@ On the user's cluster, Spark shares four nodes with Ceph, ZooKeeper and Accumulo
 - **A CPU limit above the task slots** (O29): with a pod's limit equal to its two task slots, the workers were throttled in 78 to 87 % of the scheduler's periods while each node had 4 to 5 cores idle. The JVM's own threads (garbage collection, the compiler, the shuffle's network and compression) need CPU besides the tasks. `WORKER_CPU_LIMIT`, set to 3 apart from `WORKER_CORES` (2), took the part to 25:31 (the reduce stage −20 %).
 - **Compactions held** (O33): after the fourth import most tablets held four files, and Accumulo's default `table.compaction.major.ratio` of 3 queued about 140 major compactions. Next to the fifth part, one ZooKeeper sync took 54 s and the job's guard stopped it. With the ratio at 100 on the six large tables, the longest sync was 3.1 s; the ratio goes back afterwards, and the store compacts once, after the load. Wired into `TableAdmin` (`setCompactionsHeld`, `isCompactionsHeld`, `compact` — Accumulo `table.compaction.major.ratio=100`, HBase `setCompactionEnabled(false)`), `prepare`/`SparkBuild` (`--hold-compactions`), and the loader's `compact` command (releases held compactions and triggers a full compaction; `--no-wait` returns without waiting).
 
+The hold is reversible across processes (section 18.2). `TableAdminIT` checks repeated holds, restoration of a custom ratio, intervening edits and pre-disabled HBase tables. The cluster sync times above measure the hold itself. The ownership change affects administrative operations only.
+
 #### 20.6.8 The Spark build's sort: keys as bytes, sorted in Spark's memory pages (O30)
 
 **The problem.** At 500M on the user's cluster, sorting took about two thirds of the reduce stage's CPU: Java's sort for objects (TimSort, which Spark's shuffle uses to sort by key) 43 % in its merge loops, and the comparisons 17 %. Each cell's key was an object holding four arrays (row, family, qualifier, label), so a reduce task held millions of small objects, and every comparison followed references to them across the heap.
@@ -2949,6 +3001,10 @@ On the user's cluster, Spark shares four nodes with Ceph, ZooKeeper and Accumulo
 - **A load through the DAO** (`load` into a new RocksDB store, 10M triples, text, geo and entity indexes, 10 threads, three alternating pairs): the JVM's user CPU went from 294–305 s to 281–284 s (−6 %). In a profile of each, `CounterBatch` fell from 25 % of the loader threads' samples to 10 %. The load's time moved with the machine's load (1:43 to 2:09 either way), so it isn't a measure of this.
 - **Not measured:** the endpoint's writes. Each is one statement per call, where the batch alone takes half the time (above), and each call is flushed to the store before it returns (section 9.4), which is likely the larger cost.
 
+#### 20.6.11 File compression (O34)
+
+The loader's `prepare` and `SparkBuild` accept `--file-compression CODEC` through `TableAdmin.setCompression`. The default remains `gz`. In the Spark build measurements, gzip took 6 to 12 % of reduce CPU. Compactions also pay that cost. Snappy wrote files 3 to 4 times faster and made them 47 to 76 % larger. Check storage capacity and read performance before changing the codec.
+
 ### 20.7 10^12 triples: the work goes to the servers
 
 At 10^12 what must not happen is a client reading billions of cells to keep a few. So work moves to where the data is, and only what the answer needs comes back. This is a summary across the entries above:
@@ -2973,6 +3029,13 @@ At 10^12 what must not happen is a client reading billions of cells to keep a fe
   On 2026-11-20 the full scan per drop was kept.
 - **`purge` by recreating the tables** when its caller sees everything: it has no production caller, so it stays as it is.
 
+- **The Spark build's CPU,** from profiles of the 500M load:
+  - Kryo (the library Spark turns records into bytes with) without reference tracking (O31), tried on 2026-11-27 and rejected. At 500M its reference resolver looked like 17 % of the map stage's CPU; after O30 it was about 2 % of the reduce stage's. With `spark.kryo.referenceTracking=false` at 10M on one machine (as in 20.6.8, alternating with runs that kept it, the same 66,664,080 cells in 73 files every time):
+    - the map stage didn't change (CPU 182–224 s against 191–218 s, GC 29–43 s against 28–37 s): the profile's figure had also counted Kryo's class lookups, which run either way;
+    - the reduce stage took 3 to 4 times the CPU (1,021–1,135 s against 259–318 s), most of it system time (608–700 s against about 100 s for the whole job), with 28 million involuntary context switches against 3 million. It happened in every run without tracking, also with the code unchanged and only the setting given, and went away when the setting was turned back on.
+
+    The cause wasn't found: garbage collection stayed short (13 collections), and the files' writes went through the same buffering either way. That was one macOS machine with endpoint protection running; it hasn't been tried on the cluster. Tracking turned off for the shuffle's classes alone, or serializers of their own, weren't tried: the map stage they would help showed no gain.
+
 **Measured, and deferred:**
 - **IRI prefix codes** (O18): short codes for common IRI prefixes, measured offline on 1.5M triples written as RFiles both ways:
 
@@ -2996,16 +3059,8 @@ At 10^12 what must not happen is a client reading billions of cells to keep a fe
   - **The decision:** a spike on a 1B-triple sample decides. Go only for at least 30 % less disk, or twice the scan speed, with the label design accepted.
 
 **Not started:**
-- **A whole predicate in slices** (O7b): now built (`PredicateSlicePattern`, `PredicateSliceStep`, `RyaStoreDAO.predicateBoundaries`, `RyaStoreQueryEngine.predicateSlice`): `?s :p ?o` evaluated once per query with cardinality ≥ `query.join.mergesingle` is cut at `po`'s split points inside `:p`'s range into up to `query.join.mergeslices` slices, with scans opened on the query thread and statements decoded on slice threads (falling back to the plain step when either variable is bound or `:p` has no internal `po` splits). Verified by `SubjectMergeIT.aWholePredicateIsReadInPoSlices`.
 - **An analytics engine** (O12): no single process can stream a large share of 10^12 rows interactively. Whole-store analytics would mean Spark or Trino reading the tables, with filters and partial aggregates pushed down. The target workload doesn't need it.
-- **The Spark build's CPU,** from profiles of the 500M load:
-  - Kryo (the library Spark turns records into bytes with) without reference tracking (O31), tried on 2026-11-27 and rejected. At 500M its reference resolver looked like 17 % of the map stage's CPU; after O30 it was about 2 % of the reduce stage's. With `spark.kryo.referenceTracking=false` at 10M on one machine (as in 20.6.8, alternating with runs that kept it, the same 66,664,080 cells in 73 files every time):
-    - the map stage didn't change (CPU 182–224 s against 191–218 s, GC 29–43 s against 28–37 s): the profile's figure had also counted Kryo's class lookups, which run either way;
-    - the reduce stage took 3 to 4 times the CPU (1,021–1,135 s against 259–318 s), most of it system time (608–700 s against about 100 s for the whole job), with 28 million involuntary context switches against 3 million. It happened in every run without tracking, also with the code unchanged and only the setting given, and went away when the setting was turned back on.
 
-    The cause wasn't found: garbage collection stayed short (13 collections), and the files' writes went through the same buffering either way. That was one macOS machine with endpoint protection running; it hasn't been tried on the cluster. Tracking turned off for the shuffle's classes alone, or serializers of their own, weren't tried: the map stage they would help showed no gain;
-  - held compactions in the tools (O33): now built (20.6.7, `prepare --hold-compactions`, `SparkBuild --hold-compactions`, and `loader compact`);
-  - snappy instead of gz for a store's files (O34): files written 3 to 4 times faster, 47 to 76 % larger. gz is 6 to 12 % of the reduce stage's CPU, and every compaction pays it again. Configurable via `TableAdmin.setCompression` and `prepare`/`SparkBuild` `--file-compression CODEC` (e.g. `snappy`, `zstd`, `gz`, `none`); the default remains `gz`.
 
 **Open questions, for the cluster:**
 - **HBase's defaults:** one lookup thread and no fetching ahead (20.2.4), until measured on a cluster.
