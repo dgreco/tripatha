@@ -28,6 +28,7 @@ import org.junit.jupiter.api.Test;
 import org.tripatha.loader.gen.EntityGenerator;
 import org.tripatha.store.DatatypeMarkers;
 import org.tripatha.store.EvalStatsMutations;
+import org.tripatha.store.ValueHistograms;
 import org.tripatha.store.EvalStatsMutations.CounterPolicy;
 
 /** Which counter cells a bulk build leaves out: of the whole store, or of one part of it. */
@@ -51,6 +52,7 @@ class BulkBuildLeftOutTest {
             assertTrue(BulkBuild.leftOut(b(family), 0, 0, false, CounterPolicy.ALL, false), family);
         }
         assertFalse(BulkBuild.leftOut(b(DatatypeMarkers.FAMILY), 1, 1, false, SKIP, false));
+        assertFalse(BulkBuild.leftOut(b(ValueHistograms.FAMILY), 1, 1, false, SKIP, false));
     }
 
     @Test
@@ -64,6 +66,7 @@ class BulkBuildLeftOutTest {
             assertTrue(BulkBuild.leftOut(b(family), 0, 0, false, SKIP, true), family);
         }
         assertFalse(BulkBuild.leftOut(b(DatatypeMarkers.FAMILY), 1, 1, false, SKIP, true));
+        assertFalse(BulkBuild.leftOut(b(ValueHistograms.FAMILY), 1, 1, false, SKIP, true));
         assertFalse(BulkBuild.leftOut(b("n"), 1, 1, false, SKIP, true));
     }
 
