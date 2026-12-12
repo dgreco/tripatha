@@ -1,0 +1,150 @@
+# Phase 5 performance review
+
+**12 December 2026 · Tripatha b400107 · Java 25**
+
+Keep the current defaults. The biggest wins came from avoiding unnecessary reads and choosing a good join order. Some choices trade CPU or write cost for lower query latency. The strongest candidates for a follow-up are lookup concurrency under load, the first batch for a small `LIMIT`, and the cost of collecting histogram data for narrow ranges. Each needs its own experiment before changing production behavior.
+
+## Regression checks
+
+[CI run 48997422501](https://github.com/dgreco/tripatha/actions/runs/48997422501) passed all five jobs on [b400107](https://github.com/dgreco/tripatha/commit/b400107e7d38f94e0fd9469ebb81741ccb06236e). The next revision, `5076a2b`, changed only `website/index.html`. The table counts test executions. Some tests ran against multiple backends.
+
+| Run | Passed | Skipped | Failures or errors |
+| --- | ---: | ---: | ---: |
+| Reactor with Accumulo and coverage, including six SparkBuildIT cases | 820 | 15 | 0 |
+| RocksDB | 496 | 24 | 0 |
+| HBase with coprocessor counters | 494 | 9 | 0 |
+| HBase with increment counters, store suite | 104 | 5 | 0 |
+
+The native executable job passed. The local profile-guided executable also passed 53 smoke checks on a fresh store. JaCoCo covered 77.45% of lines, 80.77% of instructions and 70.50% of branches in the Accumulo reactor run. The separate backend jobs do not contribute to those percentages.
+
+A separate JDK 25 run of the integration suites with HBase increment counters passed 332 tests and skipped 10, with no failures or errors in 31 min 50 s. That includes 104 passes in the store tests, 183 in Sail, 11 in the loader and 34 in the endpoint. The skips include backend-specific cases and bulk import with increment counters. This overlaps the CI store suite.
+
+## Query plans on RocksDB
+
+The main comparison used an isolated copy of the generated 10M dataset with text and geo indexes on macOS arm64, 12 available processors, Oracle GraalVM JDK 25.0.5.1 and a 2–4 GiB JVM heap. Each query alternated its configurations in one JVM, with five warm-ups and 16 measured runs per configuration. Each table row compares results from the same run. Latencies are warm medians in milliseconds. Scan and cell counts come from a separate trace. The smaller differences are leads for further tests.
+
+Separate correctness checks compared full RDF4J binding sets, including duplicate counts. All 82 comparisons with 34 reference results passed across eight suites and 23 distinct query templates. All 29 templates also matched between the existing 10M store without an entity index and a freshly built 10M store with one. Twelve more checks matched the client and index-disabled variants against that same reference. Agreement across configurations does not prove that the shared evaluation code is correct.
+
+| Optimization | Query | Comparison → enabled (ms) | Decision |
+| --- | --- | ---: | --- |
+| Prefix bounds O13 | `prefix` | 60.10 → 1.05 | Keep. The scan read 522 cells instead of 133,579. |
+| Value bounds O14 | `range-date` | 104.23 → 1.71 | Keep. The scan read seven cells instead of 240,442. Numeric and double ranges also improved. |
+| Text posting counts O6 | `text-and` | 295.98 → 112.91 | Keep. Counts cut reads from 161,061 to 23,476 cells. |
+| Batched joins O15 | `star-in` | 78.18 → 30.93 | Keep. A batch size of one did win on `chain-limit` at 0.18 vs 0.36 ms, reading 18 vs 209 cells. |
+| Entity prefetch | `star-optional` | 25.22 → 9.92 | Keep for multi-link joins. It read 9,345 cells vs 3,820, so measure early exits separately. |
+| Lookup threads O16 | `star-in` | 63.98 → 30.93 | Four threads beat one for a single query. JVM CPU rose from 70 to 81 ms. |
+| Prefetch ahead O16 | `star-in` | 33.97 → 30.93 | Modest gain. On `chain-unused` both were about 8.5 ms. |
+| Subject ranges O21 | `star-in` | 30.93 → 108.50 | Leave off by default. Reads rose from 25,445 to 103,265 cells. |
+| Count unused objects O26 | `star-unused` | 9.39 → 6.67 | Keep where the backend can count efficiently. `chain-unused` improved from 9.34 to 8.53 ms. |
+| Prefetch statistics O27 | `class-attrs` | 17.56 → 16.80 | Keep. Scans fell from 25 to 21. Local timings were mixed across queries. |
+| Merge joins O22 with slicing O24 | `class-large` | 77.43 → 29.12 | Keep the planner threshold. A single slice took 86.45 ms, two took 47.50 ms and four took 29.12 ms. |
+| Capped counts O25 and histograms O36 | `class-value-wide` | 727.98 → 132.35 | Keep. Capped counting alone took 151.67 ms. The histogram avoided 55,869 reads relative to that case. |
+
+**Where the benefit stops.** On `class-large`, four slices used 114 ms of JVM CPU vs 90 ms for one. The small `class-2` took 5.2–5.4 ms across settings. The narrow `class-value` took 6.24 ms with count estimates disabled, 6.61 ms with capped counts and 7.17 ms with histograms enabled. Reading the histogram added 304 cells there. A test of cheaper metadata reads should also include the wide query to catch join-order regressions.
+
+**Skipping redundant deduplication (O17).** A temporary test build forced the deduplication path on disjoint ranges. At one lookup thread with prefetch ahead disabled, six warm-ups and 20 timed runs, skipping that work reduced `star-in` from 69.51 to 66.05 ms and `chain` from 19.59 to 17.91 ms. All five medians favored the existing guard. JVM CPU was mixed and HBase tests were running, so the exact size of the gain is uncertain.
+
+### Entity index and scale
+
+Keep the entity index (O23) optional. It helped star queries at both sizes. On the 10M store, `class-large` read 14,382 cells through the native intersection vs 247,667 with indexes disabled. The entity table alone occupied 464 MB. `class-value` took about 5 ms either way.
+
+| Query | 1M without index → native (ms) | 10M without index → native (ms) | 10M client intersection setting (ms) |
+| --- | ---: | ---: | ---: |
+| `class-3` | 4.31 → 1.28 | 11.68 → 3.20 | 13.75 |
+| `class-attrs` | 5.76 → 1.85 | 16.98 → 5.38 | 18.26 |
+| `class-large` | 9.02 → 2.22 | 27.51 → 11.20 | 24.85 |
+| `class-count` | 9.09 → 1.79 | 26.55 → 10.73 | 23.76 |
+
+The control used `query.useindex=false` on the same store. The client setting used `query.entityindex.servers=false`, which also allows the planner to choose another path. Compare variants within each size. The 1M JVM saw 12 processors and the 10M JVM saw six. The latter store was bulk-built in 106 s, 124 s including compaction, from 9,998,249 generated triples.
+
+**Selective reads.** With six processors at both sizes, two passes ran in the order 1M, 10M, 10M, 1M. Each run drew 100 anchors from the same first 130,000 entities. The eight queries had similar read counts across sizes. For example, `sel-star` read 315 cells at each size and `sel-class` read 113. The two 1M `sel-star` medians differed substantially (7.20 and 3.00 ms) while the 10M medians were 2.98 and 3.05 ms. This supports bounded reads for these inputs. It does not show that bigger stores are faster. In a separate scan test, batches of 1,000 lookups at four threads took 6.19 ms at 1M and 7.37 ms at 10M. The long scans returned 2.09M and 2.42M cells/s respectively.
+
+## HTTP concurrency on the 10M store
+
+The local client used keep-alive connections, one outstanding request per client, and equal numbers of `lookup`, `prefix`, `star-optional` and `star-in` SELECT requests. The latter returned 7,281 rows and dominated the tail. The requests used the same warmed inputs and TSV output. The load generator and endpoint shared a host. Each process checked ten complete results against the pilot using sorted rows, including duplicates. All 14,592 timed responses passed status and row-count checks, including 384 traced requests.
+
+Each main row pools two 384-request trials with opposite concurrency order. Throughput divides total requests by total elapsed time. Latencies are nearest-rank percentiles in milliseconds. First row means the first received buffer containing a complete data row. CPU is server process CPU time per request. RSS is the larger end-of-trial sample in MiB. Both JVM configurations used G1 with a fixed 2 GiB heap. Only `tripatha.join-lookup-threads` changed.
+
+| Lookup threads | Clients | Requests/s | Complete p50 / p95 / p99 | First row p50 / p95 / p99 | CPU ms | RSS MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 1 | 72.8 | 2.80 / 38.05 / 41.81 | 2.10 / 3.35 / 3.79 | 35.2 | 2109 |
+| 4 | 4 | 179.5 | 5.48 / 66.69 / 75.88 | 2.65 / 5.45 / 7.53 | 39.9 | 1940 |
+| 4 | 8 | 201.2 | 11.26 / 130.42 / 166.98 | 2.83 / 7.44 / 10.07 | 38.0 | 1894 |
+| 4 | 16 | 210.0 | 30.74 / 272.13 / 379.15 | 4.61 / 29.26 / 43.95 | 37.0 | 1905 |
+| 4 | 32 | 233.3 | 54.93 / 455.59 / 639.84 | 12.37 / 62.00 / 138.76 | 36.3 | 1931 |
+| 4 | 64 | 221.1 | 221.08 / 749.94 / 1008.53 | 44.48 / 303.10 / 325.95 | 37.3 | 1876 |
+| 1 | 1 | 40.5 | 2.86 / 70.75 / 75.60 | 2.14 / 3.18 / 3.56 | 29.1 | 1973 |
+| 1 | 4 | 143.6 | 3.26 / 83.13 / 87.86 | 1.86 / 3.73 / 4.95 | 30.5 | 1972 |
+| 1 | 8 | 221.6 | 10.19 / 106.97 / 129.34 | 2.58 / 6.11 / 7.92 | 34.5 | 1908 |
+| 1 | 16 | 246.2 | 20.94 / 232.99 / 290.83 | 3.01 / 10.47 / 14.23 | 33.9 | 1866 |
+| 1 | 32 | 248.1 | 36.73 / 448.10 / 614.26 | 4.81 / 38.09 / 71.33 | 33.4 | 1846 |
+| 1 | 64 | 240.7 | 134.82 / 781.93 / 1158.91 | 36.18 / 193.09 / 250.41 | 34.9 | 1904 |
+
+The default delivered 72.8 requests/s at one client vs 40.5 for one lookup thread. At 16 clients the single-thread setting delivered 246.2 vs 210.0 requests/s and improved p95 from 272 to 233 ms. At 64 clients it still delivered more throughput but had worse p99. With either setting, increasing concurrency from 32 to 64 reduced throughput and made the tail much longer. These short trials indicate where to test a busy deployment. They cannot establish a capacity limit.
+
+**Tracing and cancellation.** Two additional matched pairs at 16 clients used 192 queries per condition per pass. Following every query over SSE reduced throughput from 211.5 to 153.0 requests/s, raised response p95 from 270 to 324 ms and increased server CPU from 38.3 to 52.9 ms per request. Throughput includes opening and draining the trace connection. Response latency ends with the query body. No trace reported a dropped event or an unclosed scan. Use tracing selectively.
+
+In three diagnostic runs, a one-second timeout returned HTTP 503 after 1.01 s and ended all 340–359 observed scans per run. Disconnecting after the first response buffer closed all three scans each time. The next lookup returned HTTP 200 within 3 ms after each diagnostic. Delaying the SSE reader by one second did not stall the query, though loopback buffering limits what this proves about slow consumers.
+
+**JVM profile.** All four JVM process logs reported zero full collections. The longest logged GC pause was 17.4 ms including warm-up and diagnostics. A separate four-second JFR recording covered 832 extra requests at 16 and 64 clients. It recorded up to 258 active JVM threads, 20 GC pauses totaling 168 ms and 15 monitor-entry events. Of 462 Java execution samples, the nearest Tripatha frame was `SparqlResults.write` in 56 and `KeyRange.hashCode` in 55. RocksDB seeks accounted for 70 of 133 native method samples. Byte arrays led weighted allocation samples both before and after excluding the first sample on each thread. The weights were sensitive to that exclusion, so they support investigating allocation sites rather than estimating bytes per request. A longer profile should examine range construction, hashing and result writing.
+
+### Native executable
+
+Both native executables used a fixed 2 GiB heap and the same 10M store. The profile-guided build trained on the same benchmark family at 1M. Its result here should be checked on unrelated workloads.
+
+| Build | Clients | Requests/s | Complete p50 / p95 / p99 | First row p50 / p95 / p99 | CPU ms | RSS MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Plain | 1 | 73.5 | 2.02 / 38.47 / 40.31 | 0.90 / 2.67 / 2.85 | 32.4 | 860 |
+| Plain | 16 | 166.6 | 39.18 / 314.20 / 429.67 | 4.55 / 34.75 / 57.18 | 36.8 | 886 |
+| Plain | 64 | 137.1 | 289.73 / 1173.56 / 1514.73 | 115.03 / 306.94 / 509.53 | 36.4 | 948 |
+| Profile-guided | 1 | 85.1 | 2.16 / 33.43 / 36.48 | 1.27 / 2.31 / 2.77 | 28.6 | 907 |
+| Profile-guided | 16 | 195.6 | 33.87 / 266.00 / 341.54 | 4.59 / 31.29 / 73.42 | 32.0 | 932 |
+| Profile-guided | 64 | 166.4 | 229.29 / 978.95 / 1187.20 | 84.40 / 245.19 / 393.50 | 31.4 | 972 |
+
+Profile guidance raised native throughput by roughly 16–21% at the three measured loads. The JVM with default lookups still delivered more throughput at 16 and 64 clients. Native end-of-trial RSS samples stayed below 1 GiB. From process launch to the Tomcat startup log, the four JVM processes took 1.56–1.97 s, the plain native processes 0.53–0.64 s and the profile-guided ones 0.43–0.52 s. Polling resolution was about 0.1 s.
+
+## Loading and Spark
+
+Six fresh RocksDB stores used four workers, blocks of 1,000 entities and 1,000,222 generated statements plus reference data. Each configuration ran twice in reverse order on the second pass. These are averages of elapsed times for separate CLI processes, including JVM startup. Disk size is allocated space for the database directory. Temporary sort files are excluded.
+
+| Path with text and geo indexes | Load or build (s) | Compact (s) | Combined (s) | CPU for load or build (s) | Before → after compact (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| DAO without entity index | 11.33 | 6.11 | 17.44 | 29.62 | 1,337 → 281 |
+| DAO with entity index | 13.07 | 6.76 | 19.83 | 32.46 | 1,546 → 328 |
+| Bulk with entity index | 15.02 | 3.41 | 18.44 | 59.76 | 297 → 284 |
+
+Bulk import reduced compaction time but spent more CPU building files. Keep both paths. At this size the case for bulk import is a smaller database before compaction and fewer stored counters. The two-run timing difference is too small to choose a universal winner.
+
+Each store passed verification on 2,000 entities and 14,943 visible statements. Ordered SHA-256 digests matched across all shared statement and secondary index tables, including timestamps. Each statement table had 1,002,056 cells. The bulk build stored 588,420 `eval` cells vs 2,113,846 for the DAO. For the logical comparison, marker presence counted once, eligible explicit singleton statistics were ignored, histogram counts were retained and graph and namespace metadata timestamps were excluded. All six stores agreed on the resulting statistics. Namespace metadata differed with the index configuration as expected.
+
+### Spark on local Accumulo
+
+A fresh MiniAccumulo cluster received a Spark `local[4]` build with a 3 GiB heap, 12 generator tasks, 32 MB target files and `spark.shuffle.sort.bypassMergeThreshold=1`. Two writes of 1,000,222 statements each produced 6,868,850 cells in 44 files, with 9,359,176 shuffle records and no reported spills. The first write took 12.4 s and the repeat took 9.1 s, including planning. One import took 2.7 s and the same 2,000-entity verification passed. The difference between the two writes includes JVM warm-up.
+
+Keep page sorting (O30). This run exercised the current sorter. The comparative evidence is the earlier 10M experiment in [ARCH §20.6.8](ARCH.md#2068-the-spark-builds-sort-keys-as-bytes-sorted-in-sparks-memory-pages-o30), where reduce-stage GC fell from 72–166 s to 5–9 s. The local run cannot establish distributed throughput or spill performance.
+
+### What the counter implementations save
+
+The isolated trials alternated implementations for 12 warm-ups and 24 timed repetitions per implementation. The generated inputs included named graphs, labels and RDF 1.2 terms. Checks compared all output keys and deltas. Allocation numbers are per-thread medians from the JVM, excluding generation of inputs.
+
+| Operation | Baseline → current median (ms) | Allocated MB per operation |
+| --- | ---: | ---: |
+| DAO O35, all counters, 9,015 statements | 11.44 → 4.12 | 24.66 → 9.91 |
+| DAO O35, skip eligible subject ones | 10.95 → 4.00 | 20.48 → 8.22 |
+| Spark O32, new single table | 6.17 → 7.08 | 6.32 → 3.12 |
+| Spark O32, reused call and task tables | 11.10 → 5.52 | 7.89 → 0 measured |
+
+O35 used the project's `ReferenceCounterBatch` as its baseline. O32 compared a `HashMap<ByteBuffer, Long>` with `CounterSums` on 67,867 already encoded deltas, yielding 59,993 keys. The reuse case merged ten calls into a task table. Zero measured allocation covers only the warmed aggregation loop. Encoding, output objects and the rest of the Spark job still allocate. Keep the reusable tables. A fresh table for every operation would lose much of the benefit.
+
+## Scope and next decisions
+
+HBase integration tests overlapped the scale, ingestion and isolated counter measurements. Use those timings as directional evidence. The initial 10M query comparisons and the HTTP trials ran separately from the HBase suite. This review used synthetic data on one machine. It did not measure cold disks, a remote network or a sustained production workload.
+
+No distributed 100M, 500M or 1B run was made. No dedicated cluster was supplied and the machine had about 35 GiB free. For capacity planning only, the earlier compacted 500M cluster result in [ARCH §20.1](ARCH.md#201-words-measurements-and-where-tripatha-stands) gives 145.8 bytes per triple with all three indexes. At that density, one copy of a trillion triples would take about 146 TB before replication, compaction headroom and temporary files. It gives no latency or throughput guarantee.
+
+Recommended follow-up experiments, in order of priority, are below. No code change or default change is part of this review.
+
+1. Repeat the one-thread and four-thread comparison with longer traffic runs, varied inputs, real response sizes and a separate load generator. Compare p95 and p99 at the same offered rate before proposing a different setting for busy endpoints.
+2. Test a smaller first lookup window for low limits. Include filters, duplicate bindings and OPTIONAL joins so a smaller window cannot truncate valid answers. Check full-result throughput as well as time to first row.
+3. Investigate when a narrow value range can avoid histogram reads without an extra round trip. Retain the wide and medium cases and repeat on both distributed backends.
+4. On dedicated clusters, measure 100M, 500M and 1B with the same seeds and common anchors. Track cold and warm reads, per-server CPU, bytes transferred, Spark spill and GC, compaction debt and disk headroom. Recheck correctness at each size before extrapolating.

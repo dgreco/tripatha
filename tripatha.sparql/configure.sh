@@ -316,8 +316,9 @@ if $text_index; then
   ask text_predicates "Predicates to text-index, full IRIs separated by commas (empty: all)" "" iri_list
 fi
 yesno geo_index "Keep the GeoSPARQL index" n
+yesno entity_index "Keep the entity index (faster star joins; answer y if the store already has one)" n
 rebuild=false
-if $text_index || $geo_index; then
+if $text_index || $geo_index || $entity_index; then
   yesno rebuild "Build the indexes over statements already in the store when it starts (needed once if the store has data)" n
 fi
 yesno inference "Query-time OWL/RDFS inference" n
@@ -372,6 +373,7 @@ else
   args+=("--tripatha.accumulo.client-properties=$client_properties")
 fi
 args+=("--tripatha.table-prefix=$prefix" "--tripatha.text-index=$text_index" "--tripatha.geo-index=$geo_index")
+$entity_index && args+=("--tripatha.entity-index=true")
 [ -z "$text_predicates" ] || args+=("--tripatha.text-index-predicates=$text_predicates")
 $rebuild && args+=("--tripatha.rebuild-indexes=true")
 args+=("--tripatha.inference=$inference" "--tripatha.stats=$stats")

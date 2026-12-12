@@ -2181,6 +2181,16 @@ On 2026-11-19, before the work of 20.2.4, 20.2.5, 20.2.7 and 20.5, the same comp
 - **On disk:** 145.8 bytes per triple, one copy, so about 146 TB at 10^12. Per triple: `spo` 21.5 B, `po` 19.9, `osp` 21.6, `eval` 19.0, `text` 40.6, `entity` 22.1, `geo` 0.9, `textcount` 0.3.
 - **One client's reads:** a long scan of `spo` ran at 147,000 cells a second cold and 160,000 warm. A lookup alone took 12.2 ms cold and 9.1 ms warm (p50). 1,000 lookups in one batch took 2.9 s on one thread and 0.28 s on 16.
 
+#### 20.1.1 Local validation on 12 December 2026
+
+The [phase 5 review](PERFORMANCE-REVIEW.md) records the queries, controls, costs and limits of the measurements on `b400107`. The main 10M RocksDB comparisons alternated configurations on the same store, with five warm-ups and 16 timed runs per query and configuration.
+
+- **Read less.** Prefix bounds (O13) cut the median for `prefix` from 60.10 to 1.05 ms. On `class-value-wide`, disabling count estimates gave 727.98 ms, capped counts alone (O25) gave 151.67 ms and adding histograms (O36) gave 132.35 ms. The histogram read cost 304 extra cells on the narrower `class-value`.
+- **Pay for parallelism where it helps.** On `class-large` without the entity index, four merge slices (O24) cut the median from 86.45 to 29.12 ms and raised JVM CPU from 90 to 114 ms. In a separate mixed HTTP test, four lookup threads (O16) beat one at one client (72.8 vs 40.5 requests/s). At 16 clients one thread won (246.2 vs 210.0 requests/s).
+- **Budget for the optional index.** On a separate 10M store the entity table (O23) occupied 464 MB. Native intersection cut `class-large` from 27.51 to 11.20 ms against the index-disabled control. `class-value` took about 5 ms either way. At 1M the index added 46 MiB to the compacted DAO-loaded store and 1.74 s to the load.
+
+These figures describe one warm local workload. Use the cluster measurements above for distributed capacity estimates.
+
 ### 20.2 Joins: fewer round trips
 
 RDF4J joins by nested loop ([section 4.4](#44-evaluation)): for each row of the left side, it evaluates the right side with that row's values filled in. On Tripatha that is one lookup per row, and on a cluster each lookup is a round trip. A join of 100,000 rows is then 100,000 round trips, one after the other. On the Accumulo test cluster the join benchmark's joins spent 94 to 97 % of their time waiting for the store, and the client's own CPU was 2 to 3 % of it.

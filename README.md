@@ -287,7 +287,7 @@ tripatha.sparql/configure.sh                        # asks for the settings, wri
 - **Java and the jar:** the paths, and the heap size.
 - **Connection:** either the ZooKeeper servers, instance name and user, or an `accumulo-client.properties` file.
 - **Password source:** where the launch script gets the password when it starts: the terminal, the `TRIPATHA_ACCUMULO_PASSWORD` variable, or a file only you can read. The password is never stored in the script.
-- **Store:** table prefix, text and geo indexes, inference and statistics.
+- **Store:** table prefix, text, geo and entity indexes, inference and statistics.
 - **Security:** the visibility labels requests may read, and the label written on inserted data.
 - **Server:** port, listen address, query timeout, the longest timeout a request may ask for, and whether requests may be traced.
 
