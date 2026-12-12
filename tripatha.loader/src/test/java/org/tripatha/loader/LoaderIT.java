@@ -61,6 +61,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.tripatha.store.StoreRdfConfiguration;
 import org.tripatha.store.DatatypeMarkers;
 import org.tripatha.store.EvalStatsMutations;
+import org.tripatha.store.ValueHistograms;
 import org.tripatha.store.RyaStoreDAO;
 import org.tripatha.store.index.IndexManager;
 import org.tripatha.store.index.IndexSearcher;
@@ -467,6 +468,15 @@ class LoaderIT extends StoreITBase {
                             sum, Long::sum);
                 }
             });
+        }
+        for (final RyaStatement st : statements) {
+            final ValueHistograms.Key hk = ValueHistograms.Key.of(st);
+            if (hk != null) {
+                expectedCounts.merge(cell(hk.predicate().getBytes(StandardCharsets.UTF_8),
+                        ValueHistograms.FAMILY.getBytes(StandardCharsets.UTF_8),
+                        hk.qualifier().getBytes(StandardCharsets.UTF_8),
+                        hk.visibility().getBytes(StandardCharsets.ISO_8859_1)), 1L, Long::sum);
+            }
         }
         final Set<String> expectedMarkers = statements.stream()
                 .map(st -> cell(st.getPredicate().getData().getBytes(StandardCharsets.UTF_8),
