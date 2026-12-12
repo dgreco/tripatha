@@ -45,7 +45,7 @@ public class RyaStoreConfiguration {
      */
     @Bean(destroyMethod = "close")
     Store ryaStore(final RyaProperties props) {
-        final String backend = props.backend().trim().toLowerCase(java.util.Locale.ROOT);
+        final String backend = props.backend();
         final Properties settings = switch (backend) {
             case "accumulo" -> accumuloSettings(props);
             case "hbase" -> hbaseSettings(props);
@@ -58,16 +58,28 @@ public class RyaStoreConfiguration {
         } catch (final IllegalArgumentException e) {
             throw new IllegalStateException("Can't open the " + backend + " store: " + e.getMessage(), e);
         }
-        // A backend that drops unheld labels instead of refusing the read (HBase) would silently
-        // return fewer rows: refuse to start instead.
-        final List<String> unreadable = store.access().unreadableLabels(props.sparql().authorizations());
-        if (!unreadable.isEmpty()) {
-            store.close();
-            throw new IllegalStateException("tripatha.sparql.authorizations names labels that " + store.access().whoami()
-                    + " can't read on " + backend + ": " + unreadable + ". Register and grant them with the loader's labels "
-                    + "command (it also writes the canaries this check reads).");
+        return checkAccess(store, backend, props.sparql().authorizations());
+    }
+
+    /** Spring only takes ownership once the bean factory method returns successfully. */
+    static Store checkAccess(final Store store, final String backend, final List<String> authorizations) {
+        try {
+            final var access = store.access();
+            final List<String> unreadable = access.unreadableLabels(authorizations);
+            if (!unreadable.isEmpty()) {
+                throw new IllegalStateException("tripatha.sparql.authorizations names labels that " + access.whoami()
+                        + " can't read on " + backend + ": " + unreadable + ". Register and grant them with the loader's labels "
+                        + "command (it also writes the canaries this check reads).");
+            }
+            return store;
+        } catch (final RuntimeException | Error failure) {
+            try {
+                store.close();
+            } catch (final RuntimeException | Error closeFailure) {
+                failure.addSuppressed(closeFailure);
+            }
+            throw failure;
         }
-        return store;
     }
 
     // The keys below are those of each backend's StoreProvider. They are spelled out here, not
@@ -75,9 +87,6 @@ public class RyaStoreConfiguration {
 
     private static Properties accumuloSettings(final RyaProperties props) {
         final RyaProperties.Accumulo acc = props.accumulo();
-        if (acc == null) {
-            throw new IllegalStateException("Set tripatha.accumulo.client-properties, or tripatha.accumulo.instance/zookeepers/user/password");
-        }
         final Properties settings = new Properties();
         // The file may leave the password out; tripatha.accumulo.password (TRIPATHA_ACCUMULO_PASSWORD) fills it in.
         set(settings, "accumulo.password", acc.password());
@@ -85,10 +94,9 @@ public class RyaStoreConfiguration {
             settings.setProperty("accumulo.client-properties", acc.clientProperties());
             return settings;
         }
-        settings.setProperty("accumulo.instance", required(acc.instance(), "tripatha.accumulo.instance"));
-        settings.setProperty("accumulo.zookeepers", required(acc.zookeepers(), "tripatha.accumulo.zookeepers"));
-        settings.setProperty("accumulo.user", required(acc.user(), "tripatha.accumulo.user"));
-        required(acc.password(), "tripatha.accumulo.password");
+        settings.setProperty("accumulo.instance", acc.instance());
+        settings.setProperty("accumulo.zookeepers", acc.zookeepers());
+        settings.setProperty("accumulo.user", acc.user());
         return settings;
     }
 
@@ -108,7 +116,7 @@ public class RyaStoreConfiguration {
 
     private static Properties rocksdbSettings(final RyaProperties props) {
         final Properties settings = new Properties();
-        settings.setProperty("rocksdb.path", required(props.rocksdb().path(), "tripatha.rocksdb.path"));
+        settings.setProperty("rocksdb.path", props.rocksdb().path());
         return settings;
     }
 
@@ -165,12 +173,5 @@ public class RyaStoreConfiguration {
             sail.getInferenceEngine().setRefreshGraphSchedule(props.inferenceRefresh().toMillis());
         }
         return new SailRepository(sail);
-    }
-
-    private static String required(final String value, final String name) {
-        if (!StringUtils.hasText(value)) {
-            throw new IllegalStateException(name + " must be set");
-        }
-        return value;
     }
 }

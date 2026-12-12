@@ -200,7 +200,7 @@ final class ValueRanges {
 
         /**
          * Estimates how many statements of {@code datatypes} satisfy these comparisons using the
-         * predicate's value histogram (ARCH.md 20.8, O36).
+         * predicate's value histogram (ARCH.md 20.3.10, O36).
          */
         double estimate(final Collection<String> datatypes, final ValueHistograms.PredicateHistogram histogram) {
             if (!bounded() || (numbers && times) || histogram == null) {

@@ -501,4 +501,35 @@ public class SparqlEndpointIT {
         assertEquals(200, r.statusCode(), r.body());
         return r.body().replace(" ", "").contains("\"boolean\":true");
     }
+
+    @Test
+    void mediaRangesRespectExclusionsAndAliases() throws Exception {
+        final String select = "SELECT * WHERE { ?s ?p ?o }";
+        final String json = "application/sparql-results+json";
+        final HttpResponse<String> alternative = get(select, "*/*, " + json + ";q=0");
+        assertEquals(200, alternative.statusCode());
+        assertTrue(alternative.headers().firstValue("Content-Type").orElseThrow().startsWith("application/sparql-results+xml"));
+        assertEquals(406, get(select, "application/*;q=0, text/*;q=0, */*;q=1").statusCode());
+        final HttpResponse<String> csv = get(select, "application/*;q=0.9, " + json + ";q=0.1, text/csv;q=1");
+        assertTrue(csv.headers().firstValue("Content-Type").orElseThrow().startsWith("text/csv"));
+        final HttpResponse<String> alias = get(select, "application/json, " + json + ";q=0");
+        assertTrue(alias.headers().firstValue("Content-Type").orElseThrow().startsWith("application/json"));
+        assertEquals(406, get("ASK {}", "application/*;q=0, */*;q=0.1").statusCode());
+    }
+
+    @Test
+    void mvcErrorsRetainTheirProtocolStatusAndHeaders() throws Exception {
+        final HttpResponse<String> method = http.send(HttpRequest.newBuilder(uri("")).PUT(
+                HttpRequest.BodyPublishers.ofString("ASK {}")).build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(405, method.statusCode(), method.body());
+        assertTrue(method.headers().firstValue("Allow").orElseThrow().contains("POST"));
+        final HttpResponse<String> media = post("image/png", "ASK {}", null);
+        assertEquals(415, media.statusCode(), media.body());
+        assertTrue(media.headers().firstValue("Accept").orElseThrow().contains(SparqlController.SPARQL_QUERY));
+        final HttpResponse<String> empty = post(SparqlController.SPARQL_QUERY, "", null);
+        assertEquals(400, empty.statusCode(), empty.body());
+        for (final HttpResponse<String> error : List.of(method, media, empty)) {
+            assertTrue(error.headers().firstValue("Content-Type").orElseThrow().startsWith("text/plain"), error.body());
+        }
+    }
 }

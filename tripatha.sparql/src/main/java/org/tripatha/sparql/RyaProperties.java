@@ -21,10 +21,13 @@ package org.tripatha.sparql;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.bind.DefaultValue;
+import org.springframework.util.Assert;
+import org.springframework.util.StringUtils;
 
 /**
  * Settings under {@code tripatha.*}.
@@ -63,7 +66,7 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
  * @param geoIndex whether to keep the geospatial index that speeds up GeoSPARQL filters
  * @param entityIndex whether to keep the entity index, in which stars of constant patterns are
  *        intersected shard by shard (ARCH.md 20.4.4, O23).
- * @param entityIndexShards its shard count; unset takes the count it was built with..
+ * @param entityIndexShards its shard count; unset takes the count it was built with.
  * @param rebuildIndexes whether to build, at startup, indexes that don't cover the stored
  *        statements yet (turned on over existing data, or redefined).
  * @param sparql endpoint behavior.
@@ -93,6 +96,40 @@ public record RyaProperties(
         Integer entityIndexShards,
         @DefaultValue("false") boolean rebuildIndexes,
         @DefaultValue Sparql sparql) {
+
+    public RyaProperties {
+        backend = backend.trim().toLowerCase(Locale.ROOT);
+        switch (backend) {
+            case "accumulo" -> {
+                Assert.notNull(accumulo, "Set tripatha.accumulo.client-properties or the individual Accumulo settings");
+                if (!StringUtils.hasText(accumulo.clientProperties())) {
+                    Assert.hasText(accumulo.instance(), "tripatha.accumulo.instance must be set");
+                    Assert.hasText(accumulo.zookeepers(), "tripatha.accumulo.zookeepers must be set");
+                    Assert.hasText(accumulo.user(), "tripatha.accumulo.user must be set");
+                    Assert.hasText(accumulo.password(), "tripatha.accumulo.password must be set");
+                }
+            }
+            case "hbase" -> {
+                Assert.hasText(hbase.labelsTable(), "tripatha.hbase.labels-table must be set");
+                final String mode = hbase.counters().trim();
+                Assert.isTrue("coprocessor".equalsIgnoreCase(mode) || "increment".equalsIgnoreCase(mode),
+                        "tripatha.hbase.counters must be coprocessor or increment");
+            }
+            case "rocksdb" -> Assert.hasText(rocksdb.path(), "tripatha.rocksdb.path must be set");
+            default -> throw new IllegalArgumentException("tripatha.backend must be accumulo, hbase or rocksdb");
+        }
+        Assert.isTrue(inferenceRefresh.isPositive() && inferenceRefresh.getNano() % 1_000_000 == 0
+                && inferenceRefresh.compareTo(Duration.ofMillis(Long.MAX_VALUE)) <= 0,
+                "tripatha.inference-refresh must be a positive whole number of milliseconds");
+        Assert.isTrue(joinBatchSize > 0, "tripatha.join-batch-size must be positive");
+        Assert.isTrue(joinMergeRatio == null || (Double.isFinite(joinMergeRatio) && joinMergeRatio >= 0),
+                "tripatha.join-merge-ratio must be finite and nonnegative");
+        Assert.isTrue(joinMergeSlices == null || joinMergeSlices > 0, "tripatha.join-merge-slices must be positive");
+        Assert.isTrue(joinMergeSingle == null || joinMergeSingle >= 0, "tripatha.join-merge-single must be nonnegative");
+        Assert.isTrue(joinLookupThreads == null || joinLookupThreads > 0, "tripatha.join-lookup-threads must be positive");
+        Assert.isTrue(entityIndexShards == null || entityIndexShards > 0, "tripatha.entity-index-shards must be positive");
+        textIndexPredicates = List.copyOf(textIndexPredicates);
+    }
 
     /**
      * Either {@code clientProperties} (path to an {@code accumulo-client.properties} file) or
@@ -135,6 +172,10 @@ public record RyaProperties(
             @DefaultValue("coprocessor") String counters,
             String countersJar,
             String user) {
+        public HBase {
+            site = List.copyOf(site);
+            conf = Map.copyOf(conf);
+        }
     }
 
     /**
@@ -157,5 +198,15 @@ public record RyaProperties(
             @DefaultValue("120s") Duration queryTimeout,
             @DefaultValue("30m") Duration maxQueryTimeout,
             @DefaultValue("true") boolean allowTrace) {
+        public Sparql {
+            authorizations = List.copyOf(authorizations);
+            checkTimeout("query-timeout", queryTimeout);
+            checkTimeout("max-query-timeout", maxQueryTimeout);
+        }
+
+        private static void checkTimeout(final String name, final Duration duration) {
+            Assert.isTrue(!duration.isNegative() && duration.getNano() == 0 && duration.toSeconds() <= Integer.MAX_VALUE,
+                    "tripatha.sparql." + name + " must be a whole number of seconds between 0 and " + Integer.MAX_VALUE);
+        }
     }
 }

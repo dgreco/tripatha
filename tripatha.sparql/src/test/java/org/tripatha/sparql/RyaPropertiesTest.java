@@ -1,0 +1,78 @@
+/*
+ * Copyright 2026 David Greco
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.tripatha.sparql;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.time.Duration;
+import java.util.Map;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.springframework.boot.context.properties.bind.BindException;
+import org.springframework.boot.context.properties.bind.Binder;
+import org.springframework.boot.context.properties.source.MapConfigurationPropertySource;
+
+class RyaPropertiesTest {
+    static RyaProperties bind(final Map<String, String> properties) {
+        return new Binder(new MapConfigurationPropertySource(properties)).bind("tripatha", RyaProperties.class).get();
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "join-batch-size,0", "join-lookup-threads,-1", "join-merge-slices,0", "join-merge-single,-1",
+        "join-merge-ratio,NaN", "join-merge-ratio,Infinity", "join-merge-ratio,-1", "entity-index-shards,0",
+        "inference-refresh,0s", "inference-refresh,PT0.0001S", "inference-refresh,-1s",
+        "sparql.query-timeout,50ms", "sparql.query-timeout,-1s", "sparql.query-timeout,2147483648s",
+        "sparql.max-query-timeout,1500ms", "sparql.max-query-timeout,-1s"
+    })
+    void invalidSettingsFailBeforeOpeningAStore(final String key, final String value) {
+        final BindException error = assertThrows(BindException.class, () -> bind(Map.of(
+                "tripatha.backend", "rocksdb", "tripatha.rocksdb.path", "example", "tripatha." + key, value)));
+        Throwable cause = error;
+        while (cause.getCause() != null) {
+            cause = cause.getCause();
+        }
+        assertTrue(cause.getMessage().contains("tripatha." + key), cause::toString);
+    }
+
+    @Test
+    void zeroAndUnsetHaveSeparateMeanings() {
+        final RyaProperties props = bind(Map.of("tripatha.backend", "rocksdb", "tripatha.rocksdb.path", "example",
+                "tripatha.join-merge-single", "0", "tripatha.join-merge-ratio", "0",
+                "tripatha.sparql.query-timeout", "0s", "tripatha.sparql.max-query-timeout", "0s"));
+        assertEquals(0, props.joinMergeSingle());
+        assertEquals(0.0, props.joinMergeRatio());
+        assertNull(props.joinLookupThreads());
+        assertNull(props.joinMergeSlices());
+        assertEquals(Duration.ZERO, props.sparql().queryTimeout());
+        assertEquals(Duration.ZERO, props.sparql().maxQueryTimeout());
+    }
+
+    @Test
+    void onlyTheSelectedBackendRequiresItsOwnSettings() {
+        for (final String backend : new String[] {"other", "rocksdb", "accumulo"}) {
+            assertThrows(BindException.class, () -> bind(Map.of("tripatha.backend", backend)));
+        }
+        assertThrows(BindException.class, () -> bind(Map.of("tripatha.backend", "hbase", "tripatha.hbase.counters", "bad")));
+        assertEquals("hbase", bind(Map.of("tripatha.backend", " HBase ")).backend());
+        assertEquals("accumulo", bind(Map.of("tripatha.accumulo.client-properties", "client.properties")).backend());
+    }
+}

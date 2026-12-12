@@ -85,17 +85,13 @@ public class TraceHub {
 
     void cleanUp() {
         final long now = System.nanoTime();
-        channels.entrySet().removeIf(e -> {
-            if (e.getValue().expired(now, MAX_WAIT.toNanos())) {
-                e.getValue().abandon();
-                return true;
-            }
-            return false;
-        });
+        channels.entrySet().removeIf(entry -> entry.getValue().expire(now, MAX_WAIT.toNanos()));
     }
 
     @PreDestroy
     void stop() {
         cleaner.shutdownNow();
+        channels.values().forEach(TraceChannel::readerGone);
+        channels.clear();
     }
 }

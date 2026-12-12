@@ -21,7 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.HashSet;
+import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
@@ -159,6 +159,7 @@ public class ObjectPrefixIT extends RyaSailITBase {
     private SailRepository repository(final boolean labelled, final boolean prefixRanges) {
         final StoreRdfConfiguration conf = newConf();
         conf.setPrefixRanges(prefixRanges);
+        conf.setJoinMergeSingle(1); // Exercise O13 even when O7b is eligible.
         if (labelled) {
             conf.setAuths("A");
         }
@@ -168,8 +169,8 @@ public class ObjectPrefixIT extends RyaSailITBase {
         return repo;
     }
 
-    private static Set<String> rows(final SailRepository repo, final String query) {
-        final Set<String> rows = new HashSet<>();
+    private static List<String> rows(final SailRepository repo, final String query) {
+        final List<String> rows = new ArrayList<>();
         try (RepositoryConnection conn = repo.getConnection(); TupleQueryResult result = conn.prepareTupleQuery(query).evaluate()) {
             while (result.hasNext()) {
                 final BindingSet bs = result.next();
@@ -180,6 +181,20 @@ public class ObjectPrefixIT extends RyaSailITBase {
                 rows.add(b.toString());
             }
         }
+        Collections.sort(rows);
         return rows;
+    }
+
+    @Test
+    void prefixTakesPrecedenceOverRealPredicateSplits() {
+        final TreeSet<byte[]> splits = new TreeSet<>(java.util.Arrays::compareUnsigned);
+        splits.add("urn:code\u0000b".getBytes(StandardCharsets.UTF_8));
+        getStore().tables().addSplits(getTablePrefix() + "po", splits);
+        final String query = "SELECT ?s ?o WHERE { ?s <urn:code> ?o FILTER(STRSTARTS(?o, \"abc\")) }";
+        final SailRepository fast = repository(true, true);
+        final SailRepository full = repository(true, false);
+        assertEquals(rows(full, query), rows(fast, query));
+        assertTrue(read(fast, query).narrowed());
+        assertFalse(read(full, query).narrowed());
     }
 }

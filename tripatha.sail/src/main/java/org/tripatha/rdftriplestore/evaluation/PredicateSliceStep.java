@@ -17,10 +17,6 @@ package org.tripatha.rdftriplestore.evaluation;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 import java.util.function.Predicate;
 
@@ -36,23 +32,21 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.tripatha.api.domain.RyaStatement;
 import org.tripatha.api.resolver.RyaToRdfConversions;
-import org.tripatha.rdftriplestore.RdfCloudTripleStoreConnection.StoreTripleSource;
 
 /**
  * Evaluates a {@link PredicateSlicePattern}: cuts {@code ?s <p> ?o} at {@code po}'s split points
  * into up to {@code query.join.mergeslices} slices, opens every slice's scan on the query thread
  * (so {@code StoreTrace} records them), and decodes statements on slice threads in parallel
- * (ARCH.md 20.8, O7b). Falls back to the plain step when either variable is bound or the predicate
+ * (ARCH.md 20.4.6, O7b). Falls back to the plain step when either variable is bound or the predicate
  * has no split points inside its range.
  */
 final class PredicateSliceStep implements QueryEvaluationStep {
     private static final int QUEUE_CAPACITY = 16;
     private static final int FIRST_CHUNK = 32;
     private static final int MAX_CHUNK = 1024;
-    private static final Object DONE = new Object();
 
     private final IRI predicate;
-    private final StoreTripleSource<?> source;
+    private final PredicateSliceSource source;
     private final QueryEvaluationStep fallback;
     private final QueryEvaluationContext context;
     private final Predicate<BindingSet> subjectBound;
@@ -60,7 +54,7 @@ final class PredicateSliceStep implements QueryEvaluationStep {
     private final BiConsumer<Value, MutableBindingSet> setSubject;
     private final BiConsumer<Value, MutableBindingSet> setObject;
 
-    PredicateSliceStep(final PredicateSlicePattern node, final StoreTripleSource<?> source,
+    PredicateSliceStep(final PredicateSlicePattern node, final PredicateSliceSource source,
             final QueryEvaluationStep fallback, final QueryEvaluationContext context) {
         final StatementPattern sp = node.getPattern();
         this.predicate = (IRI) sp.getPredicateVar().getValue();
@@ -78,7 +72,7 @@ final class PredicateSliceStep implements QueryEvaluationStep {
         if (subjectBound.test(bindings) || objectBound.test(bindings)) {
             return fallback.evaluate(bindings);
         }
-        final int wanted = Math.max(1, source.getConf().getJoinMergeSlices());
+        final int wanted = Math.max(1, source.mergeSlices());
         final List<byte[]> bounds = wanted > 1 ? source.predicateBoundaries(predicate, wanted) : List.of();
         if (bounds.isEmpty()) {
             return fallback.evaluate(bindings);
@@ -89,17 +83,13 @@ final class PredicateSliceStep implements QueryEvaluationStep {
     private final class SlicedIteration extends LookAheadIteration<BindingSet> {
         private final BindingSet bindings;
         private final List<CloseableIteration<RyaStatement>> scans;
-        private final BlockingQueue<Object> queue = new ArrayBlockingQueue<>(QUEUE_CAPACITY);
-        private final AtomicInteger remaining;
-        private volatile boolean closed;
-        private List<Statement> chunk;
-        private int index;
+        private final SliceQueue<Statement> queue;
 
         SlicedIteration(final BindingSet bindings, final List<byte[]> bounds) {
             this.bindings = bindings;
             final int count = bounds.size() + 1;
             this.scans = new ArrayList<>(count);
-            this.remaining = new AtomicInteger(count);
+            this.queue = new SliceQueue<>(QUEUE_CAPACITY, count);
             // Open every slice's scan on the query thread so StoreTrace records them.
             boolean ok = false;
             try {
@@ -123,87 +113,39 @@ final class PredicateSliceStep implements QueryEvaluationStep {
             int chunkSize = FIRST_CHUNK;
             try (scan) {
                 List<Statement> batch = new ArrayList<>(chunkSize);
-                while (!closed && scan.hasNext()) {
+                while (!queue.stopped() && scan.hasNext()) {
                     batch.add(RyaToRdfConversions.convertStatement(scan.next()));
                     if (batch.size() >= chunkSize) {
-                        if (!offer(batch)) {
-                            return;
-                        }
+                        queue.put(batch);
                         chunkSize = Math.min(MAX_CHUNK, chunkSize * 2);
                         batch = new ArrayList<>(chunkSize);
                     }
                 }
-                if (!closed && !batch.isEmpty()) {
-                    offer(batch);
+                if (!batch.isEmpty()) {
+                    queue.put(batch);
                 }
             } catch (final Throwable t) {
-                if (!closed) {
-                    offer(t);
-                }
-            } finally {
-                if (remaining.decrementAndGet() == 0) {
-                    offer(DONE);
-                }
+                queue.fail(t);
+                return;
             }
-        }
-
-        private boolean offer(final Object item) {
-            while (!closed) {
-                try {
-                    if (queue.offer(item, 50, TimeUnit.MILLISECONDS)) {
-                        return true;
-                    }
-                } catch (final InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    return false;
-                }
-            }
-            return false;
+            queue.finish();
         }
 
         @Override
-        @SuppressWarnings("unchecked")
         protected BindingSet getNextElement() {
-            while (true) {
-                if (chunk != null && index < chunk.size()) {
-                    final Statement st = chunk.get(index++);
-                    final MutableBindingSet row = context.createBindingSet(bindings);
-                    setSubject.accept(st.getSubject(), row);
-                    setObject.accept(st.getObject(), row);
-                    return row;
-                }
-                chunk = null;
-                index = 0;
-                if (closed) {
-                    return null;
-                }
-                final Object next;
-                try {
-                    next = queue.take();
-                } catch (final InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    return null;
-                }
-                if (next == DONE) {
-                    return null;
-                }
-                if (next instanceof Throwable t) {
-                    if (t instanceof RuntimeException re) {
-                        throw re;
-                    }
-                    if (t instanceof Error err) {
-                        throw err;
-                    }
-                    throw new RuntimeException(t);
-                }
-                chunk = (List<Statement>) next;
+            final Statement st = queue.take();
+            if (st == null) {
+                return null;
             }
+            final MutableBindingSet row = context.createBindingSet(bindings);
+            setSubject.accept(st.getSubject(), row);
+            setObject.accept(st.getObject(), row);
+            return row;
         }
 
         @Override
         protected void handleClose() {
-            closed = true;
-            queue.clear();
+            queue.cancel();
             closeScans();
         }
 

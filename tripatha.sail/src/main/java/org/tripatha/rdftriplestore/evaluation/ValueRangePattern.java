@@ -34,17 +34,15 @@ import org.tripatha.api.domain.RyaValueRange;
  */
 public final class ValueRangePattern extends StatementPattern {
     /**
-     * How much uncounted ranges are assumed to narrow the pattern down, for join ordering. A guess:
-     * there are no histograms. It makes a bounded pattern the driver of a star when its predicate
+     * How much uncounted ranges are assumed to narrow the pattern down, for join ordering.
+     * This fallback makes a bounded pattern the driver of a star when its predicate
      * has fewer than ten times as many statements as the star's shortest other pattern.
      */
     public static final double SELECTIVITY = 0.1;
 
     private final List<RyaValueRange> ranges;
     private final String condition;
-    private final Long count;
-    private final long cap;
-    private final Double histogramEstimate;
+    private final RangeEstimate estimate;
 
     /**
      * @param original the pattern replaced; its variables are copied
@@ -68,28 +66,32 @@ public final class ValueRangePattern extends StatementPattern {
      */
     public ValueRangePattern(final StatementPattern original, final List<RyaValueRange> ranges, final String condition,
             final Long count, final long cap, final Double histogramEstimate) {
+        this(original, ranges, condition, histogramEstimate != null ? new RangeEstimate.Histogram(histogramEstimate, cap)
+                : count != null ? new RangeEstimate.Counted(count, cap) : new RangeEstimate.Uncounted(cap));
+    }
+
+    ValueRangePattern(final StatementPattern original, final List<RyaValueRange> ranges, final String condition,
+            final RangeEstimate estimate) {
         super(original.getScope(), clone(original.getSubjectVar()), clone(original.getPredicateVar()),
                 clone(original.getObjectVar()), clone(original.getContextVar()));
         this.ranges = List.copyOf(ranges);
         this.condition = condition;
-        this.count = count;
-        this.cap = cap;
-        this.histogramEstimate = histogramEstimate;
+        this.estimate = estimate;
     }
 
     /** @return the histogram estimate when used above {@link #getCap()}; null otherwise */
     public Double getHistogramEstimate() {
-        return histogramEstimate;
+        return estimate instanceof RangeEstimate.Histogram histogram ? histogram.cells() : null;
     }
 
     /** @return the cells counted in the ranges, up to {@link #getCap()}; null when not counted */
     public Long getCount() {
-        return count;
+        return estimate instanceof RangeEstimate.Counted counted ? counted.count() : null;
     }
 
     /** @return the most cells counted: a count that reaches it says only that there are at least that many */
     public long getCap() {
-        return cap;
+        return estimate.cap();
     }
 
     /**
@@ -98,16 +100,7 @@ public final class ValueRangePattern extends StatementPattern {
      * they reach it; a tenth of the plain estimate when they weren't counted.
      */
     public double estimate(final double plain) {
-        if (ranges.isEmpty()) {
-            return 1;
-        }
-        if (histogramEstimate != null) {
-            return Math.max(1, histogramEstimate);
-        }
-        if (count == null) {
-            return Math.max(1, plain * SELECTIVITY);
-        }
-        return count < cap ? Math.max(1, count) : Math.max(cap, plain);
+        return ranges.isEmpty() ? 1 : estimate.estimate(plain);
     }
 
     private static Var clone(final Var var) {
@@ -130,18 +123,10 @@ public final class ValueRangePattern extends StatementPattern {
 
     @Override
     public String getSignature() {
-        final String est;
-        if (histogramEstimate != null) {
-            est = "; ~" + Math.round(histogramEstimate) + " cells (histogram)";
-        } else if (count != null) {
-            est = count < cap ? "; " + count + " cells" : "; at least " + cap + " cells";
-        } else {
-            est = "";
-        }
         return super.getSignature() + " [" + condition + ": "
                 + (ranges.isEmpty() ? "no value can match" : ranges.stream().map(ValueRangePattern::describe)
                         .collect(Collectors.joining(", ")))
-                + est + "]";
+                + estimate.description() + "]";
     }
 
     private static String describe(final RyaValueRange range) {
@@ -153,11 +138,11 @@ public final class ValueRangePattern extends StatementPattern {
     @Override
     public boolean equals(final Object other) {
         return other instanceof ValueRangePattern o && super.equals(o) && ranges.equals(o.ranges)
-                && Objects.equals(count, o.count) && Objects.equals(histogramEstimate, o.histogramEstimate);
+                && estimate.equals(o.estimate);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), ranges);
+        return Objects.hash(super.hashCode(), ranges, estimate);
     }
 }

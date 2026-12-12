@@ -28,7 +28,7 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
 /**
  * A whole-predicate pattern {@code ?s <p> ?o} (distinct unbound subject and object, constant IRI
  * predicate, default scope) whose {@code po} range is read in parallel slices cut at {@code po}'s
- * split points, with statements decoded on the slice threads (ARCH.md 20.8, O7b).
+ * split points, with statements decoded on the slice threads (ARCH.md 20.4.6, O7b).
  */
 public final class PredicateSlicePattern extends AbstractQueryModelNode implements TupleExpr {
     private StatementPattern pattern;

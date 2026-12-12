@@ -38,7 +38,7 @@ import org.tripatha.api.domain.RyaType;
 import org.tripatha.store.spi.RowMutation;
 
 /**
- * Unit tests for {@link ValueHistograms} (ARCH.md 20.8, O36): bucket ordering, HBase/RocksDB
+ * Unit tests for {@link ValueHistograms} (ARCH.md 20.3.10, O36): bucket ordering, HBase/RocksDB
  * qualifier invariants, accuracy on continuous/integer/point-mass/NaN/dateTime distributions,
  * and batch summing.
  */

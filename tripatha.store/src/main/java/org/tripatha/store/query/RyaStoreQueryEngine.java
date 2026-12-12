@@ -194,7 +194,7 @@ public class RyaStoreQueryEngine implements RyaQueryEngine<StoreRdfConfiguration
     }
 
     /**
-     * Reads one slice of a whole predicate {@code ?s <p> ?o} from {@code po} (ARCH.md 20.8, O7b),
+     * Reads one slice of a whole predicate {@code ?s <p> ?o} from {@code po} (ARCH.md 20.4.6, O7b),
      * decoding statements as they are iterated (so a slice thread decodes its own statements).
      *
      * @param fromRow first {@code po} row included (inclusive), or null from the predicate's start

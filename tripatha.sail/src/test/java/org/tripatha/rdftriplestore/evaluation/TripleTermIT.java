@@ -235,6 +235,26 @@ public class TripleTermIT extends RyaSailITBase {
         });
     }
 
+    @Test
+    void tripleTermPrefixTakesPrecedenceOverWholePredicateSlices() {
+        final StoreRdfConfiguration conf = newConf();
+        conf.setJoinMergeSingle(1);
+        conf.setUseStats(true);
+        final SailRepository sliced = new SailRepository(newStore(conf, false));
+        repositories.add(sliced);
+        sliced.init();
+
+        final String query = "SELECT * WHERE { ?r rdf:reifies <<( :alice ?p ?o )>> }";
+        final Map<Map<String, Value>, Integer> expected = counted(repo, query);
+        assertFalse(expected.isEmpty());
+        final List<TraceEvent> events = new ArrayList<>();
+        try (StoreTrace.Scope scope = StoreTrace.start(events::add)) {
+            assertEquals(expected, counted(sliced, query));
+        }
+        assertTrue(events.stream().anyMatch(event -> event instanceof TraceEvent.ScanStart scan
+                && scan.reason().contains("triple terms: only statements about")), events::toString);
+    }
+
     /** The narrowed range must find exactly what reading every statement and filtering would. */
     @Test
     public void theRangeOfTermsAboutASubjectIsExact() {

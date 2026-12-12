@@ -19,8 +19,6 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -43,7 +41,6 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.tripatha.api.domain.RyaIRI;
 import org.tripatha.api.resolver.RdfToRyaConversions;
 import org.tripatha.api.resolver.RyaToRdfConversions;
-import org.tripatha.rdftriplestore.RdfCloudTripleStoreConnection.StoreTripleSource;
 import org.tripatha.store.index.EntityIndex;
 import org.tripatha.store.trace.StoreTrace;
 import org.tripatha.store.trace.Trace;
@@ -110,7 +107,7 @@ final class SubjectMergeStep implements QueryEvaluationStep {
     private static final int MAX_CHUNK = 1024;
 
     private final SubjectMergeJoin node;
-    private final StoreTripleSource<?> source;
+    private final SubjectMergeSource source;
     private final QueryEvaluationStep nestedLoop;
     private final QueryEvaluationContext context;
     private final Predicate<BindingSet> subjectBound;
@@ -119,7 +116,7 @@ final class SubjectMergeStep implements QueryEvaluationStep {
     /**
      * @param nestedLoop the plain join of the node's patterns, for rows that bind the subject
      */
-    SubjectMergeStep(final SubjectMergeJoin node, final StoreTripleSource<?> source, final QueryEvaluationStep nestedLoop,
+    SubjectMergeStep(final SubjectMergeJoin node, final SubjectMergeSource source, final QueryEvaluationStep nestedLoop,
             final QueryEvaluationContext context) {
         this.node = node;
         this.source = source;
@@ -150,7 +147,7 @@ final class SubjectMergeStep implements QueryEvaluationStep {
          * Matches from every thread as they come: the entity index's, or the slices of po when no
          * lookups follow; null when each slice has its own queue, or there is one slice.
          */
-        private FanIn shared;
+        private SliceQueue<Match> shared;
         /** Whether to emit those matches in sorted runs, and the current run. */
         private boolean sortMatches;
         private java.util.Iterator<Match> run;
@@ -176,14 +173,18 @@ final class SubjectMergeStep implements QueryEvaluationStep {
             return row;
         }
 
-        private void open() {
+        private synchronized void open() {
+            if (isClosed()) {
+                slices = List.of();
+                return;
+            }
             final List<StatementPattern> patterns = node.getPatterns();
             final EntityIndex entity = source.entityIndex();
             if (entity != null) {
                 openShards(entity, patterns);
                 return;
             }
-            final int wanted = Math.max(1, source.getConf().getJoinMergeSlices());
+            final int wanted = Math.max(1, source.mergeSlices());
             final List<byte[]> bounds = wanted > 1 ? source.subjectBoundaries(wanted) : List.of();
             slices = new ArrayList<>(bounds.size() + 1);
             try (StoreTrace.Reason why = StoreTrace.reason(() -> "merge join: the subjects of " + constantPatterns(patterns.size())
@@ -210,14 +211,13 @@ final class SubjectMergeStep implements QueryEvaluationStep {
                 // Lookups that follow read nearby rows in subject order, and they are slower than the
                 // slices anyway. Otherwise the slices share one queue, so they all run: emitted in
                 // order, a later slice gets only its queue's few thousand matches ahead.
-                final BlockingQueue<Object> together = lookupsFollow(node) ? null : new ArrayBlockingQueue<>(QUEUED * slices.size());
-                if (together != null) {
-                    shared = new FanIn(together, slices.size());
+                if (!lookupsFollow(node)) {
+                    shared = new SliceQueue<>(QUEUED * slices.size(), slices.size());
                 }
                 tasks = new ArrayList<>(slices.size());
                 for (final Intersection slice : slices) {
                     final SliceTask task = new SliceTask(List.of(() -> slice), List.of(slice), null, null,
-                            together != null ? together : new ArrayBlockingQueue<>(QUEUED));
+                            shared != null ? shared : new SliceQueue<>(QUEUED, 1));
                     tasks.add(task);
                     SLICE_THREADS.execute(task);
                 }
@@ -231,7 +231,7 @@ final class SubjectMergeStep implements QueryEvaluationStep {
                 source.countLookup();
             }
             final List<byte[]> shards = entity.shardRows();
-            final int threads = Math.max(1, Math.min(source.getConf().getJoinMergeSlices(), shards.size()));
+            final int threads = Math.max(1, Math.min(source.mergeSlices(), shards.size()));
             final boolean byStore = source.entityIntersectsInServers();
             final Trace trace = StoreTrace.current();
             final String reason = "merge join: the subjects of " + constantPatterns(patterns.size()) + " on ?"
@@ -240,8 +240,7 @@ final class SubjectMergeStep implements QueryEvaluationStep {
             slices = List.of();
             sortMatches = lookupsFollow(node);
             // Shards are hash partitions: their order doesn't matter, so every thread feeds one queue.
-            final BlockingQueue<Object> queue = new ArrayBlockingQueue<>(QUEUED * threads);
-            shared = new FanIn(queue, threads);
+            shared = new SliceQueue<>(QUEUED * threads, threads);
             tasks = new ArrayList<>(threads);
             for (int t = 0; t < threads; t++) {
                 final List<byte[]> group = shards.subList(t * shards.size() / threads, (t + 1) * shards.size() / threads);
@@ -249,7 +248,7 @@ final class SubjectMergeStep implements QueryEvaluationStep {
                 if (byStore) {
                     // The whole group in one call: the store intersects its shards (in its servers, or with seeks).
                     units.add(() -> new Matches(source.entityMatches(group, terms)));
-                    tasks.add(new SliceTask(units, List.of(), trace, reason, queue));
+                    tasks.add(new SliceTask(units, List.of(), trace, reason, shared));
                     continue;
                 }
                 for (final byte[] shard : group) {
@@ -267,7 +266,7 @@ final class SubjectMergeStep implements QueryEvaluationStep {
                         return intersection;
                     });
                 }
-                tasks.add(new SliceTask(units, List.of(), trace, reason, queue));
+                tasks.add(new SliceTask(units, List.of(), trace, reason, shared));
             }
             for (final SliceTask task : tasks) {
                 SLICE_THREADS.execute(task);
@@ -295,7 +294,7 @@ final class SubjectMergeStep implements QueryEvaluationStep {
                 return true;
             }
             while (current < tasks.size()) {
-                final Match match = tasks.get(current).take();
+                final Match match = tasks.get(current).queue.take();
                 if (match == null) {
                     current++;
                     continue;
@@ -342,7 +341,7 @@ final class SubjectMergeStep implements QueryEvaluationStep {
         }
 
         @Override
-        protected void handleClose() {
+        protected synchronized void handleClose() {
             final List<Intersection> opened = slices;
             if (opened == null) {
                 return;
@@ -357,8 +356,25 @@ final class SubjectMergeStep implements QueryEvaluationStep {
                 }
                 return;
             }
+            // Wake every consumer before waiting for any reader-owned scan to close.
             for (final SliceTask task : tasks) {
-                task.stop();
+                task.queue.cancel();
+            }
+            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            RuntimeException failure = null;
+            for (final SliceTask task : tasks) {
+                try {
+                    task.stop(deadline);
+                } catch (final RuntimeException e) {
+                    if (failure == null) {
+                        failure = e;
+                    } else {
+                        failure.addSuppressed(e);
+                    }
+                }
+            }
+            if (failure != null) {
+                throw failure;
             }
         }
     }
@@ -384,13 +400,6 @@ final class SubjectMergeStep implements QueryEvaluationStep {
     /** A subject every list of a slice has, and how many rows it gives. */
     private record Match(byte[] subject, long repeats) {
     }
-
-    /** A slice's thread failed: its exception, for the query thread. */
-    private record Failure(Throwable cause) {
-    }
-
-    /** The end of a slice's matches. */
-    private static final Object END = new Object();
 
     /** A source of matches: subjects with the rows each gives. Used by one thread at a time. */
     interface Unit {
@@ -549,59 +558,6 @@ final class SubjectMergeStep implements QueryEvaluationStep {
     }
 
     /**
-     * The chunks of several tasks that share one queue, in the order they come, for the query
-     * thread: each task ends with its own {@code END}.
-     */
-    private static final class FanIn {
-        private final BlockingQueue<Object> queue;
-        private int running;
-        private List<Match> chunk = List.of();
-        private int read;
-
-        FanIn(final BlockingQueue<Object> queue, final int tasks) {
-            this.queue = queue;
-            this.running = tasks;
-        }
-
-        /** @return the next match of any task, or null when every task has ended */
-        @SuppressWarnings("unchecked")
-        Match take() {
-            while (true) {
-                if (read < chunk.size()) {
-                    return chunk.get(read++);
-                }
-                if (running == 0) {
-                    return null;
-                }
-                final Object item;
-                try {
-                    item = queue.take();
-                } catch (final InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    throw new QueryEvaluationException("Interrupted while merging", e);
-                }
-                if (item == END) {
-                    running--;
-                } else if (item instanceof List<?> next) {
-                    chunk = (List<Match>) next;
-                    read = 0;
-                } else if (item instanceof Failure f) {
-                    running = 0;
-                    if (f.cause() instanceof RuntimeException r) {
-                        throw r;
-                    }
-                    if (f.cause() instanceof Error err) {
-                        throw err;
-                    }
-                    throw new QueryEvaluationException(f.cause());
-                } else {
-                    throw new IllegalStateException("Unexpected item: " + item);
-                }
-            }
-        }
-    }
-
-    /**
      * Units of work (slices, or shards of the entity index) intersected one after the other on a
      * thread of its own. Whoever claims the task first owns its scans: its thread when it starts,
      * or the query thread when the merge is closed before it started.
@@ -612,22 +568,18 @@ final class SubjectMergeStep implements QueryEvaluationStep {
         private final List<? extends Unit> preopened;
         private final Trace trace;
         private final String reason;
-        private final BlockingQueue<Object> queue;
-        /** The chunk the query thread is reading, and where in it. */
-        private List<Match> chunk = List.of();
-        private int read;
+        private final SliceQueue<Match> queue;
         private final AtomicBoolean claimed = new AtomicBoolean();
-        private final AtomicBoolean stopped = new AtomicBoolean();
         private final CountDownLatch done = new CountDownLatch(1);
 
         /**
          * @param preopened the units already opened (closed here if never reached)
          * @param trace the trace the units' scans report to, or null when they are opened traced already
          * @param reason the reason those scans give
-         * @param queue where its chunks go: its own, or one it shares with tasks read through a {@link FanIn}
+         * @param queue where its chunks go: its own, or one it shares with tasks read through a shared queue
          */
         SliceTask(final List<Supplier<Unit>> units, final List<? extends Unit> preopened, final Trace trace,
-                final String reason, final BlockingQueue<Object> queue) {
+                final String reason, final SliceQueue<Match> queue) {
             this.queue = queue;
             this.units = units;
             this.preopened = preopened;
@@ -645,12 +597,12 @@ final class SubjectMergeStep implements QueryEvaluationStep {
             try (StoreTrace.Scope joined = StoreTrace.join(trace, reason)) {
                 int size = FIRST_CHUNK;
                 List<Match> matches = new ArrayList<>(size);
-                while (!stopped.get() && next < units.size()) {
+                while (!queue.stopped() && next < units.size()) {
                     current = units.get(next++).get();
-                    while (!stopped.get() && current.advance()) {
+                    while (!queue.stopped() && current.advance()) {
                         matches.add(new Match(current.subject(), current.repeats()));
                         if (matches.size() >= size) {
-                            put(matches);
+                            queue.put(matches);
                             size = Math.min(MAX_CHUNK, size * 2);
                             matches = new ArrayList<>(size);
                         }
@@ -662,11 +614,11 @@ final class SubjectMergeStep implements QueryEvaluationStep {
                     }
                 }
                 if (!matches.isEmpty()) {
-                    put(matches);
+                    queue.put(matches);
                 }
-                put(END);
+                queue.finish();
             } catch (final Throwable t) {
-                put(new Failure(t));
+                queue.fail(t);
             } finally {
                 if (current != null) {
                     current.closeQuietly(null);
@@ -678,54 +630,8 @@ final class SubjectMergeStep implements QueryEvaluationStep {
             }
         }
 
-        private void put(final Object item) {
-            try {
-                while (!stopped.get()) {
-                    if (queue.offer(item, 50, TimeUnit.MILLISECONDS)) {
-                        return;
-                    }
-                }
-            } catch (final InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-        }
-
-        /** @return the slice's next match, or null at its end */
-        @SuppressWarnings("unchecked")
-        Match take() {
-            if (read < chunk.size()) {
-                return chunk.get(read++);
-            }
-            final Object item;
-            try {
-                item = queue.take();
-            } catch (final InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new QueryEvaluationException("Interrupted while merging", e);
-            }
-            if (item == END) {
-                return null;
-            }
-            if (item instanceof List<?> next) {
-                chunk = (List<Match>) next;
-                read = 1;
-                return chunk.get(0);
-            }
-            if (item instanceof Failure f) {
-                if (f.cause() instanceof RuntimeException r) {
-                    throw r;
-                }
-                if (f.cause() instanceof Error err) {
-                    throw err;
-                }
-                throw new QueryEvaluationException(f.cause());
-            }
-            throw new IllegalStateException("Unexpected item: " + item);
-        }
-
-        /** Stops the task and waits until its scans are closed. */
-        void stop() {
-            stopped.set(true);
+        /** Closes unclaimed scans, or waits for the worker that owns them. */
+        void stop(final long deadline) {
             if (claimed.compareAndSet(false, true)) {
                 // Never started: the scans opened for it are ours to close.
                 RuntimeException failure = null;
@@ -739,7 +645,9 @@ final class SubjectMergeStep implements QueryEvaluationStep {
                 return;
             }
             try {
-                done.await();
+                if (!done.await(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)) {
+                    throw new QueryEvaluationException("Timed out closing merge scans");
+                }
             } catch (final InterruptedException e) {
                 Thread.currentThread().interrupt();
             }

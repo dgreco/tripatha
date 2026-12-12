@@ -23,45 +23,36 @@ import org.springframework.http.MediaType;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 /**
- * One trace id: the request that reports to it and the stream that reads it, whichever arrives
- * first. Events published before the stream connects are kept (up to {@link #BUFFER}). A slow or
- * vanished reader never holds up the query: failed sends just stop the stream.
+ * A request and its trace stream may arrive in either order. The query only enqueues data.
+ * A single virtual thread owns the connected stream and performs all sends outside the monitor.
  */
 final class TraceChannel {
-    /** Events kept for a stream that hasn't connected yet. */
+    /** Pending data events per stream. The terminal event has its own slot. */
     static final int BUFFER = 5000;
 
     private final ArrayDeque<SseEmitter.SseEventBuilder> buffer = new ArrayDeque<>();
     private final long createdNanos = System.nanoTime();
-    private SseEmitter emitter;
+    private boolean attached;
     private boolean requested;
     private boolean finished;
     private boolean readerGone;
     private long finishedNanos;
     private long dropped;
 
-    /** @return false if a request already reported to this id. */
     synchronized boolean claimRequest() {
-        if (requested) {
+        if (requested || finished || readerGone) {
             return false;
         }
         requested = true;
         return true;
     }
 
-    /** @return false if a stream already reads this id. */
     synchronized boolean attach(final SseEmitter reader) {
-        if (emitter != null) {
+        if (attached || readerGone) {
             return false;
         }
-        emitter = reader;
-        while (!buffer.isEmpty() && !readerGone) {
-            send(buffer.poll());
-        }
-        buffer.clear();
-        if (finished) {
-            reader.complete();
-        }
+        attached = true;
+        Thread.ofVirtual().name("tripatha-trace-reader").start(() -> deliver(reader));
         return true;
     }
 
@@ -69,55 +60,76 @@ final class TraceChannel {
         if (finished || readerGone) {
             return;
         }
-        final SseEmitter.SseEventBuilder event = SseEmitter.event().name(name).data(data, MediaType.APPLICATION_JSON);
-        if (emitter != null) {
-            send(event);
-        } else if (buffer.size() < BUFFER) {
-            buffer.add(event);
-        } else {
+        if (buffer.size() >= BUFFER) {
             dropped++;
+            return;
+        }
+        enqueue(name, data);
+    }
+
+    private void enqueue(final String name, final Object data) {
+        buffer.add(SseEmitter.event().name(name).data(data, MediaType.APPLICATION_JSON));
+        notifyAll();
+    }
+
+    synchronized void finish(final String status) {
+        if (!finished) {
+            finished = true;
+            finishedNanos = System.nanoTime();
+            if (!readerGone) {
+                enqueue("end", Map.of("status", status, "dropped", dropped));
+            }
         }
     }
 
-    /** Sends the final {@code end} event ("ok", "error" or "timeout") and closes the stream. */
-    synchronized void finish(final String status) {
-        if (finished) {
-            return;
+    private synchronized SseEmitter.SseEventBuilder next() throws InterruptedException {
+        while (buffer.isEmpty() && !finished && !readerGone) {
+            wait();
         }
-        publish("end", Map.of("status", status, "dropped", dropped));
-        finished = true;
-        finishedNanos = System.nanoTime();
-        if (emitter != null && !readerGone) {
-            emitter.complete();
+        return buffer.poll();
+    }
+
+    private void deliver(final SseEmitter reader) {
+        try {
+            SseEmitter.SseEventBuilder event;
+            while ((event = next()) != null) {
+                reader.send(event);
+            }
+            if (shouldComplete()) {
+                reader.complete();
+            }
+        } catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (final IOException | IllegalStateException ignored) {
+            // The servlet container handles disconnected clients.
+        } finally {
+            readerGone();
         }
+    }
+
+    private synchronized boolean shouldComplete() {
+        return finished && !readerGone;
     }
 
     synchronized void readerGone() {
         readerGone = true;
         buffer.clear();
+        notifyAll();
     }
 
-    /** Whether nobody will use this channel any more, or it waited too long for its other half. */
-    synchronized boolean expired(final long now, final long maxWaitNanos) {
-        if (finished && (emitter != null || now - finishedNanos > maxWaitNanos)) {
+    /** Expire only unmatched halves. An attached stream may still be draining its final events. */
+    synchronized boolean expire(final long now, final long maxWaitNanos) {
+        if (readerGone) {
             return true;
         }
-        return !requested && now - createdNanos > maxWaitNanos;
-    }
-
-    synchronized void abandon() {
-        if (emitter != null && !finished && !readerGone) {
-            send(SseEmitter.event().name("end").data(Map.of("status", "no request", "dropped", dropped), MediaType.APPLICATION_JSON));
-            emitter.complete();
+        if (!requested && now - createdNanos > maxWaitNanos) {
+            finish("no request");
+            return true;
         }
-        finished = true;
-    }
-
-    private void send(final SseEmitter.SseEventBuilder event) {
-        try {
-            emitter.send(event);
-        } catch (final IOException | IllegalStateException e) {
-            readerGone = true;
+        if (!attached && finished && now - finishedNanos > maxWaitNanos) {
+            readerGone();
+            return true;
         }
+        return false;
     }
 }

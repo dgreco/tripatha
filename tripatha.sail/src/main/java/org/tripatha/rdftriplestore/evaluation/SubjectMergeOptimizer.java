@@ -148,7 +148,10 @@ public final class SubjectMergeOptimizer implements QueryOptimizer {
                 if (isStarShape(node) && evaluatedOnce(node, single) && statistics.getCardinality(node) >= single) {
                     aloneStar.add(node);
                 } else if (isWholePredicateShape(node) && evaluatedOnce(node, single)
-                        && statistics.getCardinality(node) >= single) {
+                        && statistics.getCardinality(node) >= single
+                        // A whole-predicate scan would hide the filter from the fallback step too.
+                        && !(conf.isPrefixRanges() && ObjectPrefixSource.prefixFor(node) != null)
+                        && TripleTermRangeSource.prefixFor(node) == null) {
                     alonePred.add(node);
                 }
             }

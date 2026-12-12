@@ -17,6 +17,7 @@ package org.tripatha.store;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.charset.StandardCharsets;
@@ -26,6 +27,7 @@ import java.util.TreeSet;
 
 import org.junit.jupiter.api.Test;
 
+import org.tripatha.api.persist.RyaDAOException;
 import org.tripatha.store.spi.Auths;
 import org.tripatha.store.spi.CellScanner;
 import org.tripatha.store.spi.CellWriter;
@@ -150,6 +152,50 @@ class TableAdminIT extends StoreITBase {
         }
         write(table, 0, 10);
         assertEquals(10, count(table));
+    }
+
+    @Test
+    void releaseRestoresOnlyTheRatioTripathaChanged() throws Exception {
+        assumeBackend("accumulo");
+        final String table = getTablePrefix() + "ratio";
+        final TableAdmin tables = getStore().tables();
+        tables.create(table, TableKind.STATEMENTS);
+        final var admin = ((org.tripatha.accumulo.AccumuloStore) getStore()).client().tableOperations();
+        final String ratio = "table.compaction.major.ratio";
+        assertFalse(admin.getTableProperties(table).containsKey(ratio));
+        tables.setCompactionsHeld(table, true);
+        tables.setCompactionsHeld(table, false);
+        assertFalse(admin.getTableProperties(table).containsKey(ratio), "keep the inherited setting");
+        admin.setProperty(table, ratio, "70");
+        assertFalse(tables.isCompactionsHeld(table));
+        tables.setCompactionsHeld(table, true);
+        tables.setCompactionsHeld(table, true);
+        assertTrue(tables.isCompactionsHeld(table));
+        tables.setCompactionsHeld(table, false);
+        tables.setCompactionsHeld(table, false);
+        assertEquals("70", admin.getTableProperties(table).get(ratio));
+        tables.setCompactionsHeld(table, true);
+        admin.setProperty(table, ratio, "5");
+        tables.setCompactionsHeld(table, false);
+        assertEquals("5", admin.getTableProperties(table).get(ratio));
+    }
+
+    @Test
+    void releasePreservesAnAdministratorsDisabledCompactions() throws Exception {
+        assumeBackend("hbase");
+        final String table = getTablePrefix() + "disabled";
+        final TableAdmin tables = getStore().tables();
+        tables.create(table, TableKind.STATEMENTS);
+        final var name = org.apache.hadoop.hbase.TableName.valueOf(table);
+        try (var admin = ((org.tripatha.hbase.HBaseStore) getStore()).connection().getAdmin()) {
+            admin.modifyTable(org.apache.hadoop.hbase.client.TableDescriptorBuilder.newBuilder(admin.getDescriptor(name))
+                    .setCompactionEnabled(false).build());
+            assertFalse(tables.isCompactionsHeld(table));
+            tables.setCompactionsHeld(table, true);
+            tables.setCompactionsHeld(table, false);
+            assertThrows(RyaDAOException.class, () -> tables.compact(table, true));
+            assertFalse(admin.getDescriptor(name).isCompactionEnabled());
+        }
     }
 
     private void write(final String table, final int from, final int to) {

@@ -39,7 +39,17 @@ public class ValueGraph {
     private final Map<Value, Set<Value>> out = new ConcurrentHashMap<>();
     private final Map<Value, Set<Value>> in = new ConcurrentHashMap<>();
 
+    private boolean frozen;
+
+    /** Called by the ontology builder before publishing this graph. */
+    void freeze() {
+        frozen = true;
+    }
+
     public void addEdge(final Value from, final Value to) {
+        if (frozen) {
+            throw new IllegalStateException("A published ontology graph cannot be modified");
+        }
         out.computeIfAbsent(from, k -> ConcurrentHashMap.newKeySet()).add(to);
         in.computeIfAbsent(to, k -> ConcurrentHashMap.newKeySet()).add(from);
     }

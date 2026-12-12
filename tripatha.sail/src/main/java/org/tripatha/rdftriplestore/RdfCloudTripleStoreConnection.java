@@ -64,10 +64,12 @@ import org.tripatha.api.resolver.RdfToRyaConversions;
 import org.tripatha.api.resolver.RyaToRdfConversions;
 import org.tripatha.rdftriplestore.evaluation.BatchLookup;
 import org.tripatha.rdftriplestore.evaluation.LookupKey;
+import org.tripatha.rdftriplestore.evaluation.PredicateSliceSource;
 import org.tripatha.rdftriplestore.evaluation.RdfCloudTripleStoreEvaluationStatistics;
 import org.tripatha.rdftriplestore.evaluation.RyaDefaultStatistics;
 import org.tripatha.rdftriplestore.evaluation.RyaEvaluationStrategy;
 import org.tripatha.rdftriplestore.evaluation.RyaQueryOptimizerPipeline;
+import org.tripatha.rdftriplestore.evaluation.SubjectMergeSource;
 import org.tripatha.rdftriplestore.evaluation.ValueRangeOptimizer;
 import org.tripatha.rdftriplestore.inference.InferenceEngine;
 import org.tripatha.rdftriplestore.inference.InferenceOptimizer;
@@ -259,7 +261,8 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
         final EvaluationStatistics statistics = queryConf.isUseStats() && rdfEvalStatsDAO != null
                 ? new RdfCloudTripleStoreEvaluationStatistics<>(queryConf, rdfEvalStatsDAO)
                 : new RyaDefaultStatistics();
-        final RyaEvaluationStrategy strategy = new RyaEvaluationStrategy(tripleSource, dataset, inferenceEngine, statistics);
+        final InferenceEngine ontology = queryConf.isInfer() && inferenceEngine != null ? inferenceEngine.snapshot() : null;
+        final RyaEvaluationStrategy strategy = new RyaEvaluationStrategy(tripleSource, dataset, ontology, statistics);
         final IndexCatalog indexes = ryaDAO instanceof RyaStoreDAO accumulo ? accumulo.getIndexCatalog() : IndexCatalog.NONE;
         // The datatypes of a predicate's objects (the markers) and the counts of value ranges,
         // read with this query's labels.
@@ -307,7 +310,7 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
                         }
                         : null);
         strategy.setOptimizerPipeline(new RyaQueryOptimizerPipeline(strategy, tripleSource, statistics,
-                new InferenceOptimizer(queryConf, inferenceEngine), indexes, queryConf, graphSizes, valueRangeStore));
+                new InferenceOptimizer(queryConf, ontology), indexes, queryConf, graphSizes, valueRangeStore));
         try {
             final TupleExpr parsed = tupleExpr;
             StoreTrace.plan("parsed", parsed::toString);
@@ -483,7 +486,8 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
      * Statement lookups for query evaluation, with RDF4J context semantics: no contexts means
      * every graph; a {@code null} context means the default graph only.
      */
-    public static class StoreTripleSource<C extends RdfCloudTripleStoreConfiguration> implements NativeTripleTermSource {
+    public static class StoreTripleSource<C extends RdfCloudTripleStoreConfiguration>
+            implements NativeTripleTermSource, PredicateSliceSource, SubjectMergeSource {
         private final C conf;
         private final RyaDAO<C> ryaDAO;
         /** Statements and counts fetched ahead of time by batched joins; consulted before the store. */
@@ -500,6 +504,11 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
 
         public C getConf() {
             return conf;
+        }
+
+        @Override
+        public int mergeSlices() {
+            return conf.getJoinMergeSlices();
         }
 
         public RyaDAO<C> getRyaDAO() {
@@ -737,6 +746,7 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
          * The entity index (ARCH.md 20.4.4, O23), when queries may use it: it is READY and
          * {@code query.useindex} is on. Null otherwise.
          */
+        @Override
         public org.tripatha.store.index.EntityIndex entityIndex() {
             if (!conf.isUseIndex() || !(ryaDAO instanceof RyaStoreDAO dao)) {
                 return null;
@@ -749,6 +759,7 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
          * The subjects filed under {@code ?s predicate object} in one shard of the entity index,
          * in subject order, once per statement. Safe from any thread: it only opens a scan.
          */
+        @Override
         public CloseableIteration<byte[]> entitySubjects(final byte[] shardRow, final byte[] term) {
             if (!(ryaDAO.getQueryEngine() instanceof org.tripatha.store.query.RyaStoreQueryEngine engine)
                     || !(conf instanceof StoreRdfConfiguration storeConf)) {
@@ -765,12 +776,14 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
          * Whether stars read from the entity index are intersected in the servers: the index is
          * usable and the store can (Accumulo with Tripatha's iterators, {@code query.entityindex.servers}).
          */
+        @Override
         public boolean entityIntersectsInServers() {
             return entityIndex() != null && ryaDAO.getQueryEngine() instanceof org.tripatha.store.query.RyaStoreQueryEngine engine
                     && conf instanceof StoreRdfConfiguration storeConf && engine.intersectsEntitiesInServers(storeConf);
         }
 
         /** The subjects every term has in each shard, intersected in the servers; unordered across shards. */
+        @Override
         public CloseableIteration<org.tripatha.store.index.EntityIndex.Match> entityMatches(final List<byte[]> shardRows,
                 final List<byte[]> terms) {
             if (!(ryaDAO.getQueryEngine() instanceof org.tripatha.store.query.RyaStoreQueryEngine engine)
@@ -800,6 +813,7 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
         }
 
         /** Counts one more store lookup: for merges, whose scans other threads open. */
+        @Override
         public void countLookup() {
             storeLookups++;
         }
@@ -808,17 +822,20 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
          * Subjects that divide the store's subjects into about {@code slices} parts, sorted by
          * their UTF-8 bytes, for a merge join read in slices; none when the store can't tell.
          */
+        @Override
         public List<byte[]> subjectBoundaries(final int slices) {
             return ryaDAO instanceof RyaStoreDAO dao ? dao.subjectBoundaries(slices) : List.of();
         }
 
         /** {@code po} split rows strictly inside {@code predicate}'s range, for {@link PredicateSliceStep} (O7b). */
+        @Override
         public List<byte[]> predicateBoundaries(final IRI predicate, final int slices) {
             return ryaDAO instanceof RyaStoreDAO dao
                     ? dao.predicateBoundaries(RdfToRyaConversions.convertIRI(predicate), slices) : List.of();
         }
 
         /** One {@code po} slice of {@code ?s predicate ?o}, decoded as iterated (O7b). */
+        @Override
         public CloseableIteration<RyaStatement> predicateSlice(final IRI predicate, final byte[] fromRow,
                 final byte[] toRow) {
             storeLookups++;
@@ -838,6 +855,7 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
          * @param from the first subject included, or null
          * @param to the first subject left out, or null
          */
+        @Override
         public CloseableIteration<byte[]> subjectsInOrder(final IRI predicate, final Value object, final byte[] from,
                 final byte[] to) {
             storeLookups++;

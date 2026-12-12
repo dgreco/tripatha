@@ -109,7 +109,7 @@ public abstract class RdfCloudTripleStoreConfiguration extends Configuration {
     public static final String CONF_QUERY_VALUE_RANGE_COUNT = "query.valueranges.count";
     /**
      * Whether value-range planning uses the per-predicate histograms stored in {@code eval}
-     * (family {@code h}) above the counting cap (ARCH.md 20.8, O36). On by default.
+     * (family {@code h}) above the counting cap (ARCH.md 20.3.10, O36). On by default.
      */
     public static final String CONF_QUERY_VALUE_RANGE_HISTOGRAMS = "query.valueranges.histograms";
     /**

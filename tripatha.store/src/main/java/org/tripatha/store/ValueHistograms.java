@@ -32,10 +32,11 @@ import org.tripatha.api.domain.RyaStatement;
 import org.tripatha.api.domain.RyaType;
 import org.tripatha.api.resolver.impl.DateTimeRyaTypeResolver;
 import org.tripatha.store.spi.RowMutation;
+import org.tripatha.store.spi.TableWriter;
 
 /**
  * Per-predicate, per-datatype value histograms kept in the {@code eval} counter table (ARCH.md
- * 20.3.10 / 20.8, O36) so value-range selectivity estimates stay constant-time at 10^12 triples.
+ * 20.3.10, O36) so value-range selectivity estimates stay constant-time at 10^12 triples.
  *
  * <p>Each cell is stored in {@code eval} with:
  * <ul>
@@ -217,6 +218,13 @@ public final class ValueHistograms {
 
         public boolean isEmpty() {
             return counts.isEmpty();
+        }
+
+        void writeTo(final TableWriter writer) {
+            final List<RowMutation> mutations = drain();
+            if (!mutations.isEmpty()) {
+                writer.write(mutations);
+            }
         }
 
         /** @return the pending non-zero deltas grouped by predicate row, clearing the batch */
