@@ -20,7 +20,6 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.List;
-import java.util.Objects;
 
 /**
  * Rows to read. Ends carry explicit inclusive flags, because backends disagree on the default
@@ -245,8 +244,16 @@ public final class KeyRange {
 
     @Override
     public int hashCode() {
-        return Objects.hash(kind, Arrays.hashCode(start), startInclusive, Arrays.hashCode(end), endInclusive,
-                Arrays.hashCode(family), Arrays.hashCode(qualifier));
+        // Same field order as Objects.hash, without a varargs array or boxed row hashes.
+        // Recompute on demand since callers still have access to the underlying bytes.
+        final int first = Arrays.hashCode(start);
+        int hash = 31 + kind.hashCode();
+        hash = 31 * hash + first;
+        hash = 31 * hash + Boolean.hashCode(startInclusive);
+        hash = 31 * hash + (start == end ? first : Arrays.hashCode(end));
+        hash = 31 * hash + Boolean.hashCode(endInclusive);
+        hash = 31 * hash + Arrays.hashCode(family);
+        return 31 * hash + Arrays.hashCode(qualifier);
     }
 
     @Override

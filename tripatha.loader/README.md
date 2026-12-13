@@ -1,7 +1,8 @@
 # Benchmarks
 
-Two tools in this module measure Tripatha's query performance, on a laptop and without a cluster:
+Three tools measure Tripatha's query performance on a laptop or a cluster.
 
+- **The HTTP benchmark** ([`bench-http.py`](#http-concurrency)) measures a running endpoint under concurrent traffic, with optional fixed request rates, result comparisons and tracing.
 - **The join benchmark** (`bench.sh`, `JoinBench`) runs a fixed suite of 29 queries over a generated store of 10M triples, in-process, on RocksDB, Accumulo or HBase. It was written to measure Tripatha's own optimizations ([ARCH.md section 20](../ARCH.md#20-speed-and-scale-the-optimizations)), so it is not used to compare Tripatha with other engines.
 - **The engine comparison** (`compare.sh`, `CompareBench`) runs a standard benchmark, [WatDiv](https://dsg.uwaterloo.ca/watdiv/) (the Waterloo SPARQL Diversity Test Suite), against Tripatha's SPARQL endpoint, as its native executable with RocksDB inside, and against two other open-source engines loaded with the same data, one after the other, over HTTP (ARCH.md 20.1):
   - [QLever](https://github.com/ad-freiburg/qlever) (Apache 2.0), a fast single-machine engine;
@@ -21,6 +22,47 @@ The first run, at the default scale (about 10M triples), takes 35 to 40 minutes:
 - measuring them one after the other: about 25 minutes, most of it Oxigraph's runs of the largest query (C3, 17 s each).
 
 It needs about 3 GB of disk, plus Maven's downloads on a first build, and 8 GB of free memory. Later runs reuse the data and the stores; leave out `--build` unless the code changed.
+
+## HTTP concurrency
+
+`bench-http.py` runs the Phase 5 SELECT mix against an already running endpoint. It needs Python 3.10 or later and only uses the standard library. The generator can run on a separate host. Use a disposable store and a dedicated endpoint, since the trials can occupy all of its workers.
+
+From the repository root, prepare the same generated data and templates for each build. Use a fresh directory for this experiment. JoinBench can replace tables in its own test database.
+
+```bash
+work=$(mktemp -d)
+export BENCH_ROCKSDB_PATH="$work/rocksdb"
+tripatha.loader/bench.sh --build --backend rocksdb --load-only
+tripatha.loader/bench.sh --backend rocksdb --write-queries "$work/queries"
+mvn -pl tripatha.standalone -am package -DskipTests -DskipITs
+java -Xms2g -Xmx2g --enable-native-access=ALL-UNNAMED \
+  -jar tripatha.standalone/target/tripatha-1.0.0-SNAPSHOT.jar \
+  --server.address=127.0.0.1 --server.port=8080 --server.tomcat.max-keep-alive-requests=10000 \
+  --tripatha.backend=rocksdb \
+  --tripatha.rocksdb.path="$BENCH_ROCKSDB_PATH" --tripatha.table-prefix=bench_ \
+  --tripatha.text-index=true --tripatha.geo-index=true
+```
+
+In another terminal set `work` to the same directory. To compare lookup policies, restart the endpoint on the same closed store for each trial, once with `--tripatha.join-lookup-threads=4`, once with `--tripatha.adaptive-lookups=true` and once with `--tripatha.join-lookup-threads=1`. Reuse the generated queries and give every run a new output directory.
+
+```bash
+python3 tripatha.loader/bench-http.py --endpoint http://127.0.0.1:8080/sparql \
+  --queries "$work/queries" --clients 1,4,8,16,32,64 --warmup 64 --requests 512 \
+  --out "$work/baseline"
+
+# Compare the same set of result bindings at a fixed offered rate.
+python3 tripatha.loader/bench-http.py --endpoint http://127.0.0.1:8080/sparql \
+  --queries "$work/queries" --clients 32 --rate 155 --warmup 64 --requests 1200 \
+  --against "$work/baseline" --out "$work/rate"
+```
+
+Use `python3 -B tripatha.loader/test_bench_http.py` to check the driver without starting a server.
+
+- `--mix lookup,star-optional,prefix,star-in` is the default. Each name selects a `.rq` file. The driver cycles through them in order. Use deterministic SELECT queries that produce TSV. Queries with unstable blank node identifiers, unordered limits or time-dependent values can change between runs.
+- Before timing, the driver saves the column header, number of rows and SHA-256 digest of sorted TSV rows in `reference.json`. This preserves duplicate counts. `--against` checks that all signatures match the previous run. Every timed response must have HTTP 200, TSV content and the expected row count.
+- By default each client issues its next request after reading the previous response. With `--rate`, each request has a scheduled arrival time. Latency includes any delay waiting for a client to become free. Compare both configurations at the same rate and check the generator has CPU headroom.
+- `--trace` opens an SSE subscriber per request. A missing terminal event, dropped events or unclosed scans fail the run. Throughput includes draining the trace. Query latency ends with the response body.
+- `summary.csv` gives requests per second and nearest-rank p50, p95 and p99 in milliseconds. `latencies.csv` contains per-request first-row and completion times. The first-row time measures receipt of a buffer containing the first complete data row, or the end of an empty response. Reverse the client order for the next trial to check for drift.
 
 ## Installing what they need
 

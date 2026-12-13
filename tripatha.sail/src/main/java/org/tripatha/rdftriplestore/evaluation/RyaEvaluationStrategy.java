@@ -100,7 +100,8 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
         final QueryEvaluationStep left = precompile(node.getLeftArg(), context);
         final QueryEvaluationStep right = precompile(node.getRightArg(), context);
         node.setAlgorithm("RyaBatchedJoin");
-        return new BatchedJoinStep(left, right, rightPattern, source, source.getConf().getJoinBatchSize());
+        return new BatchedJoinStep(left, right, rightPattern, source,
+                JoinWindow.forJoin(node, source.getConf().getJoinBatchSize()));
     }
 
     /** Uses an entity chain when this OPTIONAL tops one ({@link EntityChain}); otherwise RDF4J's own. */
@@ -128,7 +129,7 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
         }
         final StoreTripleSource<?> source = (StoreTripleSource<?>) tripleSource;
         QueryEvaluationStep step = new EntityPrefetchStep(precompile(chain.driver(), context), chain.patterns(),
-                source, source.getConf().getJoinBatchSize());
+                source, JoinWindow.forJoin(top, source.getConf().getJoinBatchSize()));
         for (final BinaryTupleOperator link : chain.links()) {
             final QueryEvaluationStep left = step;
             final QueryEvaluationStep right = precompile(link.getRightArg(), context);

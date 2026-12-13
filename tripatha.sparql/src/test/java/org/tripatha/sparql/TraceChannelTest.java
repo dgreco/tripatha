@@ -33,7 +33,7 @@ class TraceChannelTest {
     void lateSubscriberReceivesStatusEvenAfterOverflow() throws Exception {
         final TraceChannel channel = new TraceChannel();
         for (int i = 0; i < TraceChannel.BUFFER + 3; i++) {
-            channel.publish("note", i);
+            channel.publish("note", i / 2);
         }
         channel.finish("ok");
         final CountDownLatch complete = new CountDownLatch(1);
@@ -52,6 +52,9 @@ class TraceChannelTest {
         });
         assertTrue(complete.await(5, TimeUnit.SECONDS));
         assertEquals(TraceChannel.BUFFER + 1, events.size());
+        for (int i = 0; i < TraceChannel.BUFFER; i++) {
+            assertEquals(i / 2, events.get(i), "even identical events have their own frames");
+        }
         assertEquals(Map.of("status", "ok", "dropped", 3L), events.getLast());
     }
 

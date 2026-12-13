@@ -56,6 +56,8 @@ import org.springframework.util.StringUtils;
  * @param joinLookupThreads how many threads a batch of lookups whose ranges can't overlap (an
  *        entity chain's links) is read on; unset takes the store's default (4 on RocksDB, 16 on
  *        Accumulo, 1 on HBase), 1 reads every batch on the request's thread.
+ * @param adaptiveLookups whether concurrent endpoint queries share a CPU budget for lookup
+ *        threads. The configured thread count remains the upper bound.
  * @param joinPrefetchAhead whether an entity prefetch fetches its next window while the current
  *        one is joined; unset takes the store's default (on for RocksDB and Accumulo, off for HBase).
  * @param joinCountUnused whether a pattern whose object no other part of the query uses
@@ -87,6 +89,7 @@ public record RyaProperties(
         Integer joinMergeSlices,
         Long joinMergeSingle,
         Integer joinLookupThreads,
+        @DefaultValue("false") boolean adaptiveLookups,
         Boolean joinPrefetchAhead,
         @DefaultValue("true") boolean joinCountUnused,
         @DefaultValue("false") boolean textIndex,

@@ -193,6 +193,14 @@ public class EntityPrefetchIT extends RyaSailITBase {
     @Test
     public void limitAndAskStopEarly() {
         final SailRepository repo = repository(1000, c -> { });
+        final String filtered = "SELECT ?s WHERE { ?s a <urn:Person> OPTIONAL { ?s <urn:email> ?e } "
+                + "FILTER(BOUND(?e)) } OFFSET 2 LIMIT 3";
+        assertEquals(3, run(repo, filtered).size());
+        final String duplicates = "SELECT ?s WHERE { ?s a <urn:Person> OPTIONAL { ?s <urn:email> ?e } "
+                + "FILTER(?s = <urn:p8> && BOUND(?e)) } LIMIT 2";
+        final var answers = run(repo, duplicates);
+        assertEquals(2, answers.size());
+        assertEquals(answers.getFirst(), answers.getLast());
         assertEquals(3, run(repo, "SELECT * WHERE { ?s a <urn:Person> OPTIONAL { ?s <urn:email> ?e } } LIMIT 3").size());
         try (RepositoryConnection conn = repo.getConnection()) {
             assertTrue(conn.prepareBooleanQuery(

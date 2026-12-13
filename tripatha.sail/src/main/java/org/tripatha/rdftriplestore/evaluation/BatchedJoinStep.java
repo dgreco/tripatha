@@ -45,24 +45,23 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy
  * each of them will make, fetches them all with one batch scan per table, and then runs RDF4J's
  * own right-hand step for each row against those prefetched statements.
  *
- * <p>Windows start at 64 rows ({@code EntityPrefetchStep.FIRST_WINDOW}) and double up to
- * {@code batchSize}, as {@link EntityPrefetchStep}'s do: a query that stops early, such as one
- * with a {@code LIMIT}, fetches the lookups of a small window instead of a whole batch.
+ * <p>Uses the same growing windows as {@link EntityPrefetchStep}. A small {@code LIMIT}
+ * can reduce the first window without changing how many rows the join can produce.
  */
 final class BatchedJoinStep implements QueryEvaluationStep {
     private final QueryEvaluationStep left;
     private final QueryEvaluationStep right;
     private final StatementPattern rightPattern;
     private final StoreTripleSource<?> source;
-    private final int batchSize;
+    private final JoinWindow windows;
 
     BatchedJoinStep(final QueryEvaluationStep left, final QueryEvaluationStep right,
-            final StatementPattern rightPattern, final StoreTripleSource<?> source, final int batchSize) {
+            final StatementPattern rightPattern, final StoreTripleSource<?> source, final JoinWindow windows) {
         this.left = left;
         this.right = right;
         this.rightPattern = rightPattern;
         this.source = source;
-        this.batchSize = batchSize;
+        this.windows = windows;
     }
 
     @Override
@@ -114,7 +113,7 @@ final class BatchedJoinStep implements QueryEvaluationStep {
 
     private final class BatchedJoinIteration extends LookAheadIteration<BindingSet> {
         private final CloseableIteration<BindingSet> leftRows;
-        private int window = Math.min(EntityPrefetchStep.FIRST_WINDOW, batchSize);
+        private int window = windows.first();
         private Iterator<BindingSet> chunk;
         private AutoCloseable prefetch;
         private CloseableIteration<BindingSet> current;
@@ -152,7 +151,7 @@ final class BatchedJoinStep implements QueryEvaluationStep {
                 if (keys.size() + counted.size() > 0 && rows.size() > 1) {
                     prefetch = source.prefetch(keys, counted);
                 }
-                window = (int) Math.min(2L * window, batchSize);
+                window = windows.grow(window);
                 chunk = rows.iterator();
             }
         }
