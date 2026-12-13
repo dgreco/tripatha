@@ -32,6 +32,8 @@ import java.util.function.Supplier;
 public final class Trace {
     /** Scan and flush events reported one by one; after that only the totals grow. */
     public static final int MAX_DETAILED_EVENTS = 1000;
+    /** Repeated estimates must not crowd scan details out of a trace. */
+    static final int MAX_PLANNING_NOTES = 100;
     /** Ranges listed in one scan event; the event still says how many there are. */
     public static final int MAX_RANGES = 10;
     /** How often running scans report progress, and how long one runs before it does. */
@@ -52,6 +54,7 @@ public final class Trace {
     }
 
     private final TraceListener listener;
+    private int planningNotes;
     private final long startNanos = System.nanoTime();
     private final Deque<String> reasons = new ArrayDeque<>();
     private final Map<String, Totals> totals = new TreeMap<>();
@@ -123,6 +126,16 @@ public final class Trace {
 
     void note(final String kind, final Supplier<String> text) {
         emit(new TraceEvent.Note(now(), kind, text.get()));
+    }
+
+    synchronized void planningNote(final String kind, final Supplier<String> text) {
+        if (planningNotes < MAX_PLANNING_NOTES) {
+            planningNotes++;
+            note(kind, text);
+        } else if (planningNotes == MAX_PLANNING_NOTES) {
+            planningNotes++;
+            note("planning", () -> "Further planner notes omitted");
+        }
     }
 
     void plan(final String stage, final Supplier<String> tree) {

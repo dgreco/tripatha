@@ -249,6 +249,43 @@ public class EntityPrefetchIT extends RyaSailITBase {
         assertEquals(counts(expected), counts(run(prefetch, query)));
     }
 
+    @Test
+    void checksARequiredPatternBeforePrefetchingTheRestOfASelectiveStar() {
+        final SailRepository together = repository(3, conf -> conf.setJoinMergeRatio(0));
+        try (RepositoryConnection conn = together.getConnection()) {
+            final StringBuilder data = new StringBuilder("INSERT DATA { ");
+            for (int i = 0; i < 10; i++) {
+                data.append("<urn:p").append(i).append("> <urn:selected> <urn:yes> . ");
+            }
+            conn.prepareUpdate(data.append("}").toString()).execute();
+        }
+        final SailRepository staged = repository(3, conf -> {
+            conf.setJoinMergeRatio(0);
+            conf.setJoinCostBasedPrefetch(true);
+            conf.setJoinPrefetchAhead(true);
+        });
+        final String star = "?s <urn:selected> <urn:yes> ; <urn:worksFor> <urn:c0> ; a <urn:Person> . ";
+        for (final String tail : List.of("", "?s <urn:name> ?n OPTIONAL { ?s <urn:email> ?e }")) {
+            final String query = "SELECT * WHERE { " + star + tail + " }";
+            final var baseline = ReadTrace.capture(() -> run(together, query));
+            final var actual = ReadTrace.capture(() -> run(staged, query));
+            assertEquals(baseline.rows(), actual.rows());
+            assertEquals(tail.isEmpty() ? 4 : 7, actual.rows().size());
+            assertTrue(baseline.plan().contains("RyaEntityPrefetch"), baseline::plan);
+            assertTrue(actual.notes().stream().anyMatch(n -> n.text().startsWith("Check first")), actual.notes()::toString);
+            assertTrue(actual.plan().contains("RyaBatchedJoin"), actual::plan);
+            assertEquals(!tail.isEmpty(), actual.plan().contains("RyaEntityPrefetch"), actual::plan);
+            assertTrue(actual.cells() < baseline.cells(), actual.scans()::toString);
+            assertEquals(baseline.scans().stream().filter(s -> s.forReason("query planning")).count(),
+                    actual.scans().stream().filter(s -> s.forReason("query planning")).count());
+        }
+        final String limited = "SELECT * WHERE { " + star + " } LIMIT 1";
+        final var early = ReadTrace.capture(() -> run(staged, limited));
+        assertEquals(run(together, limited), early.rows());
+        assertTrue(early.plan().contains("RyaEntityPrefetch"), early::plan);
+        assertFalse(early.notes().stream().anyMatch(n -> n.text().startsWith("Check first")));
+    }
+
     // ------------------------------------------------------------------ helpers
 
     /**
