@@ -121,7 +121,12 @@ public final class JoinBench {
             System.exit(2);
             return;
         }
-        new JoinBench(settings, System.out).run();
+        try {
+            new JoinBench(settings, System.out).run();
+        } catch (final Exception e) {
+            e.printStackTrace(System.err);
+            System.exit(1);
+        }
         // The test clusters keep non-daemon threads.
         System.exit(0);
     }
@@ -135,10 +140,19 @@ public final class JoinBench {
             writeQueries(suite(new EntityGenerator(gen), false), settings.writeQueries);
             return;
         }
+        // Validate the regression selection before opening or loading any store.
+        final List<Query> regressionSuite = settings.regression ? selected(suites(new EntityGenerator(gen))) : List.of();
         Files.createDirectories(settings.out);
         final TestBackend backend = external ? null : TestBackends.current();
         try (Store store = external ? StoreFactory.open(dataset) : backend.openStore()) {
             final String where = external ? store.backend() + "-external" : backend.id();
+            final Path directory = settings.regression
+                    ? Files.createTempDirectory(settings.out, where + "-" + LocalDateTime.now().format(STAMP) + "-")
+                    : settings.out;
+            final RegressionRun regression = settings.regression ? new RegressionRun(settings, directory, gen.fingerprint()) : null;
+            if (regression != null) {
+                out.println("Regression artifacts: " + directory.toAbsolutePath());
+            }
             out.printf(Locale.ROOT, "Join benchmark on %s%s: %,d entities (about %s triples), %d processors, %s.%n", where,
                     external ? " (" + settings.prefix + ")" : "", gen.entities(), settings.triples,
                     Runtime.getRuntime().availableProcessors(), Runtime.version());
@@ -186,7 +200,7 @@ public final class JoinBench {
                 }
                 return;
             }
-            final List<Query> suite = suites(new EntityGenerator(gen));
+            final List<Query> suite = settings.regression ? regressionSuite : selected(suites(new EntityGenerator(gen)));
             final Map<Variant, SailRepository> repos = new LinkedHashMap<>();
             try {
                 for (final Variant v : settings.variants) {
@@ -197,6 +211,9 @@ public final class JoinBench {
                     final SailRepository repo = RyaSailFactory.createRepository(store, conf);
                     repo.init();
                     repos.put(v, repo);
+                    if (regression != null) {
+                        regression.strategy(v, conf);
+                    }
                 }
                 if (settings.explain) {
                     explain(where, suite, repos);
@@ -204,15 +221,33 @@ public final class JoinBench {
                 }
                 final List<Result> results = new ArrayList<>();
                 for (final Query q : suite) {
-                    if (settings.only.isEmpty() || settings.only.contains(q.name)) {
-                        results.addAll(measure(repos, q));
-                    }
+                    results.addAll(measure(repos, q, regression));
                 }
-                report(where, gen, results);
+                report(where, gen, results, directory, regression);
+                if (regression != null) {
+                    regression.finish();
+                }
             } finally {
                 repos.values().forEach(SailRepository::shutDown);
             }
+        } finally {
+            // Some mini-cluster dependencies register shutdown hooks on their first use during stop.
+            if (backend != null) {
+                backend.stopCluster();
+            }
         }
+    }
+
+    private List<Query> selected(final List<Query> suite) {
+        if (settings.regression) {
+            final List<String> names = suite.stream().map(Query::name).toList();
+            for (final String requested : settings.only) {
+                if (!names.contains(requested)) {
+                    throw new IllegalArgumentException("Unknown query for --suite " + settings.suite + ": " + requested);
+                }
+            }
+        }
+        return suite.stream().filter(q -> settings.only.isEmpty() || settings.only.contains(q.name)).toList();
     }
 
     /**
@@ -844,7 +879,8 @@ public final class JoinBench {
      * the variants (so drift in the machine's state affects them alike), then the profile and the
      * traced run of each.
      */
-    private List<Result> measure(final Map<Variant, SailRepository> repos, final Query q) throws Exception {
+    private List<Result> measure(final Map<Variant, SailRepository> repos, final Query q, final RegressionRun regression)
+            throws Exception {
         final List<Variant> variants = new ArrayList<>(repos.keySet());
         final int n = variants.size();
         final long[] rows = new long[n];
@@ -861,9 +897,11 @@ public final class JoinBench {
         final double[][] ms = new double[n][settings.runs];
         final double[][] cpu = new double[n][settings.runs];
         final double[][] jvm = new double[n][settings.runs];
+        final long[][] timedRows = regression == null ? null : new long[n][settings.runs];
         for (int i = 0; i < settings.runs; i++) {
             final String text = q.text(settings.warmup + i);
-            for (int j = 0; j < n; j++) {
+            for (int slot = 0; slot < n; slot++) {
+                final int j = regression == null ? slot : (slot + i) % n;
                 final long c0 = THREADS.getCurrentThreadCpuTime();
                 final long p0 = OS.getProcessCpuTime();
                 final long t0 = System.nanoTime();
@@ -872,6 +910,9 @@ public final class JoinBench {
                 cpu[j][i] = (THREADS.getCurrentThreadCpuTime() - c0) / 1e6;
                 jvm[j][i] = (OS.getProcessCpuTime() - p0) / 1e6;
                 rows[j] = q.varies() ? rows[j] + got : got;
+                if (regression != null) {
+                    timedRows[j][i] = got;
+                }
             }
         }
         final List<Result> results = new ArrayList<>(n);
@@ -889,8 +930,12 @@ public final class JoinBench {
                 }
                 profile = Profile.of(recording, settings.out.resolve(q.name + "-" + j + ".jfr"));
             }
-            final Traced traced = traced(repo, q);
+            final Traced traced = regression == null ? traced(repo, q)
+                    : regression.verify(q, variants.get(j), timedRows[j], text -> signature(repo, text));
             final Result r = new Result(q, variants.get(j), rows[j], rows[j] != rows[0], ms[j], cpu[j], jvm[j], traced, profile);
+            if (regression != null) {
+                regression.samples(r, j, timedRows[j]);
+            }
             results.add(r);
             out.printf(Locale.ROOT, "%-14s %-10s %,8d rows%s  p50 %9.1f ms  query CPU %8.1f ms  JVM CPU %8.1f ms  %,7d ranges  %,10d cells%n",
                     q.name, n == 1 ? "" : variants.get(j).name(), rows[j], r.rowsDiffer ? " (DIFFERENT)" : "", r.p50(), r.cpuP50(),
@@ -905,9 +950,6 @@ public final class JoinBench {
         try (var writer = Files.newBufferedWriter(path)) {
             writer.write("Backend " + backend + ", dataset " + settings.triples + ", suite " + settings.suite + "\n");
             for (final Query query : suite) {
-                if (!settings.only.isEmpty() && !settings.only.contains(query.name)) {
-                    continue;
-                }
                 for (final var entry : repos.entrySet()) {
                     final String label = query.name + " [" + entry.getKey().name + "]";
                     final BenchmarkTrace report = new BenchmarkTrace();
@@ -923,16 +965,26 @@ public final class JoinBench {
         out.println("Plans: " + path);
     }
 
+    private ResultSignature signature(final SailRepository repo, final String sparql) {
+        try (RepositoryConnection conn = repo.getConnection();
+                TupleQueryResult result = evaluate(conn, sparql)) {
+            return ResultSignature.read(result);
+        }
+    }
+
+    private TupleQueryResult evaluate(final RepositoryConnection conn, final String sparql) {
+        final TupleQuery tq = conn.prepareTupleQuery(sparql);
+        tq.setMaxExecutionTime(settings.timeoutSeconds);
+        return tq.evaluate();
+    }
+
     private long execute(final SailRepository repo, final String sparql) {
-        try (RepositoryConnection conn = repo.getConnection()) {
-            final TupleQuery tq = conn.prepareTupleQuery(sparql);
-            tq.setMaxExecutionTime(settings.timeoutSeconds);
+        try (RepositoryConnection conn = repo.getConnection();
+                TupleQueryResult result = evaluate(conn, sparql)) {
             long n = 0;
-            try (TupleQueryResult result = tq.evaluate()) {
-                while (result.hasNext()) {
-                    result.next();
-                    n++;
-                }
+            while (result.hasNext()) {
+                result.next();
+                n++;
             }
             return n;
         }
@@ -1053,22 +1105,28 @@ public final class JoinBench {
 
     // ---- reporting ----
 
-    private void report(final String backend, final GenConfig gen, final List<Result> results) throws IOException {
-        final Map<String, Double> baseline = settings.baseline == null ? Map.of() : readBaseline(settings.baseline);
-        final boolean variants = settings.variants.size() > 1;
+    private void report(final String backend, final GenConfig gen, final List<Result> results, final Path directory,
+            final RegressionRun regression) throws IOException {
+        final Map<String, Double> baseline = settings.baseline == null ? Map.of()
+                : regression == null ? readBaseline(settings.baseline) : regression.baselineTimes();
+        final boolean variants = regression != null || settings.variants.size() > 1;
         final Variant first = settings.variants.get(0);
         final StringBuilder md = new StringBuilder();
         md.append("# Join benchmark, ").append(backend).append("\n\n");
+        if (regression != null) {
+            md.append(regression.summary());
+        }
         md.append(String.format(Locale.ROOT, "%s, %,d entities (about %s triples), %d warm-up and %d timed runs per query, "
                 + "%d processors, Java %s.%s%s%n", LocalDateTime.now().truncatedTo(ChronoUnit.SECONDS), gen.entities(), settings.triples,
                 settings.warmup, settings.runs, Runtime.getRuntime().availableProcessors(), Runtime.version(),
-                settings.suite.equals("default") ? "" : String.format(Locale.ROOT, " Suite: %s, %d anchors among the first %,d entities, %s.",
+                settings.suite.equals("default") ? "" : settings.suite.equals("estimates") ? " Estimate probes."
+                        : String.format(Locale.ROOT, " Suite: %s, %d anchors among the first %,d entities, %s.",
                         settings.suite, settings.anchors, Math.min(settings.anchorRange, gen.entities()),
                         settings.sameAnchors ? "the same on every run" : "new on every run"),
                 settings.conf.isEmpty() ? "" : " Settings: " + settings.conf + "."));
         md.append("\nTables on disk: ").append(tableSizes).append(".\n");
         if (variants) {
-            md.append("\nVariants, timed alternately: ").append(settings.variants.stream()
+            md.append("\n### Strategies\n\n").append(settings.variants.stream()
                     .map(v -> "`" + v.name() + "` " + (v.conf().isEmpty() ? "(no change)" : v.conf().toString()))
                     .collect(Collectors.joining(", "))).append(".\n");
         }
@@ -1095,7 +1153,7 @@ public final class JoinBench {
             }
             if (!baseline.isEmpty()) {
                 Double b = baseline.get(r.query.name + "|" + r.variant.name());
-                if (b == null) {
+                if (b == null && regression == null) {
                     b = baseline.get(r.query.name);
                 }
                 md.append(b == null ? " — |" : String.format(Locale.ROOT, " %+.0f %% |", 100 * (r.p50() - b) / b));
@@ -1118,13 +1176,14 @@ public final class JoinBench {
                 """);
         if (results.stream().anyMatch(r -> r.query.varies())) {
             md.append(String.format(Locale.ROOT, "- **The selective queries** (`sel-`, ARCH.md 20.8) start from %d anchor%s each, %s. "
-                    + "Their **Rows** are the total over the timed runs; the traced run (Scans, Ranges, Cells) reads anchors of its "
-                    + "own. The same --warmup and --runs draw the same anchors at every size of the dataset.%n", settings.anchors,
+                    + "Their **Rows** are the total over the timed runs. The traced run reads %s. "
+                    + "The same --warmup and --runs draw the same anchors at every size of the dataset.%n", settings.anchors,
                     settings.anchors == 1 ? "" : "s",
-                    settings.sameAnchors ? "the same on every run (warm)" : "drawn afresh for every run (cold)"));
+                    settings.sameAnchors ? "the same on every run (warm)" : "drawn afresh for every run (cold)",
+                    regression == null ? "its own anchors" : "the first timed anchors"));
         }
         if (results.stream().anyMatch(r -> r.rowsDiffer)) {
-            md.append("- **≠**: this variant returned a different number of rows than the first. That is a bug in the variant.\n");
+            md.append("- **≠** marks variants that returned a different number of rows than the first.\n");
         }
         if (results.stream().anyMatch(r -> r.profile != null)) {
             md.append("\n## Where the CPU time goes\n\nCPU samples of extra runs (threads waiting on the network or a lock are not "
@@ -1148,16 +1207,17 @@ public final class JoinBench {
             }
         }
         final String name = backend + "-" + LocalDateTime.now().format(STAMP);
-        final Path mdFile = settings.out.resolve(name + ".md");
+        final Path mdFile = directory.resolve(regression == null ? name + ".md" : "report.md");
         Files.writeString(mdFile, md, StandardCharsets.UTF_8);
-        Files.writeString(settings.out.resolve(name + ".csv"), csv, StandardCharsets.UTF_8);
+        Files.writeString(directory.resolve(regression == null ? name + ".csv" : "results.csv"), csv, StandardCharsets.UTF_8);
         out.println();
         out.println(md);
-        out.println("Report: " + mdFile.toAbsolutePath() + " (and .csv; pass it as --baseline to compare a later run)");
+        out.println("Report: " + mdFile.toAbsolutePath() + (regression == null
+                ? " (and .csv; pass it as --baseline to compare a later run)" : " (pass its directory as --baseline)"));
     }
 
     /** p50 by query, and by query and variant when the report has variants (older reports have none). */
-    private static Map<String, Double> readBaseline(final Path csv) throws IOException {
+    static Map<String, Double> readBaseline(final Path csv) throws IOException {
         final Map<String, Double> m = new HashMap<>();
         final List<String> lines = Files.readAllLines(csv, StandardCharsets.UTF_8);
         final boolean withVariant = lines.get(0).startsWith("query,variant,");
@@ -1179,7 +1239,7 @@ public final class JoinBench {
             Path baseline, List<String> only, Map<String, String> conf, List<Variant> variants, boolean entityIndex,
             Path writeQueries, boolean loadOnly, boolean bulk, boolean fixedCost, String prefix, List<String> store,
             boolean scanRates, int lookups, String entityShards, String suite, int anchors, long anchorRange, boolean sameAnchors,
-            boolean explain) {
+            boolean explain, boolean regression, Double maxSlowdownPct) {
         /** The loader's connection options that name an existing store, instead of a test cluster. */
         static final List<String> STORE_OPTIONS = List.of("--accumulo-properties", "--hbase-properties", "--hbase-site", "--hbase-conf",
                 "--hbase-user", "--rocksdb-path", "--backend");
@@ -1196,6 +1256,8 @@ public final class JoinBench {
                   --timeout 120        seconds per query run
                   --profile            record where the CPU time of the timed runs goes (JFR)
                   --explain            one traced run per query and variant, writing plans and actual row counts instead of timings
+                  --regression         rotate strategies, time, verify results and record plans. Defaults to six star queries
+                                       under default and cost-based prefetch. Use --only and --variant to select others
                   --entity-index       keep the entity index too (O23): loaded with it, or built on a kept store
                   --entity-shards N    its shards (the loader's default by size otherwise), as the store was loaded
                   --only a,b           run only these queries
@@ -1208,7 +1270,8 @@ public final class JoinBench {
                   --conf key=value     a store configuration setting, for example query.join.batchsize=100
                   --variant NAME:k=v,k=v  run every query under this variant too, alternating with the others on the
                                        same store (repeat it; the first is the reference; NAME: alone changes nothing)
-                  --baseline FILE.csv  compare the p50 latencies with an earlier report
+                  --baseline PATH      earlier CSV for timings, or a passing run directory for --regression
+                  --max-slowdown-pct N fail a regression if any p50 increases by more than N percent against --baseline
                   --out DIR            where reports go (default tripatha.loader/target/bench); bench.sh reads
                                        this, --baseline and BENCH_ROCKSDB_PATH from the directory it is run in
                   --load-threads 8     writer threads for the one-time load
@@ -1237,6 +1300,8 @@ public final class JoinBench {
             int loadThreads = 8;
             boolean profile = false;
             boolean explain = false;
+            boolean regression = false;
+            Double maxSlowdownPct = null;
             boolean entityIndex = false;
             boolean loadOnly = false;
             boolean bulk = false;
@@ -1258,6 +1323,10 @@ public final class JoinBench {
             final List<Variant> variants = new ArrayList<>();
             for (int i = 0; i < args.length; i++) {
                 final String a = args[i];
+                if (a.equals("--regression")) {
+                    regression = true;
+                    continue;
+                }
                 if (a.equals("--explain")) {
                     explain = true;
                     continue;
@@ -1302,6 +1371,7 @@ public final class JoinBench {
                     case "--load-threads" -> loadThreads = Integer.parseInt(v);
                     case "--out" -> out = Path.of(v);
                     case "--baseline" -> baseline = Path.of(v);
+                    case "--max-slowdown-pct" -> maxSlowdownPct = Double.valueOf(v);
                     case "--write-queries" -> writeQueries = Path.of(v);
                     case "--only" -> only = List.of(v.split(","));
                     case "--conf" -> {
@@ -1332,7 +1402,25 @@ public final class JoinBench {
                     }
                 }
             }
-            if (variants.isEmpty()) {
+            if (maxSlowdownPct != null && (!regression || baseline == null || !Double.isFinite(maxSlowdownPct) || maxSlowdownPct < 0)) {
+                throw new IllegalArgumentException("--max-slowdown-pct needs --regression, --baseline and a finite nonnegative percentage");
+            }
+            if (regression) {
+                if (explain || profile || fixedCost || scanRates || loadOnly || writeQueries != null) {
+                    throw new IllegalArgumentException("--regression runs timing, checks and plans as one mode");
+                }
+                if (warmup < 0 || timeout < 0) {
+                    throw new IllegalArgumentException("--warmup and --timeout must be nonnegative");
+                }
+                if (only.isEmpty() && suite.equals("default")) {
+                    only = List.of("class-2", "class-3", "class-attrs", "class-3-count", "star-in", "star-optional");
+                }
+                if (variants.isEmpty()) {
+                    variants.add(new Variant("default", Map.of()));
+                    variants.add(new Variant("cost", Map.of("query.join.costbasedprefetch", "true")));
+                }
+                RegressionRun.validate(variants, conf, baseline);
+            } else if (variants.isEmpty()) {
                 variants.add(new Variant("default", Map.of()));
             }
             if (explain && (profile || fixedCost || scanRates || loadOnly || writeQueries != null || baseline != null)) {
@@ -1347,7 +1435,7 @@ public final class JoinBench {
             }
             return new Settings(triples, warmup, runs, timeout, loadThreads, profile, out, baseline, only, conf, List.copyOf(variants),
                     entityIndex, writeQueries, loadOnly, bulk, fixedCost, prefix, List.copyOf(store), scanRates, lookups, entityShards,
-                    suite, anchors, anchorRange, sameAnchors, explain);
+                    suite, anchors, anchorRange, sameAnchors, explain, regression, maxSlowdownPct);
         }
 
         private static Variant variant(final String v) {
