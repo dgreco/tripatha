@@ -98,27 +98,28 @@ public final class MiniAccumuloSingleton {
         return getCluster().getClientProperties();
     }
 
-    private static synchronized void stop() {
+    static synchronized void stop() {
         final MiniAccumuloCluster running = cluster;
+        if (running == null) {
+            return;
+        }
         cluster = null;
-        if (running != null) {
-            // stop() can block for a long time; the test runner then kills this JVM before the
-            // cleanup below runs, leaving cluster processes behind. Give it a bounded wait.
-            final Thread stopper = new Thread(() -> {
-                try {
-                    running.stop();
-                } catch (final Exception e) {
-                    // Logging may already be shut down during JVM exit.
-                    e.printStackTrace(System.err);
-                }
-            }, "mac-stop");
-            stopper.setDaemon(true);
-            stopper.start();
+        // stop() can block for a long time; the test runner then kills this JVM before the
+        // cleanup below runs, leaving cluster processes behind. Give it a bounded wait.
+        final Thread stopper = new Thread(() -> {
             try {
-                stopper.join(10_000);
-            } catch (final InterruptedException e) {
-                Thread.currentThread().interrupt();
+                running.stop();
+            } catch (final Exception e) {
+                // Logging may already be shut down during JVM exit.
+                e.printStackTrace(System.err);
             }
+        }, "mac-stop");
+        stopper.setDaemon(true);
+        stopper.start();
+        try {
+            stopper.join(10_000);
+        } catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
         // MiniAccumuloCluster.stop() does not always stop its ZooKeeper process; make sure no
         // cluster process outlives the test JVM.

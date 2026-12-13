@@ -163,7 +163,7 @@ public final class MiniHBaseSingleton {
                 "tripatha.intersect.batch", n.trim(), "tripatha.count.page.rows", n.trim());
     }
 
-    private static synchronized void stop() {
+    static synchronized void stop() {
         final HBaseTestingUtil running = util;
         util = null;
         if (running == null) {
