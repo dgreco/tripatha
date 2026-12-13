@@ -56,6 +56,8 @@ public abstract class RdfCloudTripleStoreConfiguration extends Configuration {
      * (their attributes) in one batch per window of driver rows, instead of one per join.
      */
     public static final String CONF_JOIN_ENTITY_PREFETCH = "query.join.entityprefetch";
+    /** Estimate whether to check a required star pattern before fetching the remaining attributes. */
+    public static final String CONF_JOIN_COST_BASED_PREFETCH = "query.join.costbasedprefetch";
     /** Whether lookups of patterns whose object no other part of the query uses are counted, not read (ARCH.md 20.2.7, O26). */
     public static final String CONF_JOIN_COUNT_UNUSED = "query.join.countunused";
     /**
@@ -895,6 +897,14 @@ public abstract class RdfCloudTripleStoreConfiguration extends Configuration {
 
     public void setJoinEntityPrefetch(final boolean enabled) {
         setBoolean(CONF_JOIN_ENTITY_PREFETCH, enabled);
+    }
+
+    public boolean isJoinCostBasedPrefetch() {
+        return getBoolean(CONF_JOIN_COST_BASED_PREFETCH, false);
+    }
+
+    public void setJoinCostBasedPrefetch(final boolean enabled) {
+        setBoolean(CONF_JOIN_COST_BASED_PREFETCH, enabled);
     }
 
     /**

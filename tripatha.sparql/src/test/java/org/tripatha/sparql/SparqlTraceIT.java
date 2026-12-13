@@ -80,6 +80,10 @@ public class SparqlTraceIT {
         assertEquals("note", names.get(0), names.toString());
         assertTrue(events.get(0).data().contains("SELECT ?f ?a"), events.get(0).data());
         assertEquals(2, names.stream().filter("plan"::equals).count(), names.toString());
+        assertTrue(events.stream().anyMatch(e -> e.name().equals("note") && e.data().contains("\"kind\":\"estimate\"")
+                && e.data().contains("urn:knows")), events::toString);
+        assertTrue(events.stream().anyMatch(e -> e.name().equals("note") && e.data().contains("\"kind\":\"join\"")
+                && e.data().contains("RyaBatchedJoin")), events::toString);
         assertTrue(names.contains("scan") && names.contains("scan-end"), names.toString());
         assertTrue(events.stream().anyMatch(e -> e.name().equals("scan") && e.data().contains(PREFIX + "spo")
                 && e.data().contains("lookup <urn:alice> <urn:knows> ?")), events.toString());

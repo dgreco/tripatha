@@ -74,6 +74,10 @@ public class QueryTraceIT extends RyaSailITBase {
         final List<TraceEvent.Plan> plans = events.stream().filter(e -> e instanceof TraceEvent.Plan).map(e -> (TraceEvent.Plan) e).toList();
         assertEquals(List.of("parsed", "optimized"), plans.stream().map(TraceEvent.Plan::stage).toList());
         assertTrue(plans.get(1).tree().contains("RyaBatchedJoin"), plans.get(1).tree());
+        assertTrue(events.stream().anyMatch(e -> e instanceof TraceEvent.Note n && n.kind().equals("estimate")
+                && n.text().contains("<urn:alice> <urn:knows> ?f = 5")), events::toString);
+        assertTrue(events.stream().anyMatch(e -> e instanceof TraceEvent.Note n && n.kind().equals("join")
+                && n.text().contains("RyaBatchedJoin for ?f <urn:age> ?a")), events::toString);
 
         final List<TraceEvent.ScanStart> scans = events.stream().filter(e -> e instanceof TraceEvent.ScanStart)
                 .map(e -> (TraceEvent.ScanStart) e).toList();
