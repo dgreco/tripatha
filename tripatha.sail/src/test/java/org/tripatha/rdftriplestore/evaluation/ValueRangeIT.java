@@ -43,8 +43,6 @@ import org.tripatha.store.ValueHistograms;
 import org.tripatha.store.spi.CellWriter;
 import org.tripatha.store.spi.RowMutation;
 import org.tripatha.store.spi.WriterOptions;
-import org.tripatha.store.trace.StoreTrace;
-import org.tripatha.store.trace.TraceEvent;
 
 /**
  * A comparison filter on a pattern's object narrows the pattern's scan to value ranges (O14), and
@@ -238,9 +236,11 @@ public class ValueRangeIT extends RyaSailITBase {
         final Read withHistogram = read(enabled, query);
         final Read markersOnly = read(disabled, query);
         assertTrue(withHistogram.counted, withHistogram.plan);
+        assertEquals(markersOnly.scans, withHistogram.scans, "checking the cached count must not add a scan");
         assertEquals(markersOnly.cells, withHistogram.cells, "the histogram cannot beat the whole predicate count");
-        assertEquals(10, rows(enabled, query).size());
-        assertEquals(rows(disabled, query), rows(enabled, query));
+        assertEquals(10, withHistogram.rows.size());
+        assertEquals(markersOnly.rows, withHistogram.rows);
+        assertEquals(rows(repository(false, false, false), query), withHistogram.rows);
     }
 
     @Test
@@ -328,6 +328,8 @@ public class ValueRangeIT extends RyaSailITBase {
         final Read full = read(repository(true, false, false), query);
         assertTrue(narrowed.narrowed, "the value ranges were used");
         assertFalse(full.narrowed);
+        assertEquals(full.rows, narrowed.rows, "preserve all bindings and duplicates");
+        assertTrue(narrowed.scans <= full.scans + 1, "allow one metadata scan: " + narrowed.scans + " vs " + full.scans);
         assertTrue(narrowed.cells < 30 && full.cells > 200, narrowed.cells + " cells read, against " + full.cells);
         assertTrue(narrowed.plan.contains("ValueRangePattern"), narrowed.plan);
     }
@@ -360,7 +362,7 @@ public class ValueRangeIT extends RyaSailITBase {
 
     // ------------------------------------------------------------------ helpers
 
-    private record Read(boolean narrowed, boolean counted, long cells, String plan) {
+    private record Read(boolean narrowed, boolean counted, int scans, long cells, String plan, List<String> rows) {
     }
 
     /** The first pattern of the plan, which drives its joins. */
@@ -376,24 +378,9 @@ public class ValueRangeIT extends RyaSailITBase {
     }
 
     private static Read read(final SailRepository repo, final String query) {
-        final boolean[] counted = new boolean[1];
-        final boolean[] narrowed = new boolean[1];
-        final long[] cells = new long[1];
-        final StringBuilder plan = new StringBuilder();
-        try (StoreTrace.Scope scope = StoreTrace.start(event -> {
-            if (event instanceof TraceEvent.ScanStart scan && scan.reason().contains("value ranges: only")) {
-                narrowed[0] = true;
-            } else if (event instanceof TraceEvent.ScanStart scan && scan.reason().contains("value ranges: count")) {
-                counted[0] = true;
-            } else if (event instanceof TraceEvent.ScanEnd end) {
-                cells[0] += Math.max(0, end.entries());
-            } else if (event instanceof TraceEvent.Plan p && p.stage().equals("optimized")) {
-                plan.append(p.tree());
-            }
-        })) {
-            rows(repo, query);
-        }
-        return new Read(narrowed[0], counted[0], cells[0], plan.toString());
+        final var trace = ReadTrace.capture(() -> rows(repo, query));
+        return new Read(trace.hasScan("value ranges: only"), trace.hasScan("value ranges: count"),
+                trace.scans().size(), trace.cells(), trace.plan(), trace.rows());
     }
 
     private SailRepository repository(final boolean labelled, final boolean valueRanges, final boolean inference) {
