@@ -267,18 +267,31 @@ templates. Explicit `--variant` arguments replace the pair. The first is the ref
 Give at least two distinct names, or one if comparing with a saved baseline. Use `query.*`
 settings in `--conf` and `--variant`. Store selection belongs in the connection options.
 
-For the existing 500M Accumulo store described below, start with a short comparison. Run
-from a machine with access to the cluster. Use the actual prefix, size and index options of
-the prepared store. `StoreCheck.forLoad` checks the dataset before any query runs.
+To repeat the [500M Accumulo trial](../PERFORMANCE-REVIEW.md#phase-842-distributed-accumulo-join-trial),
+run from a machine that reaches the cluster. Use the actual prefix, size and index options of
+the prepared store. `StoreCheck.forLoad` checks the dataset before any query runs. Start a
+fresh JVM for each query and keep all four strategies in that JVM. The trial used a
+1,280 MiB heap and a client limited to three CPUs.
 
 ```bash
-tripatha.loader/bench.sh --build --regression --out runs \
-  --accumulo-properties accumulo-client.properties --table-prefix b500m_ \
-  --triples 500M --entity-index --timeout 600 --warmup 1 --runs 3 \
-  --only class-2,class-3,class-attrs,star-in \
-  --variant default: --variant cost:query.join.costbasedprefetch=true \
-  --variant noMerge:query.join.mergeratio=0
+(
+  set -e
+  tripatha.loader/bench.sh --build --help
+  for query in class-2 class-3 class-attrs star-in; do
+    BENCH_HEAP=1280m tripatha.loader/bench.sh --regression --out "runs/$query" \
+      --accumulo-properties "$PWD/accumulo-client.properties" --table-prefix b500m_ \
+      --triples 500M --entity-index --timeout 600 --warmup 1 --runs 4 --only "$query" \
+      --variant default: --variant cost:query.join.costbasedprefetch=true \
+      --variant noMerge:query.join.mergeratio=0 \
+      --variant noMergeCost:query.join.mergeratio=0,query.join.costbasedprefetch=true
+  done
+)
 ```
+
+In the packaged Kubernetes driver, use `bench` with `--accumulo-properties "$A"` and
+`TRIPATHA_HEAP=1280m`. Reuse each query's own passing directory for a baseline comparison.
+A zero merge ratio also disables slicing a single large list. Check `plans.txt` to see
+whether a multi-list merge was eligible in the first place.
 
 The order rotates by one position for each timed repetition. Choose a multiple of the
 number of variants to give each the same number of first runs. Keep the store unchanged
@@ -314,6 +327,89 @@ and cache conditions.
 An answer mismatch, a changed timed row count, or a breached timing limit returns a
 nonzero exit code and leaves the completed comparison available for diagnosis. A timeout
 or interrupted run may leave partial files. Only a directory with `PASS` can serve as a baseline.
+
+### Separating lookup parallelism from merge selection
+
+The [Phase 8.4.3 trial](../PERFORMANCE-REVIEW.md#phase-843-lookup-parallelism-and-merge-selection)
+compares strategies on the same prepared 500M Accumulo store. Run the Bash example once
+per client configuration. Each query gets a fresh JVM and one timed round per strategy,
+so each strategy runs first once. The complete trial has 104 timed executions, plus 20
+warm-ups and 40 untimed replays.
+
+- `keys128` and `keys64` lower the number of lookup keys per thread from 256. The join
+  window still holds up to 1,000 input rows. `threads4` changes the thread cap alone.
+- `noAhead` turns off fetching the next window while consuming the current one. Entity
+  prefetch within a window stays enabled.
+- `merge46` admits a second list for these class queries at this scale. Check the
+  `Merge 2 lists` decision in `plans.txt` before using this comparison on another store.
+- Compare `cost64` with `cost` for the effect of chunk size after the required check,
+  and with `keys64` for the effect of enabling the check at the smaller chunk size.
+
+```bash
+(
+  set -e
+  tripatha.loader/bench.sh --build --help
+  for query in class-2 class-3 class-attrs star-in; do
+    case "$query" in
+      class-2) strategies=(default: keys128:query.join.lookupthreadkeys=128
+        keys64:query.join.lookupthreadkeys=64 merge46:query.join.mergeratio=46) ;;
+      class-3|class-attrs) strategies=(default: keys64:query.join.lookupthreadkeys=64
+        noAhead:query.join.prefetchahead=false merge46:query.join.mergeratio=46
+        cost:query.join.costbasedprefetch=true
+        cost64:query.join.costbasedprefetch=true,query.join.lookupthreadkeys=64) ;;
+      star-in) strategies=(default: keys64:query.join.lookupthreadkeys=64
+        threads4:query.join.lookupthreads=4 noAhead:query.join.prefetchahead=false) ;;
+    esac
+    args=()
+    for strategy in "${strategies[@]}"; do args+=(--variant "$strategy"); done
+    BENCH_HEAP=1280m tripatha.loader/bench.sh --regression --out "runs/$query" \
+      --accumulo-properties "$PWD/accumulo-client.properties" --table-prefix b500m_ \
+      --triples 500M --entity-index --timeout 600 --warmup 1 --only "$query" \
+      --runs "${#strategies[@]}" "${args[@]}"
+  done
+)
+```
+
+The previous four-strategy baseline does not contain all these variant names. Compare
+its query hashes and result signatures with `checks.csv` first. Once this trial passes,
+use each new query directory as `--baseline` for a repeat of the same strategies.
+
+### Verifying server-side intersection
+
+The [Phase 8.4.4 comparison](../PERFORMANCE-REVIEW.md#phase-844-server-side-intersection)
+uses the same 500M dataset after [installing the Accumulo iterators](../tripatha.accumulo.iterators/README.md).
+Start a fresh client so it checks the tablet servers again. Compare the default
+(`server`) with server intersection disabled at the normal merge ratio of 35
+(`client`) and at 46 (`client46`). All three strategies keep range counting enabled.
+The single-list control `star-in` only needs the first two strategies.
+
+```bash
+(
+  set -e
+  tripatha.loader/bench.sh --build --help
+  for query in class-2 class-3 class-attrs class-3-count star-in; do
+    runs=6
+    args=(--variant server: --variant client:query.entityindex.servers=false)
+    if [[ "$query" == star-in ]]; then
+      runs=4
+    else
+      args+=(--variant client46:query.entityindex.servers=false,query.join.mergeratio=46)
+      if [[ "$query" == class-3-count ]]; then runs=3; fi
+    fi
+    BENCH_HEAP=1280m tripatha.loader/bench.sh --regression --out "runs/$query" \
+      --accumulo-properties "$PWD/accumulo-client.properties" --table-prefix b500m_ \
+      --triples 500M --entity-index --timeout 600 --warmup 1 --only "$query" \
+      --runs "$runs" "${args[@]}"
+  done
+)
+```
+
+In `plans.txt`, check the number of merged lists and look for `entity intersection ignores ratio`.
+On `star-in` the planner reports this rule but skips the merge because only one list qualifies.
+The `server_intersection` column records the request, even if the store falls back to the client.
+Compare signatures in `checks.csv` and entries in `results.csv`. For `class-3-count`, check
+the aggregate against the number of `class-3` results. A single result row alone cannot
+verify the count.
 
 ## Measuring on a cluster
 
