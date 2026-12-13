@@ -56,6 +56,8 @@ tripatha:
   # threads. Unset, the store's default: 4 on RocksDB, 16 on Accumulo, 1 on HBase. Each query
   # takes its own, so a server running many queries at once may want fewer.
   # join-lookup-threads: 4
+  # Optionally reduce lookup threads per query as concurrent queries increase.
+  adaptive-lookups: false
   # An entity prefetch fetches its next window while the current one is joined. Unset, the
   # store's default: on for RocksDB and Accumulo, off for HBase.
   # join-prefetch-ahead: true

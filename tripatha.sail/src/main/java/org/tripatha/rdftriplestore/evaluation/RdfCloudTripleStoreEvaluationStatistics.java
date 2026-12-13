@@ -177,6 +177,15 @@ public class RdfCloudTripleStoreEvaluationStatistics<C extends RdfCloudTripleSto
         return new CounterRead(card, List.copyOf(values), context);
     }
 
+    /**
+     * A histogram covers all graphs, so only a cached whole-predicate count can rule it out.
+     * A missing counter may read as one. In that case retain the normal histogram path.
+     */
+    boolean predicateFits(final IRI predicate, final long cap) {
+        final Double total = counters.get(new CounterRead(CARDINALITY_OF.PREDICATE, List.of(predicate), null));
+        return total != null && total > 1 && total <= cap;
+    }
+
     /** A counter's value, -1 when it has none: read once per query. */
     double cardinality(final CounterRead read) {
         final Double known = counters.get(read);
