@@ -200,4 +200,12 @@ public final class StoreTrace {
             trace.note(kind, text);
         }
     }
+
+    /** Like {@link #note}, with an independent per-request limit on planner diagnostics. */
+    public static void planningNote(final String kind, final Supplier<String> text) {
+        final Trace trace = CURRENT.get();
+        if (trace != null) {
+            trace.planningNote(kind, text);
+        }
+    }
 }

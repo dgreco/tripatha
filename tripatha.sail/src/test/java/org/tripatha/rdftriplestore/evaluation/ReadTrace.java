@@ -32,7 +32,7 @@ import org.tripatha.store.trace.StoreTrace;
 import org.tripatha.store.trace.TraceEvent;
 
 /** Collect a small query's results and storage work in the same execution. */
-record ReadTrace<T>(T rows, String plan, List<Scan> scans, long cells) {
+record ReadTrace<T>(T rows, String plan, List<Scan> scans, long cells, List<TraceEvent.Note> notes) {
     record Scan(TraceEvent.ScanStart start, long cells) {
         boolean forReason(final String reason) {
             return start.reason() != null && start.reason().contains(reason);
@@ -52,6 +52,7 @@ record ReadTrace<T>(T rows, String plan, List<Scan> scans, long cells) {
         // Check after closing the scope. A trace listener must never interrupt the operation.
         final Map<Integer, TraceEvent.ScanStart> open = new HashMap<>();
         final List<Scan> scans = new ArrayList<>();
+        final List<TraceEvent.Note> notes = new ArrayList<>();
         final StringBuilder plan = new StringBuilder();
         TraceEvent.Summary summary = null;
         for (final TraceEvent event : List.copyOf(events)) {
@@ -65,6 +66,7 @@ record ReadTrace<T>(T rows, String plan, List<Scan> scans, long cells) {
                     scans.add(new Scan(start, end.entries()));
                 }
                 case TraceEvent.Plan p when p.stage().equals("optimized") -> plan.append(p.tree());
+                case TraceEvent.Note note -> notes.add(note);
                 case TraceEvent.Summary totals -> summary = totals;
                 default -> { }
             }
@@ -72,6 +74,6 @@ record ReadTrace<T>(T rows, String plan, List<Scan> scans, long cells) {
         assertTrue(open.isEmpty(), open::toString);
         assertNotNull(summary);
         assertEquals(summary.scans(), scans.size(), "incomplete scan trace");
-        return new ReadTrace<>(rows, plan.toString(), List.copyOf(scans), summary.entries());
+        return new ReadTrace<>(rows, plan.toString(), List.copyOf(scans), summary.entries(), List.copyOf(notes));
     }
 }

@@ -49,6 +49,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 import org.tripatha.api.RdfCloudTripleStoreConfiguration;
+import org.tripatha.store.trace.StoreTrace;
 
 /**
  * Replaces the constant patterns of a star with a {@link SubjectMergeJoin}, when reading their
@@ -112,9 +113,9 @@ public final class SubjectMergeOptimizer implements QueryOptimizer {
 
     @Override
     public void optimize(final TupleExpr tupleExpr, final Dataset dataset, final BindingSet bindings) {
-        if (!allowed || conf == null || dataset != null || conf.getJoinMergeRatio() <= 0 || conf.getLimit() != null
-                || Boolean.TRUE.equals(conf.isPrefixRowsWithHash())
-                || !(statistics instanceof RdfCloudTripleStoreEvaluationStatistics<?>)) {
+        final String reason = disabledReason(dataset);
+        if (reason != null) {
+            StoreTrace.planningNote("merge", () -> "Skipped, " + reason);
             return;
         }
         final List<Join> tops = new ArrayList<>();
@@ -137,6 +138,19 @@ public final class SubjectMergeOptimizer implements QueryOptimizer {
         }
     }
 
+    private String disabledReason(final Dataset dataset) {
+        if (!allowed || conf == null) {
+            return allowed ? "no store configuration" : "result tracking enabled";
+        }
+        if (dataset != null || conf.getJoinMergeRatio() <= 0) {
+            return dataset != null ? "explicit dataset" : "merge ratio disabled";
+        }
+        if (conf.getLimit() != null || Boolean.TRUE.equals(conf.isPrefixRowsWithHash())) {
+            return conf.getLimit() != null ? "query.limit set" : "hashed rows";
+        }
+        return statistics instanceof RdfCloudTripleStoreEvaluationStatistics<?> ? null : "no store counters";
+    }
+
     /** Makes each long star pattern (O7a) or whole-predicate pattern (O7b) evaluated once per query run in slices. */
     private void mergeAlone(final TupleExpr tupleExpr, final long single) {
         final List<StatementPattern> aloneStar = new ArrayList<>();
@@ -157,12 +171,14 @@ public final class SubjectMergeOptimizer implements QueryOptimizer {
             }
         });
         for (final StatementPattern sp : aloneStar) {
+            StoreTrace.planningNote("merge", () -> "Slice single star at threshold " + single + " for " + PlannerTrace.pattern(sp));
             final QueryModelNode parent = sp.getParentNode();
             final SubjectMergeJoin merge = new SubjectMergeJoin(sp.getSubjectVar().getName(), List.of(sp));
             merge.setVariableScopeChange(sp.isVariableScopeChange());
             parent.replaceChildNode(sp, merge);
         }
         for (final StatementPattern sp : alonePred) {
+            StoreTrace.planningNote("merge", () -> "Slice predicate at threshold " + single + " for " + PlannerTrace.pattern(sp));
             final QueryModelNode parent = sp.getParentNode();
             final PredicateSlicePattern sliced = new PredicateSlicePattern(sp);
             sliced.setVariableScopeChange(sp.isVariableScopeChange());
@@ -201,6 +217,7 @@ public final class SubjectMergeOptimizer implements QueryOptimizer {
     private void rewrite(final Join top, final double ratio) {
         final List<TupleExpr> args = chain(top);
         if (!(args.get(0) instanceof StatementPattern driver) || !isStarPattern(driver)) {
+            StoreTrace.planningNote("merge", () -> "Skipped, driver is not a constant predicate/object star");
             return;
         }
         final String subject = driver.getSubjectVar().getName();
@@ -223,6 +240,9 @@ public final class SubjectMergeOptimizer implements QueryOptimizer {
             } else {
                 rest.add(arg);
             }
+        }
+        if (StoreTrace.isActive()) {
+            PlannerTrace.merge(args, lengths, shortest, ratio, limit, everyStarPattern, merged.size());
         }
         if (merged.size() < 2) {
             return;

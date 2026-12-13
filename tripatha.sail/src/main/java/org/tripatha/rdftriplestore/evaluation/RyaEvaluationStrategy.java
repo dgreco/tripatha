@@ -31,6 +31,7 @@ import org.tripatha.rdftriplestore.inference.InferenceEngine;
 import org.tripatha.rdftriplestore.inference.InferenceEngineException;
 import org.tripatha.rdftriplestore.utils.FixedStatementPattern;
 import org.tripatha.rdftriplestore.utils.TransitivePropertySP;
+import org.tripatha.store.trace.StoreTrace;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
 import org.eclipse.rdf4j.model.IRI;
@@ -73,11 +74,13 @@ import org.eclipse.rdf4j.query.algebra.evaluation.iterator.JoinIterator;
  */
 public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
     private final InferenceEngine inferenceEngine;
+    private final boolean storeStatistics;
 
     public RyaEvaluationStrategy(final TripleSource tripleSource, final Dataset dataset,
             final InferenceEngine inferenceEngine, final EvaluationStatistics statistics) {
         super(tripleSource, dataset, null, 0, statistics);
         this.inferenceEngine = inferenceEngine;
+        storeStatistics = statistics instanceof RdfCloudTripleStoreEvaluationStatistics<?>;
     }
 
     /**
@@ -92,6 +95,10 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
         if (chain != null) {
             return chain;
         }
+        return batchedJoin(node, context, false);
+    }
+
+    private QueryEvaluationStep batchedJoin(final Join node, final QueryEvaluationContext context, final boolean staged) {
         final StatementPattern rightPattern = batchableRightPattern(node);
         if (rightPattern == null) {
             return super.prepare(node, context);
@@ -100,8 +107,12 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
         final QueryEvaluationStep left = precompile(node.getLeftArg(), context);
         final QueryEvaluationStep right = precompile(node.getRightArg(), context);
         node.setAlgorithm("RyaBatchedJoin");
-        return new BatchedJoinStep(left, right, rightPattern, source,
-                JoinWindow.forJoin(node, source.getConf().getJoinBatchSize()));
+        final JoinWindow window = JoinWindow.forJoin(node, source.getConf().getJoinBatchSize());
+        StoreTrace.planningNote("join", () -> "RyaBatchedJoin for " + PlannerTrace.pattern(rightPattern)
+                + ", window " + window.first() + " to " + window.maximum()
+                + ", up to " + source.getConf().getJoinLookupThreads() + " lookup threads, "
+                + (staged ? "one lookup left after the required check" : noChainReason()));
+        return new BatchedJoinStep(left, right, rightPattern, source, window);
     }
 
     /** Uses an entity chain when this OPTIONAL tops one ({@link EntityChain}); otherwise RDF4J's own. */
@@ -109,7 +120,19 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
     protected QueryEvaluationStep prepare(final LeftJoin node, final QueryEvaluationContext context)
             throws QueryEvaluationException {
         final QueryEvaluationStep chain = entityChain(node, context);
-        return chain != null ? chain : super.prepare(node, context);
+        if (chain != null) {
+            return chain;
+        }
+        StoreTrace.planningNote("join", () -> "RDF4J OPTIONAL, " + noChainReason());
+        return super.prepare(node, context);
+    }
+
+    private String noChainReason() {
+        if (!batchingAllowed()) {
+            return "batching unavailable";
+        }
+        return ((StoreTripleSource<?>) tripleSource).getConf().isJoinEntityPrefetch()
+                ? "no eligible entity chain" : "entity prefetch disabled";
     }
 
     /**
@@ -123,13 +146,24 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
         if (!batchingAllowed() || !((StoreTripleSource<?>) tripleSource).getConf().isJoinEntityPrefetch()) {
             return null;
         }
-        final EntityChain chain = EntityChain.find(top);
-        if (chain == null) {
+        final EntityChain candidate = EntityChain.find(top);
+        if (candidate == null) {
             return null;
         }
         final StoreTripleSource<?> source = (StoreTripleSource<?>) tripleSource;
-        QueryEvaluationStep step = new EntityPrefetchStep(precompile(chain.driver(), context), chain.patterns(),
-                source, JoinWindow.forJoin(top, source.getConf().getJoinBatchSize()));
+        final JoinWindow window = JoinWindow.forJoin(top, source.getConf().getJoinBatchSize());
+        final boolean stage = storeStatistics && source.getConf().isJoinCostBasedPrefetch()
+                && source.getConf().isUseCompositeCardinality() && stageFirst(candidate, window.maximum());
+        if (stage && candidate.links().size() == 2 && top instanceof Join join) {
+            return batchedJoin(join, context, true);
+        }
+        final EntityChain chain = stage ? candidate.afterFirst() : candidate;
+        QueryEvaluationStep step = new EntityPrefetchStep(precompile(chain.driver(), context), chain.patterns(), source, window);
+        StoreTrace.planningNote("join", () -> "RyaEntityPrefetch for " + chain.links().size()
+                + " lookups bound by the driver (" + chain.links().stream().filter(LeftJoin.class::isInstance).count()
+                + " OPTIONAL), window " + window.first() + " to " + window.maximum()
+                + ", up to " + source.getConf().getJoinLookupThreads() + " lookup threads"
+                + ", prefetch ahead " + source.getConf().isJoinPrefetchAhead());
         for (final BinaryTupleOperator link : chain.links()) {
             final QueryEvaluationStep left = step;
             final QueryEvaluationStep right = precompile(link.getRightArg(), context);
@@ -142,6 +176,17 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
             }
         }
         return step;
+    }
+
+    private static boolean stageFirst(final EntityChain chain, final int batchSize) {
+        return StarPrefetchCost.estimate(chain).map(cost -> {
+            final boolean stage = cost.stageFirst(batchSize);
+            StoreTrace.planningNote("join", () -> (stage ? "Check first" : "Prefetch together")
+                    + " for " + PlannerTrace.pattern(chain.patterns().getFirst()) + ", estimated lookups "
+                    + PlannerTrace.number(cost.together()) + " together, " + PlannerTrace.number(cost.staged())
+                    + " staged, extra batch budget " + batchSize);
+            return stage;
+        }).orElse(false);
     }
 
     /** RDF4J's left join over these steps: what {@code LeftJoinQueryEvaluationStep.supply} builds when the right side has no subquery. */
@@ -169,31 +214,36 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
     /** @return the statement pattern under the join's right side if the join can be batched, else null. */
     private StatementPattern batchableRightPattern(final Join node) {
         if (!batchingAllowed() || node.isMergeJoin()) {
-            return null;
+            return unbatched(node.isMergeJoin() ? "merge join already selected" : "batching unavailable");
         }
         // Same rule as RDF4J's own join: such a right side is evaluated without the left bindings.
         if (TupleExprs.isVariableScopeChange(node.getRightArg()) || TupleExprs.containsSubquery(node.getRightArg())) {
-            return null;
+            return unbatched("independent right scope or subquery");
         }
         TupleExpr arg = node.getRightArg();
         while (arg instanceof Filter filter) {
             if (filter.isVariableScopeChange()) {
-                return null;
+                return unbatched("filter changes scope");
             }
             arg = filter.getArg();
         }
         if (!(arg instanceof StatementPattern sp) || sp.isVariableScopeChange()
                 || sp instanceof FixedStatementPattern || sp instanceof TransitivePropertySP) {
-            return null;
+            return unbatched("right side is not a plain store lookup");
         }
         // An indexed pattern, or one read as a range of triple terms, object prefixes or values,
         // is a plain store lookup only once its subject or object is bound.
         if ((sp instanceof IndexedStatementPattern || sp instanceof ValueRangePattern
                 || TripleTermRangeSource.prefixFor(sp) != null || objectPrefix(sp) != null)
                 && !(boundByLeft(node, sp.getSubjectVar()) || boundByLeft(node, sp.getObjectVar()))) {
-            return null;
+            return unbatched("range or index lookup lacks a driver binding");
         }
         return sp;
+    }
+
+    private static StatementPattern unbatched(final String reason) {
+        StoreTrace.planningNote("join", () -> "RDF4J join, " + reason);
+        return null;
     }
 
     /** The prefix a {@code STRSTARTS} filter requires of the pattern's object, when prefix ranges are on. */
