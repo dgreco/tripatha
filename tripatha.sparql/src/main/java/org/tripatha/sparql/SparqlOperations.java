@@ -16,6 +16,7 @@
 package org.tripatha.sparql;
 
 import java.io.IOException;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.query.Operation;
 import org.eclipse.rdf4j.query.Query;
@@ -25,6 +26,7 @@ import org.eclipse.rdf4j.query.impl.SimpleDataset;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.springframework.stereotype.Service;
+import org.tripatha.api.RdfCloudTripleStoreConfiguration;
 import org.tripatha.rdftriplestore.RdfCloudTripleStoreConnection;
 import org.tripatha.store.trace.StoreTrace;
 
@@ -32,18 +34,37 @@ import org.tripatha.store.trace.StoreTrace;
 @Service
 final class SparqlOperations {
     private final SailRepository repository;
+    private final boolean adaptiveLookups;
+    private final AtomicInteger activeQueries = new AtomicInteger();
 
-    SparqlOperations(final SailRepository repository) {
+    SparqlOperations(final SailRepository repository, final RyaProperties properties) {
         this.repository = repository;
+        this.adaptiveLookups = properties.adaptiveLookups();
     }
 
     void query(final String text, final SparqlRequest request, final SparqlResults results) throws IOException {
         try (SailRepositoryConnection conn = repository.getConnection()) {
-            configureConnection(conn, request, false);
+            final var conf = configureConnection(conn, request, false);
             final Query query = conn.prepareQuery(QueryLanguage.SPARQL, text);
             configureOperation(query, request);
-            results.write(query);
+            if (!adaptiveLookups) {
+                results.write(query);
+                return;
+            }
+            final int active = activeQueries.incrementAndGet();
+            try {
+                conf.setJoinLookupThreads(lookupThreads(conf.getJoinLookupThreads(),
+                        Runtime.getRuntime().availableProcessors(), active));
+                results.write(query);
+            } finally {
+                activeQueries.decrementAndGet();
+            }
         }
+    }
+
+    /** A per-connection hint at evaluation time. A busy server can always run the lookup inline. */
+    static int lookupThreads(final int maximum, final int processors, final int active) {
+        return Math.min(maximum, Math.max(1, processors / active));
     }
 
     void update(final String text, final SparqlRequest request) {
@@ -55,8 +76,8 @@ final class SparqlOperations {
         }
     }
 
-    private static void configureConnection(final SailRepositoryConnection conn, final SparqlRequest request,
-            final boolean write) {
+    private static RdfCloudTripleStoreConfiguration configureConnection(final SailRepositoryConnection conn,
+            final SparqlRequest request, final boolean write) {
         if (!(conn.getSailConnection() instanceof RdfCloudTripleStoreConnection<?> tripatha)) {
             throw new IllegalStateException("Not a Tripatha repository");
         }
@@ -68,6 +89,7 @@ final class SparqlOperations {
         StoreTrace.note("settings", () -> "authorizations "
                 + (request.authorizations().isEmpty() ? "none" : String.join(",", request.authorizations()))
                 + (write && conf.getCv() != null ? ", writes labelled " + conf.getCv() : ""));
+        return conf;
     }
 
     private static void configureOperation(final Operation operation, final SparqlRequest request) {

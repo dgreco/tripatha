@@ -49,7 +49,8 @@ class SparqlRequestTest {
     @Test
     void badOptionsNeverAcquireAConnection() {
         final var repository = mock(SailRepository.class);
-        final var controller = new SparqlController(new SparqlOperations(repository), properties, mock(TraceHub.class));
+        final var controller = new SparqlController(new SparqlOperations(repository, properties), properties,
+                mock(TraceHub.class));
         final var params = new LinkedMultiValueMap<String, String>();
         params.add("query", "ASK {}");
         for (final var pair : Map.of("timeout", "0", "default-graph-uri", "relative", "auths", "C", "visibility", "A").entrySet()) {

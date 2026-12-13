@@ -16,6 +16,8 @@
 package org.tripatha.rdftriplestore.evaluation;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.List;
 import java.util.Map;
@@ -45,6 +47,20 @@ public class RdfCloudTripleStoreEvaluationStatisticsTest {
     private static final IRI KNOWS = VF.createIRI("urn:knows");
     private static final IRI FRIEND_OF = VF.createIRI("urn:friendOf");
     private static final IRI COLLEAGUE_OF = VF.createIRI("urn:colleagueOf");
+
+    @Test
+    public void onlyAKnownWholePredicateCanRuleOutTheHistogram() {
+        final var stats = statistics(Map.of(FRIEND_OF, 5.0, KNOWS, 1.0));
+        assertFalse(stats.predicateFits(FRIEND_OF, 5), "no reading ahead for this check");
+        stats.getCardinality(new StatementPattern(new Var("s"), constant("p", FRIEND_OF), new Var("o"),
+                constant("g", VF.createIRI("urn:g"))));
+        assertFalse(stats.predicateFits(FRIEND_OF, 5), "a graph count is too small");
+        stats.getCardinality(new StatementPattern(new Var("s"), constant("p", FRIEND_OF), new Var("o")));
+        assertFalse(stats.predicateFits(FRIEND_OF, 4));
+        assertTrue(stats.predicateFits(FRIEND_OF, 5));
+        stats.getCardinality(new StatementPattern(new Var("s"), constant("p", KNOWS), new Var("o")));
+        assertFalse(stats.predicateFits(KNOWS, 5), "one may stand for a missing counter");
+    }
 
     @Test
     public void aMissingCounterCountsAsOneForASinglePattern() {

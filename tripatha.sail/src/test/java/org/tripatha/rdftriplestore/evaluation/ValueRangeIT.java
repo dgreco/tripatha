@@ -231,6 +231,19 @@ public class ValueRangeIT extends RyaSailITBase {
     }
 
     @Test
+    public void anEntirePredicateAtTheCapNeedsOnlyItsTypeMarkers() {
+        final String query = "SELECT ?x ?v WHERE { ?x a <urn:K> ; <urn:score> ?v FILTER(?v > 50) }";
+        final SailRepository enabled = repository(false, true, false);
+        final SailRepository disabled = repository(false, true, false, null, false);
+        final Read withHistogram = read(enabled, query);
+        final Read markersOnly = read(disabled, query);
+        assertTrue(withHistogram.counted, withHistogram.plan);
+        assertEquals(markersOnly.cells, withHistogram.cells, "the histogram cannot beat the whole predicate count");
+        assertEquals(10, rows(enabled, query).size());
+        assertEquals(rows(disabled, query), rows(enabled, query));
+    }
+
+    @Test
     public void aHistogramEstimatesAboveTheCapWithoutScanning() {
         // With cap 5 and ?v > 50 (10 scores against the class's 60), the histogram estimates ~10
         // (> cap 5), skips the count scan, and still lets the range drive (O36).

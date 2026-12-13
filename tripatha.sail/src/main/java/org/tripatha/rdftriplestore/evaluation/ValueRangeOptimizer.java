@@ -173,8 +173,13 @@ public final class ValueRangeOptimizer implements QueryOptimizer {
     private Optional<Plan> plan(final StatementPattern sp, final ValueRanges.Bounds bounds) {
         final IRI predicate = (IRI) sp.getPredicateVar().getValue();
         final long ceiling = conf.getValueRangeCount();
-        final Join join = ceiling > 0 && statistics instanceof RdfCloudTripleStoreEvaluationStatistics<?> ? joinOf(sp) : null;
-        return reads.metadata(predicate, join != null).flatMap(data -> {
+        final var stats = statistics instanceof RdfCloudTripleStoreEvaluationStatistics<?> s ? s : null;
+        final Join join = ceiling > 0 && stats != null ? joinOf(sp) : null;
+        final long cap = join == null ? 0 : countCap(join, sp, ceiling);
+        // A histogram only changes the plan above the cap. O27 can already have the
+        // entire predicate's count. Never read a counter just to make this decision.
+        final boolean histogram = join != null && conf.isValueRangeHistograms() && !stats.predicateFits(predicate, cap);
+        return reads.metadata(predicate, histogram).flatMap(data -> {
             final List<RyaValueRange> ranges = bounds.ranges(data.datatypes());
             if (ranges == null) {
                 return Optional.empty();
@@ -182,8 +187,7 @@ public final class ValueRangeOptimizer implements QueryOptimizer {
             if (join == null || ranges.isEmpty()) {
                 return Optional.of(new Plan(ranges, new RangeEstimate.Uncounted(ceiling)));
             }
-            final long cap = countCap(join, sp, ceiling);
-            if (data.histogram() != null) {
+            if (histogram && data.histogram() != null) {
                 final double cells = bounds.estimate(data.datatypes(), data.histogram());
                 if (cells > cap) {
                     return Optional.of(new Plan(ranges, new RangeEstimate.Histogram(cells, cap)));

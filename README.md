@@ -327,7 +327,8 @@ Instead of the connection arguments, `--tripatha.accumulo.client-properties` can
 | `tripatha.inference` | `false` | Query-time OWL/RDFS inference |
 | `tripatha.inference-refresh` | `5m` | How often the ontology is reloaded. Ontology changes take effect after the next reload. |
 | `tripatha.stats` | `true` | Keep cardinality statistics on write and use them for join ordering |
-| `tripatha.join-batch-size` | `1000` | Left-hand join rows whose lookups are fetched together in one batch scan, at most (the first batch is 64 rows, and each next one doubles up to this size); `1` turns batching off |
+| `tripatha.join-batch-size` | `1000` | Maximum left rows per batch. The first fetch uses up to 64 rows or a smaller applicable `LIMIT` plus `OFFSET`. Later windows double up to this size. Set to `1` to turn batching off. |
+| `tripatha.adaptive-lookups` | `false` | At query start, cap lookup threads at the available processors divided by active endpoint queries, rounded down with a minimum of one. The configured lookup maximum still applies. [Measure the effect](tripatha.loader/README.md#http-concurrency) before enabling this on a busy endpoint. |
 | `tripatha.entity-prefetch` | `true` | Fetch the attributes a query reads for a batch of entities (its joins and `OPTIONAL`s on them) in one batch scan, instead of one per join or per row |
 | `tripatha.join-merge-ratio` | the backend's: 35 on Accumulo, 20 on HBase, 8 on RocksDB | Merge joins of a star's constant patterns (`?x :p :a ; :q :b`): a pattern up to this many times longer than the star's shortest is read in subject order and intersected with it, instead of looked up once per row; `0` turns them off |
 | `tripatha.join-merge-single` | `10000` | A star pattern on its own (`?x a :C`, alone, counted, or driving a chain) whose list is at least this long is read like a merge of one list: its subjects only, in those slices; `0` leaves it to a plain scan |

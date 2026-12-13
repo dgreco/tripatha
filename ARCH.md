@@ -1083,6 +1083,8 @@ The statistics count a triple term like any other object, and estimate a `Triple
 - **The datatypes:** read once per query and predicate, under the query's labels. Every one of them must sort like its values and be comparable with the constants (numbers with numbers, date-times with date-times). Otherwise the pattern is left as it is.
 - **The settings:** `query.valueranges` is on, which is the default. There is no result limit (`query.limit`), no hashed row layout and no row regular expression.
 
+**When the whole predicate fits.** For a joined range, the planner checks the all-graph predicate count already prefetched for this query. If it is greater than one and at most the counting cap, the planner asks for datatype markers alone and runs the capped count. It makes no extra statistics request for this check. A graph-specific count, a missing statistic or a one cannot establish this bound. This decision changes cost estimates only. The original filter still checks the values.
+
 **The ranges** (`ValueRanges`): one per datatype, each a scan of `po` from `p 00 start` to `p 00 stop 00 FF`, keeping the rows of that type with the type check of [section 8.2](#82-what-the-scan-adds-on-top-of-the-range). A range only has to hold every value the filter can keep, so its bounds are widened on purpose:
 - **Numbers.** RDF4J compares two numbers in a common type, rounding both to a float or a double when either is one. So the long 2^60 + 100 equals the double 2^60. Each bound is widened by 2^-20 of the constant plus 2^-120, more than that rounding, then floored or ceiled into the type's own values and clamped to its range.
 - **NaN.** RDF4J orders doubles with `Double.compare`, which puts NaN above every number, so `?v > 60` keeps a NaN. A double or float range without an upper bound runs past `INF` to the type's last data.
@@ -1136,7 +1138,7 @@ sequenceDiagram
     participant QE as RyaStoreQueryEngine
     participant R as Right step (RDF4J's own)
     loop until the left side is exhausted
-        BJ->>L: read a window of left rows<br/>(64, then doubling up to 1000)
+        BJ->>L: read a window of left rows<br/>(up to 64, then doubling to 1000)
         BJ->>BJ: for each row, the lookup the right side will make<br/>(LookupKey: s, p, o, contexts)
         BJ->>TS: prefetch(keys)
         TS->>BL: fetch(dao, conf, keys, limit)
@@ -1157,7 +1159,7 @@ sequenceDiagram
 
 The right side is still RDF4J's own statement-pattern step, run once per left row. Only where its statements come from changes, so join semantics (optional variables, repeated variables, graph scopes) stay RDF4J's.
 
-**Window sizes.** The first window is 64 left rows, and each next one doubles, up to `query.join.batchsize`, as entity prefetch does ([section 13.5](#135-entity-prefetch-a-chain-of-joins-at-once)). A query that stops early, such as one with a `LIMIT`, fetches the lookups of a small window instead of a whole batch.
+**Window sizes.** `JoinWindow` starts with up to 64 left rows. A smaller positive SPARQL `LIMIT` plus `OFFSET` reduces that first fetch. Only a projection, extension or filter may intervene between the join and the slice. An order, aggregate or another join can require the entire input. The window doubles up to `query.join.batchsize` even if the first fetch produced no matches. Only RDF4J applies the slice to the output.
 
 ### 13.3 When a join is batched
 
@@ -1190,6 +1192,7 @@ The join then shows `algorithm: RyaBatchedJoin` in the plan. A chunk with a sing
      - Only groups whose keys bind different numbers of parts are checked pattern by pattern.
    - Subject ranges (step 4) overlap the keys they stand for, so a group read that way keeps the check.
    - **Such a group is also read on several threads** (O16, [section 20.2.4](#2024-more-lookups-in-flight-o16); `query.join.lookupthreads`; unset, `Capabilities.lookupThreads()`: 4 on RocksDB, 16 on Accumulo, 1 on HBase). Each key's cells come from its own range, so the patterns can be cut into chunks of at least `query.join.lookupthreadkeys` (256). A group keeps one pattern per range, its bound parts in the table's order, so no range is read by two chunks: keys of one range may differ in an object's type, in their graph condition (any graph, the default graph) or only in the creation time a `RyaStatement` keeps. A key asked for twice is answered once, and a chunk left empty is dropped.
+     - With the endpoint's optional `tripatha.adaptive-lookups=true`, `SparqlOperations` counts concurrent query evaluations through response streaming. At the start of each evaluation it caps this connection's lookup threads at the integer number of available processors divided by active queries, with a minimum of one. It releases the count on success, failure and cancellation. The setting does not resize a running query, change the shared store configuration or bound all JVM threads.
      - The query thread reads the first chunk; pool threads read the others, each reading, decoding and matching into a map of its own, under the query's trace.
      - The query thread waits for every chunk before it returns or throws, so no scan outlives the call. It then merges the maps: each key's list comes from one chunk, in a single scan's order.
      - The size cap of step 5 counts every chunk's statements together.
@@ -1229,7 +1232,7 @@ LeftJoin                    OPTIONAL { ?s ex:email ?e }     link
 3. **The fetch.** `EntityPrefetchStep` reads the driver's rows in windows. For each row it works out every link's lookup (`BatchedJoinStep.lookupFor`), then fetches them all with one `StoreTripleSource.prefetch`. `BatchLookup` groups them by table and graph, so a window usually costs one `batchQuery`.
 4. **The links** are RDF4J's own nested loops over those rows: `JoinIterator` for joins, `LeftJoinQueryEvaluationStep` for `OPTIONAL`s. Their pattern steps call `getStatements`, which finds the answers in memory. Results, and their order, are those of the plan without the prefetch.
 5. **Release.** The loops ask for the next driver row only after the current row's lookups are done, so a window's statements are released when the next window is read. A lookup that misses goes to the store: it costs time, never a wrong answer.
-6. **Window sizes.** The first window is 64 rows, so `LIMIT` and `ASK` queries fetch little; each next one doubles, up to `query.join.batchsize`. A window that would hold more than `query.join.prefetchlimit` statements is halved and fetched again; a single row still over it is left to the store.
+6. **Window sizes.** Entity prefetch uses the same `JoinWindow` as a batched join ([section 13.2](#132-the-idea)). A window that would hold more than `query.join.prefetchlimit` statements is halved and fetched again. A single row still over the limit goes to the store.
 7. **The next window, fetched ahead** (O16, [section 20.2.4](#2024-more-lookups-in-flight-o16); `query.join.prefetchahead`; on by default where lookups are read on several threads, that is RocksDB and Accumulo). From the second window on:
    - the next window's rows are read from the driver as soon as the current window is handed on;
    - their keys are built and their lookups fetched on another thread, under the query's trace, while the current window is joined.
@@ -1774,6 +1777,7 @@ flowchart TD
   - by default `tripatha.sparql.query-timeout` (120 s);
   - or the request's `timeout=` parameter, in whole seconds, up to `tripatha.sparql.max-query-timeout` (30 min by default; `0s` for no limit). The query page sends it from its **Timeout** field.
 - **RDF 1.2 output:** `BlankNodeOutput` restores blank nodes inside triple terms too. `DirectionJsonWriter` writes a literal's direction in SPARQL JSON as `"its:dir": "rtl"`, where RDF4J 6.1 writes `"--rtl"`.
+- **Unchanged results.** `BlankNodeOutput` passes the original binding set or graph statement to the writer when no stored blank-node IRI needs conversion. On the first replacement it copies the row and applies all conversions to that copy, including those inside triple terms.
 - **Errors.** HTTP responses and trace status use the same `SparqlFailure` classification, including wrapped timeouts. Before the response is committed, `SparqlExceptionHandler` discards unfinished output and writes a plain-text error. After commitment it logs the failure and leaves the partial stream untouched.
 
   | Status | Cause |
@@ -2104,6 +2108,7 @@ Each optimization has a short tag, such as `O26`, by which the code, the commit 
 | 20.5.2 | Key decoding in runs | O19 | |
 | 20.5.3 | The native executable's heap | | [17.4](#174-running-it) |
 | 20.5.4 | The profile-guided build | | [17.4](#174-running-it) |
+| 20.5.5 | Converting blank nodes on output | O37 | [17.2](#172-handling-a-request) |
 | **20.6** | **10^12 triples: loading** | | |
 | 20.6.1 | Counters summed before they are written; subject counters of 1 left out | O1 | [9.3](#93-counters-are-summed-before-they-are-written), [18.3](#183-load) |
 | 20.6.2 | HBase's counters summed by a coprocessor | | [BACKENDS-STUDY.md 3.8](BACKENDS-STUDY.md#38-statistics-counters) |
@@ -2183,7 +2188,7 @@ On 2026-11-19, before the work of 20.2.4, 20.2.5, 20.2.7 and 20.5, the same comp
 
 #### 20.1.1 Local validation on 12 December 2026
 
-The [phase 5 review](PERFORMANCE-REVIEW.md) records the queries, controls, costs and limits of the measurements on `b400107`. The main 10M RocksDB comparisons alternated configurations on the same store, with five warm-ups and 16 timed runs per query and configuration.
+The [phase 5 review](PERFORMANCE-REVIEW.md#phase-5-performance-review) records the queries, controls, costs and limits of the measurements on `b400107`. The main 10M RocksDB comparisons alternated configurations on the same store, with five warm-ups and 16 timed runs per query and configuration.
 
 - **Read less.** Prefix bounds (O13) cut the median for `prefix` from 60.10 to 1.05 ms. On `class-value-wide`, disabling count estimates gave 727.98 ms, capped counts alone (O25) gave 151.67 ms and adding histograms (O36) gave 132.35 ms. The histogram read cost 304 extra cells on the narrower `class-value`.
 - **Pay for parallelism where it helps.** On `class-large` without the entity index, four merge slices (O24) cut the median from 86.45 to 29.12 ms and raised JVM CPU from 90 to 114 ms. In a separate mixed HTTP test, four lookup threads (O16) beat one at one client (72.8 vs 40.5 requests/s). At 16 clients one thread won (246.2 vs 210.0 requests/s).
@@ -2209,13 +2214,13 @@ The entries of this section make a join's lookups few and large, then keep the c
 3. The cells that come back are matched to their lookups exactly. A batch scan's ranges are looser than the lookups (they ignore the object's type, and may overlap), so each cell goes to the lookups whose bound parts it really matches.
 4. RDF4J's own statement-pattern step then runs once per left row, as without batching, and finds its answers in memory. So the join's meaning (optional variables, repeated variables, graph scopes) stays RDF4J's.
 
-**Windows that grow** (O15). At first every window was 1,000 rows, so a query with `LIMIT 10` still fetched the lookups of 1,000 rows before returning its first. Now the first window is 64 rows and each next one doubles, up to `query.join.batchsize` (1,000):
-- small queries and `LIMIT`s pay for small fetches;
-- large joins reach full batches after four windows.
+**Windows that grow** (O15). The first fetch is at most 64 rows, reduced for a small slice as described in section 13.2. The following windows double up to `query.join.batchsize` (1,000).
+
+**Measured on 13 December 2026.** On the warm 10M RocksDB store, `chain-limit` returned the same ten rows with 13 ranges and 35 cells, down from 67 ranges and 209 cells. The two median pairs were 0.461 → 0.310 ms and 0.500 → 0.269 ms. Unlimited joins retain the original growth schedule.
 
 **When it applies:** a join whose right side is a plain statement pattern, maybe under filters, with no `FROM` dataset, no merge join, no change of variable scope and no `query.limit` ([section 13.3](#133-when-a-join-is-batched)). Otherwise RDF4J's own join runs.
 
-**Measured** (the growing windows, join benchmark, 10M):
+**Earlier measurements with a 64-row first window** (join benchmark, 10M)
 - `chain-limit` (10 rows): 1,003 lookups became 67; 114 → 19 ms on the Accumulo test cluster, 6.9 → 0.7 ms on RocksDB.
 - `type-limit` (100 rows): 2,004 lookups became 260; 164 → 40 ms and 22.6 → 1.6 ms.
 - A large join lost nothing: `chain` was 7 % faster, with 16 batch scans instead of 13.
@@ -2247,7 +2252,7 @@ SELECT * WHERE { ?s a ex:Person ; ex:name ?n OPTIONAL { ?s ex:email ?e } }
 
 **How it works** (`EntityChain`, `EntityPrefetchStep`):
 1. Walking down the left sides of the joins and OPTIONALs, it collects the *links*: each one statement pattern whose subject or object the driver binds on every row, and which uses no variable a link below it binds.
-2. For each window of driver rows (64, doubling up to the batch size), it works out every link's lookup for every row, and fetches them all with one prefetch, usually a single batch scan.
+2. For each window of driver rows (up to 64 initially, doubling up to the batch size), it works out every link's lookup for every row, and fetches them all with one prefetch, usually a single batch scan.
 3. The links then run as RDF4J's own nested loops over those rows and find their answers in memory. So the rows, and their order, are those of the plan without the prefetch.
 4. A window's statements are released when the next window is read. A window over the memory cap is halved and fetched again.
 
@@ -2279,6 +2284,8 @@ SELECT * WHERE { ?s a ex:Person ; ex:name ?n OPTIONAL { ?s ex:email ?e } }
 
 **Settings:** `query.join.lookupthreads` (endpoint `tripatha.join-lookup-threads`) and `query.join.prefetchahead` (endpoint `tripatha.join-prefetch-ahead`). The threads come from one shared pool without a bound, so concurrent queries each take theirs, and each adds load to the servers: an endpoint serving many queries at once may want fewer.
 
+**Optional lookup sharing on the endpoint (13 December 2026).** With `tripatha.adaptive-lookups=true` (section 13.4), the 10M RocksDB mix at 32 clients rose from 278 to 306 requests/s compared with a fixed maximum of four. At 155 requests/s, p99 went from 41 to 78 ms. The option defaults to false. These trials measured the endpoint and generator on one host. See the [phase 6 measurements](PERFORMANCE-REVIEW.md#phase-6-experiments).
+
 **Measured:**
 - **Threads, on one machine:** WatDiv C3 2,371 → 1,189 ms on the native executable (−50 %), C1 −36 %, the complex queries' mean 213.1 → 150.9 ms. On the join benchmark, the lookup-bound queries `star-in`, `class-label` and `class-value-wide` took 41 to 44 % less time.
 - **Fetching ahead, on one machine:** C3 987 → 893 ms (−10 %), the complex queries 112.2 → 97.7 ms (−13 %). The query thread's CPU fell most: on `class-value-mid` from 86.9 to 31.0 ms.
@@ -2290,6 +2297,8 @@ SELECT * WHERE { ?s a ex:Person ; ex:name ?n OPTIONAL { ?s ex:email ?e } }
 **Cost:** more CPU in total (C3's JVM CPU rose from 1,392 to 1,804 ms while its time halved), and more load on the servers at once.
 
 #### 20.2.5 Less work per looked-up row (O17)
+
+**Hashing a range (13 December 2026).** The store puts the ranges for a batch into a `LinkedHashSet`. `KeyRange.hashCode` combines the byte-array and flag hashes directly in the same order as before, computing a shared row's hash once. It cannot safely cache the result because its byte arrays are exposed. A Java 25 probe of 50,000 closed ranges with 80-byte bounds measured 26.2 → 8.9 ns per hash and 80 → 0 allocated bytes per hash. Full join timings varied across runs.
 
 **The problem.** The profile of C3 (20.2.4) showed the client's work per cell:
 - **Deduplication:** every cell read was recorded in a set (statement, graph, qualifier, label, timestamp), so that a cell two overlapping ranges both return counts once.
@@ -2553,6 +2562,7 @@ The exact count grows with the class and the counter read doesn't, so at 10^12 t
 - **Writing:** `RyaStoreDAO` sums deltas per call in `add` and `deleteMatches` (when statistics are on) and clears `h` on `dropGraph()` of all graphs. The bulk build and Spark build capture them through the DAO; `BulkBuild.leftOut` never drops `h` 1-counters.
 - **Reading:** `DatatypeMarkers.read` fetches family `t` and (only for joined patterns, when the store's `ns` record `valueranges.histograms` matches `ValueHistograms.DEFINITION` and `query.valueranges.histograms` is on) family `h` in one scan of `eval` — zero extra round trips (`PlanningReadsIT`).
 - **Planning reads.** `RangePlanningReads` caches metadata per predicate for a single query. A marker-only read may be upgraded once to include a histogram. The cache remembers an unavailable histogram. A count key comprises the predicate, ordered ranges and cap.
+- **Whole-predicate shortcut (13 December 2026).** When the prefetched predicate count fits the cap (section 12.9), skip the histogram and use the capped count. On the 10M RocksDB store a narrow employee-count filter joined to labels read 18 cells instead of 171 in the same five scans. The two median pairs were 0.726 → 0.589 ms and 0.734 → 0.587 ms. The wide observation query still read 353,095 cells in all four trials.
 - **Two-stage estimate.** `ValueRangeOptimizer` plans a replacement before editing the tree. `RangeEstimate` records exactly one of three alternatives for `ValueRangePattern` (uncounted, capped count or histogram). For eligible joins, compute the histogram estimate first. Above `cap`, use the histogram estimate directly without scanning `po`. At or below `cap`, run O25's capped count (exact for small ranges, and corrects date-time bursts).
 - **Old stores & backfill:** no storage-version bump; stores without `valueranges.histograms` fall back to O25's capped count. `RyaStoreDAO.backfillValueHistograms()` coordinates the flush and completion marker. `HistogramBackfill` rebuilds `h` by scanning `po` for predicates with tracked datatype markers.
 
@@ -2798,6 +2808,12 @@ Details: [section 17.4](#174-running-it).
 **Cost:** Oracle GraalVM only. GraalVM Community, which CI and the Docker image use, has no profile-guided optimization, and its `-O3` is its `-O2`.
 
 Details: [section 17.4](#174-running-it).
+
+#### 20.5.5 Converting blank nodes on output (O37)
+
+**Mechanism.** See section 17.2. Previously each tuple was copied to a new map and each graph statement rebuilt. Rows without blank-node conversions now pass through.
+
+**Measured on 13 December 2026.** A Java 25 probe of the tuple adapter on 50,000 three-binding rows measured 320 → 0 allocated bytes per unchanged row and 60 → 13 ns per row. With a conversion in every row, allocation fell from 384 to 336 bytes but time rose from 41 to 74 ns. The adapter can walk a changed row twice. These are isolated costs, excluding serialization and network time.
 
 ### 20.6 10^12 triples: loading
 

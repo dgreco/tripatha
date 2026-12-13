@@ -16,6 +16,7 @@
 package org.tripatha.sparql;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -61,9 +62,19 @@ class RyaPropertiesTest {
         assertEquals(0, props.joinMergeSingle());
         assertEquals(0.0, props.joinMergeRatio());
         assertNull(props.joinLookupThreads());
+        assertFalse(props.adaptiveLookups());
         assertNull(props.joinMergeSlices());
         assertEquals(Duration.ZERO, props.sparql().queryTimeout());
         assertEquals(Duration.ZERO, props.sparql().maxQueryTimeout());
+    }
+
+    @Test
+    void lookupParallelismIsOptInAndCappedByTheConfiguredMaximum() {
+        assertTrue(bind(Map.of("tripatha.backend", "hbase", "tripatha.adaptive-lookups", "true")).adaptiveLookups());
+        assertEquals(4, SparqlOperations.lookupThreads(4, 12, 1));
+        assertEquals(3, SparqlOperations.lookupThreads(4, 12, 4));
+        assertEquals(1, SparqlOperations.lookupThreads(4, 12, 64));
+        assertEquals(1, SparqlOperations.lookupThreads(1, 12, 1));
     }
 
     @Test
