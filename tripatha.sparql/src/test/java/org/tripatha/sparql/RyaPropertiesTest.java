@@ -15,6 +15,7 @@
  */
 package org.tripatha.sparql;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -52,6 +53,16 @@ class RyaPropertiesTest {
             cause = cause.getCause();
         }
         assertTrue(cause.getMessage().contains("tripatha." + key), cause::toString);
+    }
+
+    @Test
+    void defaultVisibilityUsesTheSameGrammarAsPerRequestVisibility() {
+        final String key = "tripatha.sparql.default-visibility";
+        assertEquals("A&(B|C)", bind(Map.of("tripatha.backend", "hbase", key, "A&(B|C)")).sparql().defaultVisibility());
+        final BindException error = assertThrows(BindException.class,
+                () -> bind(Map.of("tripatha.backend", "hbase", key, "A&B|C")));
+        assertThat(error).hasRootCauseInstanceOf(IllegalArgumentException.class)
+                .hasStackTraceContaining("Invalid " + key + " expression");
     }
 
     @Test

@@ -15,6 +15,10 @@
  */
 package org.tripatha.sparql;
 
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.Set;
+
 import org.eclipse.rdf4j.query.MalformedQueryException;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.springframework.http.HttpHeaders;
@@ -31,7 +35,9 @@ record SparqlFailure(HttpStatusCode status, String message, HttpHeaders headers,
     }
 
     static SparqlFailure classify(final Throwable failure) {
-        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+        // A wrapper can link back to a previous cause. Still complete the HTTP response and trace.
+        final Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Throwable cause = failure; cause != null && visited.add(cause); cause = cause.getCause()) {
             switch (cause) {
                 case QueryInterruptedException interrupted -> {
                     return new SparqlFailure(HttpStatus.SERVICE_UNAVAILABLE, "Query timed out: " + interrupted.getMessage(),
