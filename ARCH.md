@@ -685,6 +685,8 @@ The batch is written early once it holds 50,000 keys (`MAX_PENDING_COUNTERS`), s
    - **on a store whose version is newer than its own,** it opens read-only: every write method (`add`, `delete`, `dropGraph`, `purge`, namespaces, index rebuilds) throws. A newer store may rely on writes this code doesn't make, as a 1.1.0 store relies on the markers. Versions compare number by number between the dots;
 5. creates the `IndexManager`, which opens, creates or validates the index tables ([section 15.6](#156-index-lifecycle)).
 
+`StoreMetadata` reads and writes the format row. A purge saves the version, datatype marker flag and histogram definition together and restores only the fields that were present. The DAO controls the flush. A version with an empty, signed, nonnumeric or overflowing component makes the store read-only, even when an earlier component looks older. A missing version still means a legacy store.
+
 `init()` writes nothing when the store is already set up, so a read-only account (such as an endpoint user) can open it.
 
 The version check came with the markers, so a build from before it isn't stopped from writing to a 1.1.0 store, and its statements would have no markers. No such build is deployed: the project is a pre-release snapshot.
@@ -772,7 +774,7 @@ Accumulo sums the cells when they are read and when files are compacted, so the 
 
 `RyaStoreEvalStatsDAO.getCardinality` builds the row from the values' string forms joined by `00`. It reads the cell of the requested family, and qualifier (graph or empty), and adds up every visible cell (one per label). It returns `-1` if there is none.
 
-`RdfCloudTripleStoreEvaluationStatistics` turns that into a cardinality for each pattern:
+`PatternConstants` extracts and validates the bound positions for both prefetch and individual estimates. A literal in subject, predicate or graph position makes a pattern impossible and the planner estimates zero without reading a counter. For valid bindings, `RdfCloudTripleStoreEvaluationStatistics` follows this decision tree.
 
 ```mermaid
 flowchart TD
@@ -1419,6 +1421,8 @@ Inference makes queries also return statements that follow from an **ontology** 
 | property maps | `owl:inverseOf`, `owl:propertyChainAxiom`, `rdfs:domain`, `rdfs:range` |
 | class expressions | `owl:intersectionOf`, `owl:oneOf`, and restrictions with `owl:hasValue`, `owl:someValuesFrom`, `owl:allValuesFrom`, `owl:hasSelf` |
 
+`OntologyRestrictions` keeps the restriction maps and class and property graphs of one generation together. The loader records `someValuesFrom` by restriction and expands the value class. For `allValuesFrom` it records the reverse direction and expands the restriction class. Lookups include subproperties and return separate result sets so a visitor can change them without changing the ontology.
+
 Changes to the ontology are invisible until the next refresh. Tests call `refreshGraph()` explicitly. A scheduled refresh that fails is logged and retried on the next tick. `OntologyLoader` builds a separate ontology for each refresh. After every stage succeeds, `InferenceEngine` publishes that generation with a single volatile assignment. A query pins one generation for both planning and lazy evaluation. A failed refresh leaves the previous generation intact. Older generations stay live while queries use them.
 
 Two kinds of reasoning still read the store at query time:
@@ -1743,6 +1747,8 @@ flowchart LR
 
 During binding, `RyaProperties` checks the selected backend's connection settings, positive thread, batch, slice and shard counts, finite nonnegative merge ratios and nonnegative single-pattern thresholds. Unset tuning options keep their backend defaults. Refresh periods must be positive whole milliseconds. Query limits take whole seconds from 0 to 2,147,483,647. The override ceiling is independent of the default.
 
+The endpoint validates `tripatha.sparql.default-visibility` with the same expression parser used for update requests. An invalid expression stops startup before the store opens.
+
 After opening the store, the factory checks the configured labels before handing the store to Spring. Failure closes the store and preserves the original error. Spring closes an accepted store and its client after the repository.
 
 ### 17.2 Handling a request
@@ -2024,6 +2030,9 @@ flowchart LR
 
 ## 19. Test infrastructure
 
+- **Architecture.** `ArchitectureTest` in the endpoint module uses ArchUnit on production bytecode. It checks dependency direction from the endpoint through Sail and the store to the API, isolates the providers, keeps the SPI independent of other libraries and leaves repository access to the service. ArchUnit is a test dependency only.
+- **Read costs.** `PlanningReadsIT` compares plans and results with and without counter prefetch. `BatchedJoinIT` sums lookup ranges across worker threads for small limits and offsets. `ValueRangeIT` checks scan counts, closures, cells and result multiplicity against queries without narrowing or histogram reads. These checks use the same fixtures on each backend and have no latency threshold.
+- **Benchmark driver.** CI runs `python3 -B tripatha.loader/test_bench_http.py` without an endpoint. See the [loader guide](tripatha.loader/README.md#http-concurrency) for the separate live benchmark.
 - **Naming:** `*Test` classes are pure unit tests (surefire, `mvn test`). `*IT` classes need a cluster (failsafe, `mvn verify`).
 - **`MiniAccumuloSingleton`** and **`MiniHBaseSingleton`** start one in-process cluster per test JVM, on first use, and stop it with a shutdown hook. The HBase one runs `VisibilityController` with authorization on, and tests use it as a normal account, since the process user is a superuser who sees every cell.
 - **`RocksDBTestBackend`** opens one RocksDB database per test JVM in a temporary directory, deleted when the JVM exits. It needs no cluster, so the ITs run on it in seconds.
@@ -2336,11 +2345,13 @@ SELECT * WHERE { ?s a ex:Person ; ex:name ?n OPTIONAL { ?s ex:email ?e } }
 
 **How it works:**
 1. `RdfCloudTripleStoreEvaluationStatistics.prefetch` runs after the rewrites that change patterns (inference, index search) and before the optimizers that estimate them.
-2. It works out each pattern's counter through the same method the estimate uses (`counterRead`), so the two always agree.
+2. Both prefetch and individual estimates use `PatternConstants.counter` to choose the counter and retain its graph. Impossible bindings, unbound `rdf:type` with the push-down rule enabled, and fixed inference patterns need no prefetch.
 3. It reads them with one batch scan (`RyaStoreEvalStatsDAO.getCardinalities`).
 4. The estimates then read that per-query map. A counter it didn't foresee is read when asked for.
 
 **Setting:** `query.stats.prefetch` (on).
+
+**Regression check on 13 December 2026.** On the same generated 10M RocksDB store, the original planner (`8cf352f`) and the refactored counter selection matched in rows, scans, ranges and cells on all 11 queries tested. For example, `chain-limit` took 3 scans over 13 ranges and read 35 cells. `class-value-wide` took 181 scans over 56,185 ranges and read 353,095 cells. The check compared work done, with no speedup claim.
 
 **Measured:** the median plan went from 1.69 to 1.23 ms on the Accumulo test cluster (−27 %), and from 0.50 to 0.37 ms on HBase's (−26 %), with the same plans and rows. A batch scan costs more than a plain one on the test clusters, so three reads became about one and a half; across a network the saving is larger. RocksDB is unchanged.
 

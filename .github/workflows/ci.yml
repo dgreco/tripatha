@@ -68,6 +68,9 @@ jobs:
           grep -qx 'hbase.user=tripatha' "$RUNNER_TEMP/hbase.properties"
           [ "$(stat -c %a "$RUNNER_TEMP/hbase.properties")" = 600 ]
 
+      - name: Test the HTTP benchmark driver
+        run: python3 -B tripatha.loader/test_bench_http.py
+
       - name: Build and test
         run: mvn -B -ntp clean verify -Pcoverage
 

@@ -72,6 +72,10 @@ mvn verify -pl tripatha.rocksdb,tripatha.test,tripatha.sail,tripatha.loader,trip
 mvn -pl tripatha.api test -Dtest=TypeEncodingDelimiterTest
 mvn -pl tripatha.test verify -Dit.test=RyaStoreDAOIT -Dtest=none -Dsurefire.failIfNoSpecifiedTests=false
 
+# architecture checks and the HTTP benchmark driver, without a running server
+mvn -pl tripatha.sparql -am test -Dtest=ArchitectureTest -Dsurefire.failIfNoSpecifiedTests=false
+python3 -B tripatha.loader/test_bench_http.py
+
 # coverage of the unit and integration tests together, in tripatha.coverage/target/site/jacoco-aggregate
 mvn clean verify -Pcoverage
 ```
@@ -343,7 +347,7 @@ Instead of the connection arguments, `--tripatha.accumulo.client-properties` can
 | `tripatha.entity-index-shards` | the store's | The entity index's shard count, fixed when it is built: about one per 200M triples of the expected size, 16 at least |
 | `tripatha.rebuild-indexes` | `false` | At startup, build indexes that don't cover the stored data yet (for a large store, use the loader's `rebuild` instead) |
 | `tripatha.sparql.authorizations` | `[]` | The most a request may read with. The store account must hold all of them; on HBase the endpoint checks it at startup. |
-| `tripatha.sparql.default-visibility` | `""` | Visibility label written on inserted statements |
+| `tripatha.sparql.default-visibility` | `""` | Visibility expression for inserted statements. Invalid expressions fail configuration binding before the store opens. |
 | `tripatha.sparql.allow-request-visibility` | `false` | Let an update set its own label with `visibility=` |
 | `tripatha.sparql.query-timeout` | `120s` | Maximum query or update time, unless the request sets `timeout=` |
 | `tripatha.sparql.max-query-timeout` | `30m` | Longest time a request may ask for with `timeout=`; `0s` means no limit |
