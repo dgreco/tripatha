@@ -75,9 +75,15 @@ class RyaPropertiesTest {
         assertNull(props.joinLookupThreads());
         assertFalse(props.adaptiveLookups());
         assertFalse(props.costBasedPrefetch());
+        assertTrue(props.entityIndexServers());
         assertNull(props.joinMergeSlices());
         assertEquals(Duration.ZERO, props.sparql().queryTimeout());
         assertEquals(Duration.ZERO, props.sparql().maxQueryTimeout());
+    }
+
+    @Test
+    void entityIndexServersCanBeDisabled() {
+        assertFalse(bind(Map.of("tripatha.backend", "hbase", "tripatha.entity-index-servers", "false")).entityIndexServers());
     }
 
     @Test

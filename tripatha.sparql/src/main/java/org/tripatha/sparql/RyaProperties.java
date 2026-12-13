@@ -71,6 +71,8 @@ import org.tripatha.store.visibility.VisibilityExpression;
  * @param entityIndex whether to keep the entity index, in which stars of constant patterns are
  *        intersected shard by shard (ARCH.md 20.4.4, O23).
  * @param entityIndexShards its shard count; unset takes the count it was built with.
+ * @param entityIndexServers whether to run entity-index intersection on the storage servers when
+ *        the backend supports it.
  * @param rebuildIndexes whether to build, at startup, indexes that don't cover the stored
  *        statements yet (turned on over existing data, or redefined).
  * @param sparql endpoint behavior.
@@ -100,6 +102,7 @@ public record RyaProperties(
         @DefaultValue("false") boolean geoIndex,
         @DefaultValue("false") boolean entityIndex,
         Integer entityIndexShards,
+        @DefaultValue("true") boolean entityIndexServers,
         @DefaultValue("false") boolean rebuildIndexes,
         @DefaultValue Sparql sparql) {
 

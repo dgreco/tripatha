@@ -159,6 +159,7 @@ public class RyaStoreConfiguration {
         if (props.entityIndexShards() != null) {
             conf.setEntityIndexShards(props.entityIndexShards());
         }
+        conf.setEntityIndexServers(props.entityIndexServers());
         conf.setRebuildIndexes(props.rebuildIndexes());
         conf.setAuths(props.sparql().authorizations().toArray(new String[0]));
         if (StringUtils.hasText(props.sparql().defaultVisibility())) {
