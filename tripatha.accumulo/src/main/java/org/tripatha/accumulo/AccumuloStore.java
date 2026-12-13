@@ -29,6 +29,7 @@ import java.util.SortedSet;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 
 import org.apache.accumulo.core.client.AccumuloClient;
 import org.apache.accumulo.core.client.AccumuloException;
@@ -700,6 +701,7 @@ public final class AccumuloStore implements Store {
         public void setTargetSize(final String table, final long bytes) {
             try {
                 client.tableOperations().setProperty(table, SPLIT_THRESHOLD, Long.toString(bytes));
+                waitForProperty(() -> targetSize(table) == bytes);
             } catch (final AccumuloException | AccumuloSecurityException e) {
                 throw new RyaDAOException(e);
             }
@@ -710,6 +712,25 @@ public final class AccumuloStore implements Store {
         private static final String SAVED_RATIO = "table.custom.tripatha.previous.major.ratio";
         private static final String INHERITED = "inherited";
         private static final String FILE_COMPRESS = "table.file.compress.type";
+        private static final long PROPERTY_PROPAGATION_TIMEOUT_MS = 5_000L;
+        private static final long PROPERTY_POLL_MS = 25L;
+
+        /**
+         * Table property updates go through the Manager to ZooKeeper, while reads
+         * ({@code getTableProperties}/{@code getConfiguration}) read from a tablet server's
+         * ZooKeeper-watched cache. Wait briefly so an immediate read sees the update.
+         */
+        private static void waitForProperty(final BooleanSupplier visible) {
+            final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(PROPERTY_PROPAGATION_TIMEOUT_MS);
+            while (!visible.getAsBoolean() && System.nanoTime() < deadline) {
+                try {
+                    Thread.sleep(PROPERTY_POLL_MS);
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+        }
 
         @Override
         public long targetSize(final String table) {
@@ -743,6 +764,7 @@ public final class AccumuloStore implements Store {
                         }
                     }
                 });
+                waitForProperty(() -> isCompactionsHeld(table) == held);
             } catch (final AccumuloException | AccumuloSecurityException e) {
                 throw new RyaDAOException(e);
             }
@@ -773,7 +795,9 @@ public final class AccumuloStore implements Store {
                 throw new IllegalArgumentException("Compression codec must not be blank");
             }
             try {
-                client.tableOperations().setProperty(table, FILE_COMPRESS, codec.trim().toLowerCase(java.util.Locale.ROOT));
+                final String normalized = codec.trim().toLowerCase(java.util.Locale.ROOT);
+                client.tableOperations().setProperty(table, FILE_COMPRESS, normalized);
+                waitForProperty(() -> normalized.equals(compression(table)));
             } catch (final AccumuloException | AccumuloSecurityException e) {
                 throw new RyaDAOException(e);
             }
