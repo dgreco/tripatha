@@ -21,7 +21,6 @@ package org.tripatha.store;
 
 import static com.google.common.base.Preconditions.checkNotNull;
 import static org.tripatha.api.RdfCloudTripleStoreConstants.INFO_NAMESPACE;
-import static org.tripatha.api.RdfCloudTripleStoreConstants.INFO_VERSION;
 import static org.tripatha.api.RdfCloudTripleStoreConstants.NUM_THREADS;
 import static org.tripatha.api.RdfCloudTripleStoreConstants.VERSION;
 
@@ -101,12 +100,7 @@ import org.tripatha.store.trace.TraceText;
 public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceManager<StoreRdfConfiguration>, AutoCloseable {
     private static final Logger logger = LoggerFactory.getLogger(RyaStoreDAO.class);
 
-    /** Row of the ns table that holds the storage version (column family {@code version}). */
-    private static final byte[] VERSION_ROW = utf8("tripatha");
-    private static final byte[] VERSION_CF = utf8(INFO_VERSION);
     private static final byte[] NAMESPACE_CF = utf8(INFO_NAMESPACE);
-    private static final byte[] DATATYPES_CF = utf8(DatatypeMarkers.FLAG_CF);
-    private static final byte[] HISTOGRAMS_CF = utf8(ValueHistograms.FLAG_CF);
     private static final byte[] EMPTY = new byte[0];
 
     /** Counters summed in memory before they are written by one {@link #add(Iterator)} call. */
@@ -122,6 +116,7 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
     private TableWriter bwPo;
     private TableWriter bwOsp;
     private TableWriter bwNs;
+    private StoreMetadata metadata;
     private TableWriter bwEval;
     private TableWriter bwGraphs;
     private boolean flushEachUpdate;
@@ -189,6 +184,7 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
             bwPo = writer.table(tables.getPo());
             bwOsp = writer.table(tables.getOsp());
             bwNs = writer.table(tables.getNs());
+            metadata = new StoreMetadata(store, tables.getNs(), bwNs);
             bwEval = writer.table(tables.getEval());
             bwGraphs = writer.table(tables.getGraphs());
 
@@ -200,21 +196,26 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
             if (version == null && storeCreated) {
                 // Every statement of a store created now gets its datatype markers, value histograms
                 // (when statistics are kept), and its entity postings when that index is on.
-                bwNs.write(new RowMutation(VERSION_ROW).put(DATATYPES_CF, EMPTY, EMPTY, utf8("1")));
-                bwNs.write(new RowMutation(VERSION_ROW).put(HISTOGRAMS_CF, EMPTY, EMPTY, utf8(ValueHistograms.DEFINITION)));
-                bwNs.write(new RowMutation(VERSION_ROW).put(VERSION_CF, EMPTY, EMPTY, utf8(conf.isEntityIndex()
-                        ? RdfCloudTripleStoreConstants.VERSION_WITH_ENTITY_INDEX : RdfCloudTripleStoreConstants.VERSION_WITH_MARKERS)));
+                metadata.write(StoreMetadata.Snapshot.fresh(conf.isEntityIndex()));
                 writer.flush();
             }
-            datatypeMarkers = readDatatypesFlag();
-            valueHistograms = ValueHistograms.DEFINITION.equals(readValueHistogramsFlag());
+            datatypeMarkers = metadata.hasDatatypeMarkers();
+            valueHistograms = ValueHistograms.DEFINITION.equals(metadata.histogramDefinition());
             if (!datatypeMarkers) {
                 logger.info("The datatype markers of the store {} are incomplete (it was created before them):"
                         + " comparison filters read their predicates' whole ranges", tables.getSpo());
             }
             indexes = new IndexManager(store, conf, writer, storeCreated);
-            raiseVersionForEntityIndex();
-            raiseVersionForRebuildJob();
+            if (writesRefused == null) {
+                if (indexes.isActive(IndexType.ENTITY)) {
+                    // Older writers would omit entity postings.
+                    requireVersion(RdfCloudTripleStoreConstants.VERSION_WITH_ENTITY_INDEX);
+                }
+                if (conf.getIndexRebuildJob() != null && indexes.isBuilding()) {
+                    // Older writers would not log deletes for the rebuild to replay.
+                    requireVersion(RdfCloudTripleStoreConstants.VERSION_WITH_REBUILD_JOBS);
+                }
+            }
             if (conf.isPrefixRowsWithHash()) {
                 logger.warn("{} uses the hashed row layout (tbl.hashprefix), which is deprecated: it doesn't spread hot keys, costs 33 "
                         + "bytes per spo and po row, and graph sizes and merge joins refuse it (ARCH.md 20.8, O9). "
@@ -235,50 +236,11 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
         }
     }
 
-    /**
-     * With the entity index on, raises the store's version to 1.2.0: code from before the index
-     * would add statements without their postings, and the index's matches are answers.
-     */
-    private void raiseVersionForEntityIndex() throws Exception {
-        if (!indexes.isActive(IndexType.ENTITY) || writesRefused != null) {
-            return;
-        }
+    private void requireVersion(final String minimum) {
         final String version = getVersion();
-        if (version == null || isNewer(RdfCloudTripleStoreConstants.VERSION_WITH_ENTITY_INDEX, version)) {
-            bwNs.write(new RowMutation(VERSION_ROW).put(VERSION_CF, EMPTY, EMPTY,
-                    utf8(RdfCloudTripleStoreConstants.VERSION_WITH_ENTITY_INDEX)));
+        if (version == null || isNewer(minimum, version)) {
+            metadata.writeVersion(minimum);
             writer.flush();
-        }
-    }
-
-    /**
-     * A loader rebuild job starting raises the store's version to 1.3.0: code from before it
-     * neither records its deletes while an index is BUILDING nor refuses graph drops during a job,
-     * and an imported file would then bring back the index cells of what it deleted.
-     */
-    private void raiseVersionForRebuildJob() throws Exception {
-        if (conf.getIndexRebuildJob() == null || !indexes.isBuilding() || writesRefused != null) {
-            return;
-        }
-        final String version = getVersion();
-        if (version == null || isNewer(RdfCloudTripleStoreConstants.VERSION_WITH_REBUILD_JOBS, version)) {
-            bwNs.write(new RowMutation(VERSION_ROW).put(VERSION_CF, EMPTY, EMPTY,
-                    utf8(RdfCloudTripleStoreConstants.VERSION_WITH_REBUILD_JOBS)));
-            writer.flush();
-        }
-    }
-
-    private boolean readDatatypesFlag() {
-        final ScanSpec spec = ScanSpec.builder(Auths.NONE).column(DATATYPES_CF, EMPTY).build();
-        try (CellScanner scanner = store.scan(tables.getNs(), KeyRange.row(VERSION_ROW), spec)) {
-            return scanner.hasNext();
-        }
-    }
-
-    private String readValueHistogramsFlag() {
-        final ScanSpec spec = ScanSpec.builder(Auths.NONE).column(HISTOGRAMS_CF, EMPTY).build();
-        try (CellScanner scanner = store.scan(tables.getNs(), KeyRange.row(VERSION_ROW), spec)) {
-            return scanner.hasNext() ? new String(scanner.next().value(), StandardCharsets.UTF_8) : null;
         }
     }
 
@@ -290,20 +252,29 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
         if (stored == null) {
             return false;
         }
-        final String[] a = stored.trim().split("\\.");
-        final String[] b = own.split("\\.");
+        final String[] a = stored.trim().split("\\.", -1);
+        final String[] b = own.split("\\.", -1);
+        int comparison = 0;
         try {
+            // Validate every component before accepting an older version, including any suffix.
             for (int i = 0; i < Math.max(a.length, b.length); i++) {
-                final long x = i < a.length ? Long.parseLong(a[i]) : 0;
-                final long y = i < b.length ? Long.parseLong(b[i]) : 0;
-                if (x != y) {
-                    return x > y;
+                final long x = i < a.length ? component(a[i]) : 0;
+                final long y = i < b.length ? component(b[i]) : 0;
+                if (comparison == 0) {
+                    comparison = Long.compare(x, y);
                 }
             }
-            return false;
+            return comparison > 0;
         } catch (final NumberFormatException e) {
             return true;
         }
+    }
+
+    private static long component(final String part) {
+        if (part.isEmpty() || !Character.isDigit(part.charAt(0))) {
+            throw new NumberFormatException(part);
+        }
+        return Long.parseLong(part);
     }
 
     private void checkWritable() {
@@ -422,7 +393,7 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
             flush();
             new HistogramBackfill(store, tables, RyaTripleContext.getInstance(conf),
                     writerOptions == null ? WriterOptions.DEFAULT : writerOptions, MAX_PENDING_COUNTERS).rebuild(bwEval);
-            bwNs.write(new RowMutation(VERSION_ROW).put(HISTOGRAMS_CF, EMPTY, EMPTY, utf8(ValueHistograms.DEFINITION)));
+            metadata.writeHistogramDefinition(ValueHistograms.DEFINITION);
             writer.flush();
             valueHistograms = true;
         } catch (final RyaDAOException e) {
@@ -434,10 +405,7 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
 
     @Override
     public String getVersion() {
-        final ScanSpec spec = ScanSpec.builder(Auths.NONE).column(VERSION_CF, EMPTY).build();
-        try (CellScanner scanner = store.scan(tables.getNs(), KeyRange.row(VERSION_ROW), spec)) {
-            return scanner.hasNext() ? new String(scanner.next().value(), StandardCharsets.UTF_8) : null;
-        }
+        return metadata.version();
     }
 
     @Override
@@ -861,25 +829,15 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
         final ScanSpec spec = ScanSpec.builder(Auths.of(configuration.getAuths())).threads(NUM_THREADS).build();
         try {
             flush();
-            final String version = isInitialized.get() ? getVersion() : null;
-            final boolean flagged = isInitialized.get() && readDatatypesFlag();
-            final String histFlag = isInitialized.get() ? readValueHistogramsFlag() : null;
+            final StoreMetadata.Snapshot saved = isInitialized.get() ? metadata.snapshot() : null;
             for (final String table : getTables()) {
                 if (store.tables().exists(table)) {
                     store.deleteVisible(table, List.of(KeyRange.all()), spec,
                             writerOptions == null ? WriterOptions.DEFAULT : writerOptions);
                 }
             }
-            if (isInitialized.get()) {
-                if (flagged) {
-                    bwNs.write(new RowMutation(VERSION_ROW).put(DATATYPES_CF, EMPTY, EMPTY, utf8("1")));
-                }
-                if (histFlag != null) {
-                    bwNs.write(new RowMutation(VERSION_ROW).put(HISTOGRAMS_CF, EMPTY, EMPTY, utf8(histFlag)));
-                }
-                if (version != null) {
-                    bwNs.write(new RowMutation(VERSION_ROW).put(VERSION_CF, EMPTY, EMPTY, utf8(version)));
-                }
+            if (saved != null) {
+                metadata.write(saved);
                 writer.flush();
                 indexes.rewriteRecords();
             }

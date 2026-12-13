@@ -504,131 +504,49 @@ final class OntologyLoader {
     }
 
     private void refreshPropertyRestrictions(final Ontology next) throws QueryEvaluationException {
-        // Get a set of all property restrictions of any type
-        final CloseableIteration<Statement> iter = RyaDAOHelper.query(ryaDAO, null, OWL.ONPROPERTY, null, conf);
         final Map<Resource, IRI> restrictions = new HashMap<>();
-        try {
+        try (var iter = RyaDAOHelper.query(ryaDAO, null, OWL.ONPROPERTY, null, conf)) {
             while (iter.hasNext()) {
                 final Statement st = iter.next();
                 restrictions.put(st.getSubject(), (IRI) st.getObject());
             }
-        } finally {
-            if (iter != null) {
-                iter.close();
-            }
         }
-        // Query for specific types of restriction and add their details to the schema
-        refreshHasValueRestrictions(next, restrictions);
-        refreshSomeValuesFromRestrictions(next, restrictions);
-        refreshAllValuesFromRestrictions(next, restrictions);
-        refreshHasSelfRestrictions(next, restrictions);
-    }
-
-    private void refreshHasValueRestrictions(final Ontology next, final Map<Resource, IRI> restrictions) throws QueryEvaluationException {
-        final CloseableIteration<Statement> iter = RyaDAOHelper.query(ryaDAO, null, OWL.HASVALUE, null, conf);
-        try {
+        try (var iter = RyaDAOHelper.query(ryaDAO, null, OWL.HASVALUE, null, conf)) {
             while (iter.hasNext()) {
                 final Statement st = iter.next();
-                final Resource restrictionClass = st.getSubject();
-                if (restrictions.containsKey(restrictionClass)) {
-                    final IRI property = restrictions.get(restrictionClass);
-                    final Value value = st.getObject();
-                    if (!next.hasValueByType.containsKey(restrictionClass)) {
-                        next.hasValueByType.put(restrictionClass, new HashMap<>());
-                    }
-                    if (!next.hasValueByProperty.containsKey(property)) {
-                        next.hasValueByProperty.put(property, new HashMap<>());
-                    }
-                    next.hasValueByType.get(restrictionClass).put(property, value);
-                    next.hasValueByProperty.get(property).put(restrictionClass, value);
+                final IRI property = restrictions.get(st.getSubject());
+                if (property != null) {
+                    next.restrictions.addValue(st.getSubject(), property, st.getObject());
                 }
-            }
-        } finally {
-            if (iter != null) {
-                iter.close();
             }
         }
-    }
-
-    private void refreshSomeValuesFromRestrictions(final Ontology next, final Map<Resource, IRI> restrictions) throws QueryEvaluationException {
-        ryaDaoQueryWrapper.queryAll(null, OWL.SOMEVALUESFROM, null, new AbstractRDFHandler() {
-            @Override
-            public void handleStatement(final Statement statement) throws RDFHandlerException {
-                final Resource restrictionClass = statement.getSubject();
-                if (restrictions.containsKey(restrictionClass) && statement.getObject() instanceof Resource) {
-                    final IRI property = restrictions.get(restrictionClass);
-                    final Resource valueClass = (Resource) statement.getObject();
-                    // Should also be triggered by subclasses of the value class
-                    final Set<Resource> valueClasses = new HashSet<>();
-                    valueClasses.add(valueClass);
-                    if (valueClass instanceof IRI) {
-                        valueClasses.addAll(findParents(next.subClassOfGraph, (IRI) valueClass));
-                    }
-                    for (final Resource valueSubClass : valueClasses) {
-                        if (!next.someValuesFromByRestrictionType.containsKey(restrictionClass)) {
-                            next.someValuesFromByRestrictionType.put(restrictionClass, new HashMap<>());
-                        }
-                        next.someValuesFromByRestrictionType.get(restrictionClass).put(valueSubClass, property);
-                    }
-                }
-            }
-        });
-    }
-
-    private void refreshAllValuesFromRestrictions(final Ontology next, final Map<Resource, IRI> restrictions) throws QueryEvaluationException {
-        ryaDaoQueryWrapper.queryAll(null, OWL.ALLVALUESFROM, null, new AbstractRDFHandler() {
-            @Override
-            public void handleStatement(final Statement statement) throws RDFHandlerException {
-                final Resource directRestrictionClass = statement.getSubject();
-                if (restrictions.containsKey(directRestrictionClass) && statement.getObject() instanceof Resource) {
-                    final IRI property = restrictions.get(directRestrictionClass);
-                    final Resource valueClass = (Resource) statement.getObject();
-                    // Should also be triggered by subclasses of the property restriction
-                    final Set<Resource> restrictionClasses = new HashSet<>();
-                    restrictionClasses.add(directRestrictionClass);
-                    if (directRestrictionClass instanceof IRI) {
-                        restrictionClasses.addAll(findParents(next.subClassOfGraph, (IRI) directRestrictionClass));
-                    }
-                    for (final Resource restrictionClass : restrictionClasses) {
-                        if (!next.allValuesFromByValueType.containsKey(valueClass)) {
-                            next.allValuesFromByValueType.put(valueClass, new HashMap<>());
-                        }
-                        next.allValuesFromByValueType.get(valueClass).put(restrictionClass, property);
-                    }
-                }
-            }
-        });
-    }
-
-    private void refreshHasSelfRestrictions(final Ontology next, final Map<Resource, IRI> restrictions) throws QueryEvaluationException {
-
-        for(final Resource type : restrictions.keySet()) {
-            final IRI property = restrictions.get(type);
-            final CloseableIteration<Statement> iter = RyaDAOHelper.query(ryaDAO, type, HAS_SELF, null, conf);
-            try {
+        readValueRestrictions(OWL.SOMEVALUESFROM, restrictions, next.restrictions::addSomeValuesFrom);
+        readValueRestrictions(OWL.ALLVALUESFROM, restrictions, next.restrictions::addAllValuesFrom);
+        for (final var entry : restrictions.entrySet()) {
+            try (var iter = RyaDAOHelper.query(ryaDAO, entry.getKey(), HAS_SELF, null, conf)) {
                 if (iter.hasNext()) {
-                    Set<IRI> typeSet = next.hasSelfByType.get(type);
-                    Set<Resource> propSet = next.hasSelfByProperty.get(property);
-
-                    if (typeSet == null) {
-                        typeSet = new HashSet<>();
-                    }
-                    if (propSet == null) {
-                        propSet = new HashSet<>();
-                    }
-
-                    typeSet.add(property);
-                    propSet.add(type);
-
-                    next.hasSelfByType.put(type, typeSet);
-                    next.hasSelfByProperty.put(property, propSet);
-                }
-            } finally {
-                if (iter != null) {
-                    iter.close();
+                    next.restrictions.addSelf(entry.getKey(), entry.getValue());
                 }
             }
         }
+    }
+
+    @FunctionalInterface
+    private interface ValueRestriction {
+        void add(Resource restriction, IRI property, Resource valueType);
+    }
+
+    private void readValueRestrictions(final IRI predicate, final Map<Resource, IRI> restrictions,
+            final ValueRestriction target) throws QueryEvaluationException {
+        ryaDaoQueryWrapper.queryAll(null, predicate, null, new AbstractRDFHandler() {
+            @Override
+            public void handleStatement(final Statement statement) throws RDFHandlerException {
+                final IRI property = restrictions.get(statement.getSubject());
+                if (property != null && statement.getObject() instanceof Resource type) {
+                    target.add(statement.getSubject(), property, type);
+                }
+            }
+        });
     }
 
     private void refreshIntersectionOf(final Ontology next) throws QueryEvaluationException {

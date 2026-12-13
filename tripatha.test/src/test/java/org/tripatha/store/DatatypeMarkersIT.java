@@ -30,6 +30,8 @@ import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.tripatha.api.RdfCloudTripleStoreConstants;
 import org.tripatha.api.domain.RyaIRI;
 import org.tripatha.api.domain.RyaStatement;
@@ -157,11 +159,12 @@ public class DatatypeMarkersIT extends StoreITBase {
         }
     }
 
-    @Test
-    public void aNewerStoreCanBeReadButNotWritten() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"1.10.0", "1.0.0-SNAPSHOT"})
+    public void aNewerOrUnrecognizedStoreCanBeReadButNotWritten(final String version) throws Exception {
         dao.add(statement(S, AGE, new RyaType(XSD.INT, "40"), null, null));
         dao.flush();
-        writeNs(new RowMutation(TRIPATHA).put(utf8("version"), new byte[0], new byte[0], utf8("1.10.0")));
+        writeNs(new RowMutation(TRIPATHA).put(utf8("version"), new byte[0], new byte[0], utf8(version)));
         final RyaStoreDAO older = new RyaStoreDAO(getStore(), conf);
         older.init();
         try {
@@ -170,7 +173,7 @@ public class DatatypeMarkersIT extends StoreITBase {
             }
             final RyaDAOException refused = assertThrows(RyaDAOException.class,
                     () -> older.add(statement(S, NAME, new RyaType("Sam"), null, null)));
-            assertTrue(refused.getMessage().contains("1.10.0"), refused.getMessage());
+            assertTrue(refused.getMessage().contains(version), refused.getMessage());
             assertThrows(RyaDAOException.class, () -> older.delete(new RyaStatement(S, AGE, null), conf));
             assertThrows(RyaDAOException.class, () -> older.dropGraph(conf, G));
             assertThrows(RyaDAOException.class, () -> older.addNamespace("ex", NS));
@@ -178,7 +181,7 @@ public class DatatypeMarkersIT extends StoreITBase {
         } finally {
             older.destroy();
         }
-        assertEquals("1.10.0", dao.getVersion(), "nothing was written");
+        assertEquals(version, dao.getVersion(), "nothing was written");
     }
 
     @Test

@@ -22,6 +22,14 @@ import org.junit.jupiter.api.Test;
 
 /** Which stored versions make a DAO refuse to write ({@link RyaStoreDAO#isNewer}). */
 public class StorageVersionTest {
+    @Test
+    void malformedComponentsNeverPermitWritesEvenAfterAnOlderPrefix() {
+        for (final String stored : new String[] {"0.bad", "1.0.0-SNAPSHOT", "1.", "1..0", ".", "0.-1", "0.+1",
+                "0.9223372036854775808"}) {
+            assertTrue(RyaStoreDAO.isNewer(stored, "1.3.0"), stored);
+        }
+    }
+
 
     @Test
     public void versionsCompareNumberByNumber() {

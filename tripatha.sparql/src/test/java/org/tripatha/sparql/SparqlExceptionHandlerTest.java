@@ -32,6 +32,16 @@ class SparqlExceptionHandlerTest {
     private final Exception failure = new IllegalStateException(new QueryInterruptedException("limit"));
 
     @Test
+    void cyclicCausesHaveAFiniteGenericResponse() {
+        final var first = new IllegalStateException("internal detail");
+        first.initCause(new RuntimeException(first));
+        final SparqlFailure result = SparqlFailure.classify(first);
+        assertEquals(HttpStatus.INTERNAL_SERVER_ERROR, result.status());
+        assertEquals("Request failed", result.message());
+        assertEquals("error", result.traceStatus());
+    }
+
+    @Test
     void wrappedTimeoutBeforeCommitReplacesBufferedData() throws IOException {
         response.getOutputStream().write("partial".getBytes(StandardCharsets.UTF_8));
         final var result = handler.failed(failure, response);

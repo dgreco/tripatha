@@ -17,6 +17,7 @@ package org.tripatha.rdftriplestore.evaluation;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.List;
@@ -27,6 +28,7 @@ import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.model.vocabulary.RDFS;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
@@ -34,6 +36,8 @@ import org.eclipse.rdf4j.query.algebra.Var;
 import org.junit.jupiter.api.Test;
 import org.tripatha.api.persist.RdfDAOException;
 import org.tripatha.api.persist.RdfEvalStatsDAO;
+import org.tripatha.api.persist.RdfEvalStatsDAO.CARDINALITY_OF;
+import org.tripatha.api.persist.RdfEvalStatsDAO.CounterRead;
 import org.tripatha.rdftriplestore.inference.DoNotExpandSP;
 import org.tripatha.rdftriplestore.utils.FixedStatementPattern;
 import org.tripatha.store.StoreRdfConfiguration;
@@ -47,6 +51,39 @@ public class RdfCloudTripleStoreEvaluationStatisticsTest {
     private static final IRI KNOWS = VF.createIRI("urn:knows");
     private static final IRI FRIEND_OF = VF.createIRI("urn:friendOf");
     private static final IRI COLLEAGUE_OF = VF.createIRI("urn:colleagueOf");
+
+    @Test
+    void prefetchAndIndividualEstimatesAgreeOnImpossibleBindingsAndUnboundType() {
+        final var stats = statistics(Map.of(RDF.TYPE, 7.0));
+        final Value invalid = VF.createLiteral("literal");
+        for (final StatementPattern impossible : List.of(
+                new StatementPattern(Var.of("s", invalid), Var.of("p", KNOWS), Var.of("o")),
+                new StatementPattern(Var.of("s"), Var.of("p", invalid), Var.of("o")),
+                new StatementPattern(Var.of("s"), Var.of("p", KNOWS), Var.of("o"), Var.of("g", invalid)))) {
+            assertNull(stats.counterRead(impossible));
+            assertEquals(0, stats.getCardinality(impossible));
+        }
+        final var type = new StatementPattern(Var.of("s"), Var.of("p", RDF.TYPE), Var.of("o"));
+        stats.pushEmptyRdfTypeDown = true;
+        assertNull(stats.counterRead(type));
+        assertEquals(Double.MAX_VALUE, stats.getCardinality(type));
+        stats.pushEmptyRdfTypeDown = false;
+        final var counted = new StatementPattern(Var.of("s"), Var.of("p", RDF.TYPE), Var.of("o"));
+        assertEquals(CARDINALITY_OF.PREDICATE, stats.counterRead(counted).card());
+        assertEquals(7, stats.getCardinality(counted));
+    }
+
+    @Test
+    void compositeCountersKeepTheirPriorityAndGraph() {
+        final IRI graph = VF.createIRI("urn:g");
+        final var all = new PatternConstants(FRIEND_OF, KNOWS, COLLEAGUE_OF, graph);
+        assertEquals(new CounterRead(CARDINALITY_OF.SUBJECTPREDICATE, List.of(FRIEND_OF, KNOWS), graph), all.counter(true));
+        assertEquals(new CounterRead(CARDINALITY_OF.SUBJECT, List.of(FRIEND_OF), graph), all.counter(false));
+        assertEquals(CARDINALITY_OF.SUBJECTOBJECT, new PatternConstants(FRIEND_OF, null, KNOWS, graph).counter(true).card());
+        assertEquals(CARDINALITY_OF.PREDICATEOBJECT, new PatternConstants(null, KNOWS, FRIEND_OF, graph).counter(true).card());
+        assertEquals(CARDINALITY_OF.OBJECT, new PatternConstants(null, null, FRIEND_OF, graph).counter(true).card());
+        assertNull(new PatternConstants(null, null, null, graph).counter(true));
+    }
 
     @Test
     public void onlyAKnownWholePredicateCanRuleOutTheHistogram() {

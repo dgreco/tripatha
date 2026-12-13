@@ -1,5 +1,40 @@
 # Tripatha performance review
 
+## Phase 7 regression checks
+
+**13 December 2026 · baseline `8cf352f` · Java 25 · RocksDB**
+
+After extracting counter selection into `PatternConstants`, I compared both builds on a disposable copy of the same 10M generated store. Each build ran the 11 queries below with two warm-ups and four repetitions. JoinBench collected a separate trace for each query. **All four counts matched across both builds** for every query. The test suites ran on the same host, so this comparison covers storage work only.
+
+| Query | Rows | Scans | Ranges | Cells read |
+| --- | ---: | ---: | ---: | ---: |
+| `lookup` | 8 | 2 | 2 | 9 |
+| `star-in` | 7,281 | 42 | 17,594 | 25,445 |
+| `star-optional` | 3,005 | 19 | 7,601 | 9,345 |
+| `chain` | 2,813 | 20 | 4,822 | 6,940 |
+| `chain-limit` | 10 | 3 | 13 | 35 |
+| `range-number` | 387 | 3 | 3 | 390 |
+| `prefix` | 521 | 2 | 2 | 522 |
+| `class-value` | 218 | 11 | 1,850 | 3,296 |
+| `class-value-int` | 201 | 20 | 5,296 | 6,850 |
+| `class-value-mid` | 5,233 | 96 | 43,908 | 71,442 |
+| `class-value-wide` | 51,116 | 181 | 56,185 | 353,095 |
+
+The [HTTP driver](tripatha.loader/README.md#http-concurrency) compared the JVM endpoint with the saved Phase 6 signatures for all 29 JoinBench SELECT templates and eight additional queries. Both fixed and adaptive lookups preserved column order, row counts and the digest of sorted rows, including duplicates. This check ignores row order. The extra queries also passed with tracing enabled.
+
+The [automated regression checks](ARCH.md#19-test-infrastructure) use smaller fixtures on each backend. They verify query results and storage work independently of machine speed. For a trace to count as complete, every scan must have a matching end event and no scan may still be open when the query finishes.
+
+### Phase 7 local verification
+
+| Java 25 run | Passed | Skipped | Failures or errors |
+| --- | ---: | ---: | ---: |
+| RocksDB, standalone and loader with upstream modules | 807 | 24 | 0 |
+| Accumulo, selected integration tests | 99 | 0 | 0 |
+| HBase with coprocessor counters, same selection | 99 | 0 | 0 |
+| HBase with increment counters, storage metadata and entity index | 15 | 0 | 0 |
+
+The selected integration tests cover store metadata, the entity index, inference, join planning, value ranges, the HTTP endpoint and tracing. The HBase coprocessor run included the stricter scan checks. After adding them, I repeated `BatchedJoinIT` and `ValueRangeIT` on RocksDB and Accumulo together with the two new `ReadTraceTest` cases. Each follow-up run passed all 20 tests. Those runs overlap the table. The five Python benchmark tests also passed.
+
 ## Phase 6 experiments
 
 **13 December 2026 · baseline `86454bc` · Java 25 · RocksDB**

@@ -21,7 +21,6 @@ package org.tripatha.rdftriplestore.evaluation;
 
 import static com.google.common.base.Preconditions.checkNotNull;
 
-import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
@@ -40,7 +39,6 @@ import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.Value;
-import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.query.algebra.BinaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Join;
@@ -61,7 +59,7 @@ import org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor;
  */
 public class RdfCloudTripleStoreEvaluationStatistics<C extends RdfCloudTripleStoreConfiguration> extends EvaluationStatistics {
 
-    private C conf;
+    private final C conf;
     private RdfEvalStatsDAO<C> rdfEvalStatsDAO;
     protected boolean pushEmptyRdfTypeDown = true;
     protected boolean useCompositeCardinalities = true;
@@ -70,22 +68,15 @@ public class RdfCloudTripleStoreEvaluationStatistics<C extends RdfCloudTripleSto
     private final Map<CounterRead, Double> counters = new HashMap<>();
 
     public RdfCloudTripleStoreEvaluationStatistics(final C conf, final RdfEvalStatsDAO<C> rdfEvalStatsDAO) {
-        checkNotNull(conf);
-        checkNotNull(rdfEvalStatsDAO);
-        try {
-            this.conf = conf;
-            this.rdfEvalStatsDAO = rdfEvalStatsDAO;
-            pushEmptyRdfTypeDown = conf.isStatsPushEmptyRdftypeDown();
-            useCompositeCardinalities = conf.isUseCompositeCardinality();
-        } catch (final Exception e) {
-            throw new RuntimeException(e);
-        }
+        this.conf = checkNotNull(conf);
+        this.rdfEvalStatsDAO = checkNotNull(rdfEvalStatsDAO);
+        pushEmptyRdfTypeDown = conf.isStatsPushEmptyRdftypeDown();
+        useCompositeCardinalities = conf.isUseCompositeCardinality();
     }
 
     @Override
     public double getCardinality(final TupleExpr expr) {
-        if (expr instanceof Filter) {
-            final Filter f = (Filter) expr;
+        if (expr instanceof Filter f) {
             // filters must make sets smaller
             return super.getCardinality(f.getArg()) / 10;
         }
@@ -128,53 +119,15 @@ public class RdfCloudTripleStoreEvaluationStatistics<C extends RdfCloudTripleSto
         if (sp instanceof FixedStatementPattern) {
             return null;
         }
-        final Value s = value(sp.getSubjectVar());
-        final Value p = value(sp.getPredicateVar());
-        final Value c = value(sp.getContextVar());
-        if ((s != null && !(s instanceof Resource)) || (p != null && !(p instanceof IRI)) || (c != null && !(c instanceof Resource))) {
+        final PatternConstants constants = PatternConstants.from(sp, RdfCloudTripleStoreEvaluationStatistics::value);
+        if (constants == null || (pushEmptyRdfTypeDown && constants.unboundType())) {
             return null;
         }
-        final Value o = value(sp.getObjectVar());
-        if (pushEmptyRdfTypeDown && RDF.TYPE.equals(p) && s == null && o == null) {
-            return null;
-        }
-        return counterRead((Resource) s, (IRI) p, o, (Resource) c);
+        return constants.counter(useCompositeCardinalities);
     }
 
     private static Value value(final Var var) {
         return var == null ? null : var.getValue();
-    }
-
-    /** The counter of a pattern with these constants: its subject's, else its predicate's, else its object's. */
-    CounterRead counterRead(final Resource subj, final IRI pred, final Value obj, final Resource context) {
-        final List<Value> values = new ArrayList<>(2);
-        final CARDINALITY_OF card;
-        if (subj != null) {
-            values.add(subj);
-            if (useCompositeCardinalities && pred != null) {
-                values.add(pred);
-                card = CARDINALITY_OF.SUBJECTPREDICATE;
-            } else if (useCompositeCardinalities && obj != null) {
-                values.add(obj);
-                card = CARDINALITY_OF.SUBJECTOBJECT;
-            } else {
-                card = CARDINALITY_OF.SUBJECT;
-            }
-        } else if (pred != null) {
-            values.add(pred);
-            if (useCompositeCardinalities && obj != null) {
-                values.add(obj);
-                card = CARDINALITY_OF.PREDICATEOBJECT;
-            } else {
-                card = CARDINALITY_OF.PREDICATE;
-            }
-        } else if (obj != null) {
-            values.add(obj);
-            card = CARDINALITY_OF.OBJECT;
-        } else {
-            return null;
-        }
-        return new CounterRead(card, List.copyOf(values), context);
     }
 
     /**
@@ -233,85 +186,63 @@ public class RdfCloudTripleStoreEvaluationStatistics<C extends RdfCloudTripleSto
         }
 
         private double plainCardinality(final StatementPattern sp) {
-            final Var subjectVar = sp.getSubjectVar();
-            final Var predicateVar = sp.getPredicateVar();
-            // A literal or a triple term can be bound to these positions, and matches nothing there.
-            if ((getConstantValue(subjectVar) != null && !(getConstantValue(subjectVar) instanceof Resource))
-                    || (getConstantValue(predicateVar) != null && !(getConstantValue(predicateVar) instanceof IRI))
-                    || (getConstantValue(sp.getContextVar()) != null && !(getConstantValue(sp.getContextVar()) instanceof Resource))) {
+            final PatternConstants constants = PatternConstants.from(sp, this::getConstantValue);
+            if (constants == null) {
                 return 0;
             }
-            final Resource subj = (Resource) getConstantValue(subjectVar);
-            final IRI pred = (IRI) getConstantValue(predicateVar);
-            final Var objectVar = sp.getObjectVar();
-            final Value obj = getConstantValue(objectVar);
-            final Resource context = (Resource) getConstantValue(sp.getContextVar());
-
-            // set rdf type to be a max value (as long as the object/subject aren't specified) to
-                if (pred != null) {
-                    if (statistics.pushEmptyRdfTypeDown && RDF.TYPE.equals(pred) && subj == null && obj == null) {
-                        return Double.MAX_VALUE;
-                    }
-                }
-
-            // FixedStatementPattern indicates that this is when backward chaining reasoning is being used
-            if (sp instanceof FixedStatementPattern) {
-                //no query here
-                final FixedStatementPattern fsp = (FixedStatementPattern) sp;
-                //TODO: assume that only the subject is open ended here
-                final Var fspSubjectVar = fsp.getSubjectVar();
-                if (fspSubjectVar != null && fspSubjectVar.getValue() == null) {
+            if (statistics.pushEmptyRdfTypeDown && constants.unboundType()) {
+                return Double.MAX_VALUE;
+            }
+            if (sp instanceof FixedStatementPattern fixed) {
+                final Var subject = fixed.getSubjectVar();
+                if (subject != null && !subject.hasValue()) {
                     if (fspMap == null) {
-                        fspMap = new HashMap<Var, Collection<Statement>>();
+                        fspMap = new HashMap<>();
                     }
-                    fspMap.put(fspSubjectVar, fsp.statements);
+                    fspMap.put(subject, fixed.statements);
                 }
-                return fsp.statements.size();
+                return fixed.statements.size();
             }
-
-            /**
-             * Use the output of the FixedStatementPattern to determine more information
-             */
             if (fspMap != null && sp instanceof DoNotExpandSP) {
-                //TODO: Might be a better way than 3 map pulls
-                RdfEvalStatsDAO.CARDINALITY_OF cardinality_of = null;
-                Collection<Statement> statements = null;
-                // TODO unsure of how to incorporate additional cardinalities here
-                if (objectVar != null && objectVar.getValue() == null) {
-                    statements = fspMap.get(objectVar);
-                    cardinality_of = RdfEvalStatsDAO.CARDINALITY_OF.OBJECT;
-                }
-                if (statements == null && predicateVar != null && predicateVar.getValue() == null) {
-                    statements = fspMap.get(predicateVar);
-                    cardinality_of = RdfEvalStatsDAO.CARDINALITY_OF.PREDICATE;
-                }
-                if (statements == null && subjectVar != null && subjectVar.getValue() == null) {
-                    statements = fspMap.get(subjectVar);
-                    cardinality_of = RdfEvalStatsDAO.CARDINALITY_OF.SUBJECT;
-                }
-                if (statements != null) {
-                    double fspCard = 0;
-                    for (final Statement statement : statements) {
-                        // A missing counter (-1) counts as 1, as in the single-pattern estimates below.
-                        final double card = statistics.cardinality(new CounterRead(cardinality_of, List.of(statement.getSubject()), context));
-                        fspCard += card >= 0 ? card : 1;
-                    }
-                    return fspCard;
+                final Double inferred = inferredCardinality(sp, constants.context());
+                if (inferred != null) {
+                    return inferred;
                 }
             }
+            final CounterRead read = constants.counter(statistics.useCompositeCardinalities);
+            return read == null ? Double.MAX_VALUE - 1 : Math.min(Double.MAX_VALUE - 1, estimate(read));
+        }
 
-            /**
-             * We put full triple scans before rdf:type because more often than not
-             * the triple scan is being joined with something else that is better than
-             * asking the full rdf:type of everything.
-             */
-            final CounterRead read = statistics.counterRead(subj, pred, obj, context);
-            if (read == null) {
-                return Double.MAX_VALUE - 1;
+        /** Inference can bind a variable to the subjects of a preceding fixed pattern. */
+        private Double inferredCardinality(final StatementPattern sp, final Resource context) {
+            final var objects = fixedValues(sp.getObjectVar());
+            if (objects != null) {
+                return sum(objects, CARDINALITY_OF.OBJECT, context);
             }
-            // -1: no counter (a counter of 1 may be left out), so 1.
-            final double evalCard = statistics.cardinality(read);
-            return evalCard >= 0 ? Math.min(Double.MAX_VALUE - 1, evalCard) : 1;
+            final var predicates = fixedValues(sp.getPredicateVar());
+            if (predicates != null) {
+                return sum(predicates, CARDINALITY_OF.PREDICATE, context);
+            }
+            final var subjects = fixedValues(sp.getSubjectVar());
+            return subjects == null ? null : sum(subjects, CARDINALITY_OF.SUBJECT, context);
+        }
+
+        private Collection<Statement> fixedValues(final Var var) {
+            return var == null || var.hasValue() ? null : fspMap.get(var);
+        }
+
+        private double sum(final Collection<Statement> statements, final CARDINALITY_OF card, final Resource context) {
+            double total = 0;
+            for (final Statement statement : statements) {
+                total += estimate(new CounterRead(card, List.of(statement.getSubject()), context));
+            }
+            return total;
+        }
+
+        private double estimate(final CounterRead read) {
+            // A missing counter can be an omitted one, including in an inference sum.
+            final double count = statistics.cardinality(read);
+            return count >= 0 ? count : 1;
         }
 
         @Override
@@ -342,17 +273,11 @@ public class RdfCloudTripleStoreEvaluationStatistics<C extends RdfCloudTripleSto
             node.getLeftArg().visit(this);
             final double leftArgCost = cardinality;
             node.getRightArg().visit(this);
-            if (leftArgCost > cardinality) {
-                cardinality = leftArgCost;    //TODO: Is this ok?
-            }
+            cardinality = Math.max(leftArgCost, cardinality);
         }
 
         protected Value getConstantValue(final Var var) {
-            if (var != null) {
-                return var.getValue();
-            } else {
-                return null;
-            }
+            return value(var);
         }
     }
 

@@ -48,8 +48,6 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.tripatha.store.trace.StoreTrace;
-import org.tripatha.store.trace.TraceEvent;
 
 /**
  * Batched join lookups must give exactly the results of one lookup per row, and must
@@ -196,18 +194,23 @@ public class BatchedJoinIT extends RyaSailITBase {
         assertEquals(300, all.getCacheHitCount());
         assertEquals(1, all.getStoreLookupCount(), "only the left-hand scan goes to the store");
 
-        final List<Integer> ranges = new ArrayList<>();
-        try (StoreTrace.Scope scope = StoreTrace.start(event -> {
-            if (event instanceof TraceEvent.ScanStart scan && scan.reason().contains("batched join")) {
-                ranges.add(scan.rangeCount());
+        final SailRepository plain = repository(1, false);
+        final SailRepository batched = repository(1000, false);
+        for (final int offset : List.of(0, 7)) {
+            final String query = "SELECT * WHERE { ?a <urn:links> ?b . ?b <urn:label> ?l } LIMIT 10 OFFSET " + offset;
+            final var trace = ReadTrace.capture(() -> run(batched, query));
+            assertEquals(10, trace.rows().size());
+            assertEquals(run(plain, query), trace.rows());
+            // Chunks may run on different threads. This dataset has exactly one label per lookup.
+            int ranges = 0;
+            for (final var scan : trace.scans()) {
+                if (scan.forReason("batched join")) {
+                    assertEquals(scan.start().rangeCount(), scan.cells(), "one label per range");
+                    ranges += scan.start().rangeCount();
+                }
             }
-        })) {
-            final StoreTripleSource<StoreRdfConfiguration> limited = evaluate(
-                    "SELECT * WHERE { ?a <urn:links> ?b . ?b <urn:label> ?l } LIMIT 10", 1000);
-            assertEquals(1, limited.getPrefetchCount());
+            assertEquals(10 + offset, ranges, "only the requested rows");
         }
-        // One scan, or one per chunk when the batch is read on several threads (O16).
-        assertEquals(10, ranges.stream().mapToInt(Integer::intValue).sum(), "only the requested rows: " + ranges);
     }
 
     // ------------------------------------------------------------------ helpers

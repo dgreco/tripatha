@@ -28,6 +28,7 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.bind.DefaultValue;
 import org.springframework.util.Assert;
 import org.springframework.util.StringUtils;
+import org.tripatha.store.visibility.VisibilityExpression;
 
 /**
  * Settings under {@code tripatha.*}.
@@ -203,6 +204,13 @@ public record RyaProperties(
             @DefaultValue("true") boolean allowTrace) {
         public Sparql {
             authorizations = List.copyOf(authorizations);
+            if (StringUtils.hasText(defaultVisibility)) {
+                try {
+                    VisibilityExpression.parse(defaultVisibility);
+                } catch (final IllegalArgumentException e) {
+                    throw new IllegalArgumentException("Invalid tripatha.sparql.default-visibility expression", e);
+                }
+            }
             checkTimeout("query-timeout", queryTimeout);
             checkTimeout("max-query-timeout", maxQueryTimeout);
         }

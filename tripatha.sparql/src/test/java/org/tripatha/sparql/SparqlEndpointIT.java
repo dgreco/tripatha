@@ -35,6 +35,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.Executors;
 import java.util.stream.Stream;
 
 import org.tripatha.rdftriplestore.RdfCloudTripleStore;
@@ -356,6 +357,22 @@ public class SparqlEndpointIT {
         assertFalse(askWith(askSecret, "B"));
         assertTrue(ask(askSecret), "no 'auths' means all configured authorizations");
         assertEquals(403, getWithAuths(askSecret, "C").statusCode());
+    }
+
+    @Test
+    void overlappingReadsKeepTheirOwnAuthorizations() throws Exception {
+        final String query = "ASK { <urn:private> <urn:p> 42 }";
+        assertEquals(204, post(SparqlController.SPARQL_UPDATE,
+                "INSERT DATA { <urn:private> <urn:p> 42 }", null, "visibility=A").statusCode());
+        try (var requests = Executors.newVirtualThreadPerTaskExecutor()) {
+            final var allowed = requests.submit(() -> askWith(query, "A"));
+            final var restricted = requests.submit(() -> askWith(query, "B"));
+            final var empty = requests.submit(() -> askWith(query, ""));
+            assertTrue(allowed.get());
+            assertFalse(restricted.get());
+            assertFalse(empty.get());
+        }
+        assertTrue(ask(query), "the endpoint's configured labels must still apply");
     }
 
     @Test

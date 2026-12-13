@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
@@ -61,7 +62,10 @@ class SparqlOperationsTest {
             throw new IOException("client disconnected");
         }).when(stream).write(query);
         assertThrows(IOException.class, () -> endpoint.query(TEXT, REQUEST, stream));
+        verify(one).close();
+        verify(two).close();
         endpoint.query(TEXT, REQUEST, other);
+        verify(three).close();
         assertEquals(cores, third.getJoinLookupThreads());
     }
 

@@ -26,7 +26,6 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Map.Entry;
 import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -75,16 +74,10 @@ public class InferenceEngine {
         final Set<IRI> reflexivePropertySet = new HashSet<>();
         final Map<IRI, Set<IRI>> domainByType = new HashMap<>();
         final Map<IRI, Set<IRI>> rangeByType = new HashMap<>();
-        final Map<Resource, Map<IRI, Value>> hasValueByType = new HashMap<>();
-        final Map<IRI, Map<Resource, Value>> hasValueByProperty = new HashMap<>();
-        final Map<Resource, Map<Resource, IRI>> someValuesFromByRestrictionType = new HashMap<>();
-        final Map<Resource, Map<Resource, IRI>> allValuesFromByValueType = new HashMap<>();
+        final OntologyRestrictions restrictions = new OntologyRestrictions(subClassOfGraph, subPropertyOfGraph);
         final Map<Resource, List<Set<Resource>>> intersections = new HashMap<>();
         final Map<Resource, Set<Resource>> enumerations = new HashMap<>();
         final Map<IRI, List<IRI>> propertyChainPropertyToChain = new HashMap<>();
-        // hasSelf maps.
-        final Map<IRI, Set<Resource>> hasSelfByProperty = new HashMap<>();
-        final Map<Resource, Set<IRI>> hasSelfByType = new HashMap<>();
 
         void freeze() {
             subClassOfGraph.freeze();
@@ -191,27 +184,8 @@ public class InferenceEngine {
      *         resource has that value for that property, it is implied to
      *         belong to the type.
      */
-    public Set<IRI> getHasSelfImplyingType(final Resource type){
-        final Ontology state = ontology;
-        // return properties that imply this type if reflexive
-        final Set<IRI> properties = new HashSet<>();
-        Set<IRI> tempProperties = state.hasSelfByType.get(type);
-
-        if (tempProperties != null) {
-            properties.addAll(tempProperties);
-        }
-        //findParent gets all subclasses, add self.
-        if (type instanceof IRI) {
-            for (final IRI subtype : findParents(state.subClassOfGraph, (IRI) type)) {
-                tempProperties = state.hasSelfByType.get(subtype);
-                if (tempProperties != null) {
-                    properties.addAll(tempProperties);
-                }
-            }
-        }
-
-        // make map hasSelfByType[]
-        return properties;
+    public Set<IRI> getHasSelfImplyingType(final Resource type) {
+        return ontology.restrictions.selfProperties(type);
     }
 
     /**
@@ -224,23 +198,7 @@ public class InferenceEngine {
      * @return A set of types that possess the implied property.
      */
     public Set<Resource> getHasSelfImplyingProperty(final IRI property) {
-        final Ontology state = ontology;
-        // return types that imply this type if reflexive
-        final Set<Resource> types = new HashSet<>();
-        final Set<Resource> baseTypes = state.hasSelfByProperty.get(property);
-
-        if (baseTypes != null) {
-            types.addAll(baseTypes);
-            // findParent gets all subclasses, add self.
-            for (final Resource baseType : baseTypes) {
-                if (baseType instanceof IRI) {
-                    types.addAll(findParents(state.subClassOfGraph, (IRI) baseType));
-                }
-            }
-        }
-
-        // make map hasSelfByProperty[]
-        return types;
+        return ontology.restrictions.selfTypes(property);
     }
 
     /**
@@ -527,26 +485,7 @@ public class InferenceEngine {
      *      value for that property, it is implied to belong to the type.
      */
     public Map<IRI, Set<Value>> getHasValueByType(final Resource type) {
-        final Ontology state = ontology;
-        final Map<IRI, Set<Value>> implications = new HashMap<>();
-        if (state.hasValueByType != null) {
-            final Set<Resource> types = new HashSet<>();
-            types.add(type);
-            if (type instanceof IRI) {
-                types.addAll(findParents(state.subClassOfGraph, (IRI) type));
-            }
-            for (final Resource relevantType : types) {
-                if (state.hasValueByType.containsKey(relevantType)) {
-                    for (final Map.Entry<IRI, Value> propertyToValue : state.hasValueByType.get(relevantType).entrySet()) {
-                        if (!implications.containsKey(propertyToValue.getKey())) {
-                            implications.put(propertyToValue.getKey(), new HashSet<>());
-                        }
-                        implications.get(propertyToValue.getKey()).add(propertyToValue.getValue());
-                    }
-                }
-            }
-        }
-        return implications;
+        return ontology.restrictions.valuesForType(type);
     }
 
     /**
@@ -561,26 +500,7 @@ public class InferenceEngine {
      *      type implies.
      */
     public Map<Resource, Set<Value>> getHasValueByProperty(final IRI property) {
-        final Ontology state = ontology;
-        final Map<Resource, Set<Value>> implications = new HashMap<>();
-        if (state.hasValueByProperty.containsKey(property)) {
-            for (final Map.Entry<Resource, Value> typeToValue : state.hasValueByProperty.get(property).entrySet()) {
-                final Resource type = typeToValue.getKey();
-                if (!implications.containsKey(type)) {
-                    implications.put(type, new HashSet<>());
-                }
-                implications.get(type).add(typeToValue.getValue());
-                if (type instanceof IRI) {
-                    for (final IRI subtype : findParents(state.subClassOfGraph, (IRI) type)) {
-                        if (!implications.containsKey(subtype)) {
-                            implications.put(subtype, new HashSet<>());
-                        }
-                        implications.get(subtype).add(typeToValue.getValue());
-                    }
-                }
-            }
-        }
-        return implications;
+        return ontology.restrictions.valuesForProperty(property);
     }
 
     /**
@@ -622,51 +542,6 @@ public class InferenceEngine {
     }
 
     /**
-     * Given some schema mapping types to (type, property) pairs that somehow imply the key type,
-     * and given a particular type being queried for, expand the combinations of types and
-     * properties that can imply the query type by including any pairs that could imply subtypes of
-     * the query type (using the subclass graph), and by expanding each property into a set of all
-     * subproperties that imply it (using the subproperty graph). Does not consider subtypes of
-     * potential triggering types.
-     * @param queryType The type whose possible derivations are needed
-     * @param schemaMap Map of schema information such that each key represents a type that can
-     *      somehow be derived from (other type x property) combinations, and the value provides
-     *      those combinations that can be used for the implication.
-     * @return Combinations of types and properties that can directly or indirectly imply the query
-     *      type according to the schema provided and the subclass/superproperty graphs. Any
-     *      individual type/property combination is sufficient. Returns an empty map if either
-     *      parameter is {@code null}.
-     */
-    private Map<Resource, Set<IRI>> getTypePropertyImplyingType(final Ontology state, final Resource queryType, final Map<Resource, Map<Resource, IRI>> schemaMap) {
-        final Map<Resource, Set<IRI>> implications = new HashMap<>();
-        if (schemaMap != null && queryType != null) {
-            // Check for any subtypes which would in turn imply the type being queried for
-            final HashSet<Resource> queryTypes = new HashSet<>();
-            queryTypes.add(queryType);
-            if (queryType instanceof IRI) {
-                queryTypes.addAll(findParents(state.subClassOfGraph, (IRI) queryType));
-            }
-            for (final Resource querySubType : queryTypes) {
-                if (schemaMap.containsKey(querySubType)) {
-                    final Map<Resource, IRI> otherTypeToProperty = schemaMap.get(querySubType);
-                    for (final Resource otherType : otherTypeToProperty.keySet()) {
-                        if (!implications.containsKey(otherType)) {
-                            implications.put(otherType, new HashSet<>());
-                        }
-                        final IRI property = otherTypeToProperty.get(otherType);
-                        if (property != null) {
-                            implications.get(otherType).add(property);
-                            // Also add subproperties that would in turn imply the property
-                            implications.get(otherType).addAll(findParents(state.subPropertyOfGraph, property));
-                        }
-                    }
-                }
-            }
-        }
-        return implications;
-    }
-
-    /**
      * For a given type, return information about any owl:someValuesFrom restriction that could
      * imply an individual's membership in that type: When a property restriction R applies to
      * property p and states "R owl:someValuesFrom T", then whenever the object of a triple belongs
@@ -687,8 +562,7 @@ public class InferenceEngine {
      *      someValuesFrom schema has not been populated.
      */
     public Map<Resource, Set<IRI>> getSomeValuesFromByRestrictionType(final Resource restrictionType) {
-        final Ontology state = ontology;
-        return getTypePropertyImplyingType(state, restrictionType, state.someValuesFromByRestrictionType);
+        return ontology.restrictions.someValuesFrom(restrictionType);
     }
 
     /**
@@ -709,8 +583,7 @@ public class InferenceEngine {
      *      parameter is {@code null} or if the allValuesFrom schema has not been populated.
      */
     public Map<Resource, Set<IRI>> getAllValuesFromByValueType(final Resource valueType) {
-        final Ontology state = ontology;
-        return getTypePropertyImplyingType(state, valueType, state.allValuesFromByValueType);
+        return ontology.restrictions.allValuesFrom(valueType);
     }
 
     /**
