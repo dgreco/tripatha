@@ -59,13 +59,14 @@ def check_trace(response):
 
 
 class Endpoint:
-    def __init__(self, url):
+    def __init__(self, url, timeout=90):
         self.url = url
         self.path = url.path.rstrip("/")
+        self.timeout = timeout
 
     def connect(self):
         cls = http.client.HTTPSConnection if self.url.scheme == "https" else http.client.HTTPConnection
-        return cls(self.url.hostname, self.url.port, timeout=90)
+        return cls(self.url.hostname, self.url.port, timeout=self.timeout)
 
     def query(self, client, text, trace_id=None):
         path = self.path if not trace_id else self.path + "?trace=" + trace_id
@@ -110,7 +111,7 @@ def trial(endpoint, queries, reference, clients, args):
         nonlocal t0
         t0 = time.perf_counter()
 
-    ready = threading.Barrier(clients, action=start, timeout=120)
+    ready = threading.Barrier(clients, action=start, timeout=max(120, getattr(args, "timeout", 90) * 2))
     work = iter(range(args.requests))
     lock = threading.Lock()
 
@@ -170,6 +171,7 @@ def main():
     parser.add_argument("--requests", type=int, default=384, help="Timed requests per level")
     parser.add_argument("--warmup", type=int, default=128, help="Untimed requests per level")
     parser.add_argument("--rate", type=float, default=0, help="Requests/s, zero for closed loop")
+    parser.add_argument("--timeout", type=float, default=90, help="Per-request HTTP socket timeout in seconds")
     parser.add_argument("--trace", action="store_true", help="Subscribe to and validate every trace")
     parser.add_argument("--against", type=Path, help="Compare result signatures with a previous output directory")
     parser.add_argument("--out", type=Path, required=True, help="New directory for results")
@@ -184,10 +186,10 @@ def main():
     url = urlsplit(args.endpoint)
     if not url.hostname or url.scheme not in ("http", "https") or not url.path or url.query or url.fragment:
         parser.error("Provide an endpoint URL including the SPARQL path, without query or fragment")
-    if min(levels) < 1 or args.requests < max(levels) or args.warmup < 0 or not math.isfinite(args.rate) or args.rate < 0:
-        parser.error("Require 1 <= clients <= requests, warmup >= 0 and rate >= 0")
+    if min(levels) < 1 or args.requests < max(levels) or args.warmup < 0 or not math.isfinite(args.rate) or args.rate < 0 or not math.isfinite(args.timeout) or args.timeout <= 0:
+        parser.error("Require 1 <= clients <= requests, warmup >= 0, rate >= 0 and timeout > 0")
     queries = {n: (args.queries / (n + ".rq")).read_bytes() for n in names}
-    endpoint = Endpoint(url)
+    endpoint = Endpoint(url, timeout=args.timeout)
     with closing(endpoint.connect()) as client:
         reference = {n: signature(endpoint.query(client, q)[0]) for n, q in queries.items()}
     if args.against and reference != json.loads((args.against / "reference.json").read_text()):

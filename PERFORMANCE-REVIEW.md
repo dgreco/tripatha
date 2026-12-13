@@ -1,5 +1,67 @@
 # Tripatha performance review
 
+## Phase 8.5 concurrent Accumulo performance
+
+**13 December 2026 · Client `2034bac` + `tripatha.entity-index-servers` toggle · 500M target (`b500m_`) · Eight Accumulo 2.1.6 tablet servers**
+
+**Keep server-side intersection enabled and keep the current query defaults (`join-lookup-threads=16`, `adaptive-lookups=false`); opt in to `adaptive-lookups=true` on endpoints serving ≥16 concurrent lookup-heavy clients.** Over HTTP against the 500M `b500m_` store, server-side entity intersection delivered **12–13× the throughput** of client-side execution at 1–2 clients (`0.37` vs `0.03` req/s at 1 client; `0.78` vs `0.06` req/s at 2 clients) while cutting tablet-server CPU per query by **3.6–3.7×** (`10.8–11.0` vs `39.6–40.1` CPU-s/query) and endpoint CPU by **>10×**. Under higher concurrency, the 8-tserver cluster saturated on tablet-server CPU (13.6–18.6 aggregate cores) and pod memory (all eight pods reached their 2 GiB cgroup limit) while the endpoint JVM stayed largely idle. Enabling `adaptive-lookups=true` avoided the 16–32 client throughput dip (`1.50` vs `1.07` req/s at 32 clients; p99 `21.38` vs `30.01` s), whereas `server-default` remained fastest at 4–8 clients (`5.34` s p95 at 4 clients vs `7.85` s for adaptive).
+
+### Setup and checks
+
+- **Cluster shape:** k3s context `k3s`, namespace `accumulo`, four arm64 Ubuntu 22.04.5 nodes (8 CPUs, ~31 GiB RAM each). Eight tablet servers on StatefulSet revision `accumulo-tserver-b996d7f87` (request `500m` CPU / `2Gi` RAM, limit `2Gi` RAM), each verified with Java 17 iterator JAR SHA-256 `d1c76e3aaead30f54b7ad67fc4f954137dfdf7808f96f17ecd40ee15d965257d`. All 10 `b500m_` tables (194/194 tablets) were verified online before and after every concurrency level with zero pod restarts.
+- **Endpoint host:** Single local Apple M4 Pro host (12 CPUs, 24 GiB RAM, macOS 27.2.1), Oracle GraalVM JDK 25.0.5.1, `tripatha.sparql-1.0.0-SNAPSHOT.jar` with `-Xms2g -Xmx2g -XX:+UseG1GC`, Tomcat `threads.max=200`, `max-connections=8192`, `max-keep-alive-requests=10000`, `tripatha.table-prefix=b500m_`, `text-index=true`, `geo-index=true`, `entity-index=true`, `entity-index-shards=16`, `rebuild-indexes=false`, `inference=false`. Credentials came from the local Accumulo client properties file only.
+- **Queries and validation:** Reused the deterministic Phase 8.4.4 500M query texts (`class-2`, `class-3`, `class-attrs`, `class-3-count`, `star-in`). A 1-client smoke test verified identical sorted-TSV SHA-256 signatures and expected row counts across all five templates (`7,149`, `7,149`, `8,568`, `1`, `159,795`). Because `star-in` returned a 15.5 MB TSV response in 52.3 s (server) / 47.7 s (client) at 1 client, it was excluded from the 1–32 client HTTP mix. The concurrent mix cycled `class-2,class-3,class-attrs,class-3-count` using `bench-http.py` (`--warmup 8 --requests 32`, `--timeout 300` for server runs; `--warmup 4 --requests 16`, `--timeout 600` for client runs), validating exact result signatures against `server-default` at every level.
+- **Code changes for testing:** Exposed `tripatha.entity-index-servers` (default `true`) in `RyaProperties` / `RyaStoreConfiguration` so server and client runs differed only in that flag, and added `--timeout` (default `90` s) to `tripatha.loader/bench-http.py`. No query defaults changed.
+- **Telemetry and limitations:** Endpoint CPU (`ps cputime`), RSS, and G1GC pauses (`-Xlog:gc*`), plus exact per-tserver cgroup `cpu.stat` and `memory.current`, were collected per level (covering reference, warmup, and timed queries). Tablet-server JVM GC logs, HDFS DataNode disk I/O, block-cache hit rates, network interface bytes, and open-loop fixed-rate (`--rate`) trials were not collected. Raw CSV/JSON outputs are stored under `tripatha.loader/target/phase8/phase8.5/`.
+
+### Concurrent mixed-workload results
+
+| Variant | Clients | QPS | Wall p50 / p95 / p99 (s) | First-row p50 / p95 (s) | Endpoint CPU (s) / RSS (MiB) / GC (n, ms) | TServer CPU (s) / Avg cores / Mem (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `server-default` | 1 | 0.37 | 1.49 / 16.88 / 21.84 | 0.75 / 2.13 | 10.13 / 895 / 1, 8.1 | 475.2 / 3.81 / 1928–2046 |
+| `server-default` | 2 | 0.78 | 1.91 / 12.00 / 16.78 | 0.73 / 2.20 | 3.28 / 1311 / 2, 25.8 | 486.2 / 6.82 / 1928–2046 |
+| `server-default` | 4 | 1.34 | 2.60 / 5.34 / 8.41 | 0.88 / 2.83 | 2.59 / 1336 / 1, 7.6 | 542.9 / 10.38 / 1932–2046 |
+| `server-default` | 8 | 1.54 | 3.50 / 13.99 / 15.77 | 1.63 / 5.83 | 2.25 / 1457 / 1, 8.7 | 611.8 / 14.45 / 1946–2046 |
+| `server-default` | 16 | 0.93 | 8.84 / 19.51 / 24.51 | 4.03 / 11.14 | 2.06 / 1405 / 2, 19.0 | 642.0 / 9.93 / 2023–2046 |
+| `server-default` | 32 | 1.07 | 17.55 / 22.11 / 30.01 | 10.12 / 17.86 | 2.83 / 1193 / 1, 23.8 | 650.1 / 15.17 / 2046–2046 |
+| `server-adaptive` | 1 | 0.35 | 2.13 / 16.86 / 22.96 | 0.75 / 2.20 | 10.86 / 799 / 1, 9.0 | 475.6 / 3.66 / 2046–2046 |
+| `server-adaptive` | 2 | 0.78 | 2.14 / 10.18 / 17.18 | 0.75 / 2.19 | 4.72 / 1192 / 2, 40.6 | 487.1 / 6.92 / 2046–2046 |
+| `server-adaptive` | 4 | 1.27 | 2.33 / 7.85 / 8.38 | 0.86 / 4.20 | 3.41 / 648 / 1, 6.4 | 536.2 / 9.34 / 2043–2046 |
+| `server-adaptive` | 8 | 1.31 | 4.39 / 13.35 / 14.90 | 1.35 / 7.35 | 2.65 / 508 / 1, 25.9 | 587.0 / 13.60 / 2046–2046 |
+| `server-adaptive` | 16 | 1.34 | 10.73 / 20.80 / 21.64 | 4.21 / 11.67 | 2.38 / 779 / 2, 56.4 | 641.4 / 15.00 / 2044–2046 |
+| `server-adaptive` | 32 | 1.50 | 17.65 / 21.21 / 21.38 | 9.35 / 18.77 | 3.90 / 688 / 1, 47.4 | 646.5 / 12.97 / 2046–2046 |
+| `server-t4` | 1 | 0.37 | 2.11 / 17.20 / 18.27 | 0.75 / 2.16 | 12.11 / 1008 / 1, 23.6 | 473.8 / 3.75 / 2046–2046 |
+| `server-t4` | 2 | 0.76 | 2.14 / 12.08 / 17.03 | 0.75 / 2.17 | 7.03 / 1203 / 2, 36.9 | 481.4 / 6.79 / 2046–2046 |
+| `server-t4` | 4 | 1.13 | 2.44 / 9.84 / 10.63 | 0.98 / 6.53 | 6.27 / 1423 / 1, 13.2 | 530.7 / 8.44 / 2046–2046 |
+| `server-t4` | 8 | 1.47 | 3.48 / 16.49 / 17.57 | 1.71 / 6.73 | 5.76 / 1517 / 1, 15.7 | 597.9 / 16.27 / 2046–2046 |
+| `server-t4` | 16 | 1.58 | 8.41 / 19.51 / 19.53 | 3.34 / 9.69 | 4.94 / 1588 / 2, 34.1 | 637.5 / 18.62 / 2043–2046 |
+| `server-t4` | 32 | 1.06 | 17.40 / 30.02 / 30.10 | 10.91 / 18.25 | 4.67 / 1503 / 1, 21.3 | 650.3 / 15.04 / 2046–2046 |
+| `client-default` | 1 | 0.03 | 14.51 / 291.02 / 291.02 | 0.84 / 13.51 | 58.46 / 1466 / 20, 332.7 | 962.8 / 1.33 / 2046–2046 |
+| `client-default` | 2 | 0.06 | 14.40 / 156.46 / 156.46 | 0.93 / 154.15 | 38.29 / 1554 / 20, 294.2 | 949.9 / 1.85 / 2046–2046 |
+
+Per-template median / max wall latency (s) across concurrency levels:
+
+| Variant | Clients | `class-2` | `class-3` | `class-attrs` | `class-3-count` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `server-default` | 1 | 0.41 / 0.42 | 1.51 / 2.18 | 3.04 / 21.84 | 1.47 / 2.15 |
+| `server-default` | 4 | 0.68 / 0.94 | 2.50 / 3.11 | 4.22 / 8.41 | 2.60 / 3.10 |
+| `server-default` | 8 | 1.34 / 1.74 | 3.50 / 5.74 | 8.55 / 15.77 | 3.28 / 6.02 |
+| `server-default` | 16 | 4.46 / 5.59 | 9.27 / 12.51 | 16.02 / 24.51 | 9.85 / 12.67 |
+| `server-default` | 32 | 11.41 / 14.06 | 17.55 / 19.34 | 20.32 / 30.01 | 16.80 / 19.22 |
+| `server-adaptive` | 8 | 1.01 / 1.53 | 4.39 / 9.22 | 8.47 / 14.90 | 4.26 / 10.55 |
+| `server-adaptive` | 16 | 3.71 / 6.65 | 11.61 / 13.11 | 15.31 / 21.64 | 10.73 / 12.66 |
+| `server-adaptive` | 32 | 10.45 / 13.50 | 16.74 / 18.76 | 20.68 / 21.38 | 17.67 / 18.94 |
+| `server-t4` | 16 | 4.96 / 5.66 | 9.00 / 13.89 | 14.28 / 19.53 | 8.88 / 11.42 |
+| `server-t4` | 32 | 12.21 / 15.07 | 17.57 / 19.08 | 29.73 / 30.10 | 17.39 / 19.00 |
+| `client-default` | 1 | 26.08 / 30.97 | 13.24 / 18.42 | 23.49 / 291.02 | 8.66 / 13.51 |
+| `client-default` | 2 | 16.46 / 21.67 | 13.61 / 21.92 | 9.79 / 156.46 | 9.95 / 154.15 |
+
+### Saturation and operational findings
+
+- **Client-side failure modes:** In the initial 32-request 1-client `client-default` run, a `class-attrs` request hit the 300 s query timeout mid-stream (`QueryInterruptedException`), truncating the TSV response. With a 600 s timeout and 16 timed requests, `client-default` completed 1 and 2 clients with severe tail spikes (`291.0 s` on `class-attrs` at 1 client; `156.5 s` and `154.2 s` at 2 clients) and failed at 4 clients with `BrokenPipeError` when idle keep-alive sockets exceeded Tomcat's 60 s keep-alive timeout while waiting at the warmup barrier for slower workers.
+- **Cluster saturation:** All three server-side variants saturated the eight tablet servers between 8 and 16 clients (~1.3–1.6 req/s aggregate). Total tserver CPU per 44 queries rose 37% from `475 s` (1 client) to `650 s` (32 clients) as scan-thread and cache contention increased.
+- **Lookup thread tuning:** Because `class-attrs` is the only template in the mix that performs post-intersection batch lookups (`14,319` ranges), lowering fixed lookup threads to 4 (`server-t4`) helped at 16 clients (`1.58` vs `0.93` req/s) but still degraded at 32 clients (`1.06` req/s, `class-attrs` p50 `29.73 s`). `adaptive-lookups=true` scaled lookup threads down smoothly as active queries grew, holding `1.50` req/s and `20.68 s` `class-attrs` p50 at 32 clients with half the endpoint RSS (`688` vs `1,193–1,503` MiB). Keep the default off until validated on multi-anchor open-loop traffic, and recommend `--tripatha.adaptive-lookups=true` for high-concurrency Accumulo deployments.
+
 ## Phase 8.4.4 server-side intersection
 
 **13 December 2026 · Client [`f746416`](https://github.com/dgreco/tripatha/commit/f746416fc75ffd8ee7f5aa47117dc31e8ae17ee6) · 500M target · Eight Accumulo 2.1.6 tablet servers**
