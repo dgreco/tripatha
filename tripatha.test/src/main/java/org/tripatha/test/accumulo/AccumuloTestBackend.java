@@ -37,6 +37,11 @@ public final class AccumuloTestBackend implements TestBackend {
         return "accumulo";
     }
 
+    @Override
+    public void stopCluster() {
+        MiniAccumuloSingleton.stop();
+    }
+
     /** A new root client on the shared cluster; the caller closes it. */
     public static AccumuloClient newClient() {
         return Accumulo.newClient().from(MiniAccumuloSingleton.getClientProperties()).build();
