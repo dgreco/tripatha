@@ -16,10 +16,12 @@
 package org.tripatha.rdftriplestore.evaluation;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.List;
 
@@ -33,6 +35,7 @@ import org.eclipse.rdf4j.query.algebra.BinaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
+import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
@@ -45,6 +48,50 @@ import org.junit.jupiter.api.Test;
 /** Which joins and OPTIONALs form an entity chain, and over which driver. */
 public class EntityChainTest {
     private static final String PERSON = "?s a <urn:Person> . ";
+
+    @Test
+    void stagingNeedsMoreThanOneBatchOfSavings() {
+        final EntityChain star = chain("?s <urn:p> <urn:a> ; <urn:q> <urn:b> ; a <urn:C> . OPTIONAL { ?s <urn:name> ?n }");
+        assertNotNull(star);
+        assertTrue(StarPrefetchCost.estimate(star).isEmpty());
+        ((StatementPattern) star.driver()).setCardinality(101);
+        star.patterns().getFirst().setCardinality(200);
+        star.patterns().get(1).setCardinality(1000);
+        final var cost = StarPrefetchCost.estimate(star).orElseThrow();
+        assertEquals(303, cost.together());
+        assertEquals(143, cost.staged());
+        assertFalse(cost.stageFirst(160));
+        assertTrue(cost.stageFirst(159));
+        assertSame(star.links().getFirst(), star.afterFirst().driver());
+        assertEquals(List.of(RDF.TYPE.stringValue(), "urn:name"), predicates(star.afterFirst()));
+        final Slice limited = new Slice(star.links().getLast(), 0, 5);
+        assertSame(limited, star.links().getLast().getParentNode());
+        assertTrue(StarPrefetchCost.estimate(star).isEmpty());
+    }
+
+    @Test
+    void stagingNeedsTwoRequiredChecksAndReliableEstimates() {
+        for (final String where : List.of(
+                "?s <urn:p> <urn:a> ; <urn:q> <urn:b> OPTIONAL { ?s a <urn:C> }",
+                "?s <urn:p> <urn:a> ; <urn:q> ?v ; a <urn:C>",
+                "?s <urn:p> <urn:a> ; <urn:q> <urn:b> ; <urn:r> <urn:c>")) {
+            final EntityChain chain = chain(where);
+            assertNotNull(chain);
+            ((StatementPattern) chain.driver()).setCardinality(100);
+            chain.patterns().getFirst().setCardinality(200);
+            chain.patterns().get(1).setCardinality(1000);
+            assertTrue(StarPrefetchCost.estimate(chain).isEmpty(), where);
+        }
+        final EntityChain star = chain("?s <urn:p> <urn:a> ; <urn:q> <urn:b> ; a <urn:C>");
+        ((StatementPattern) star.driver()).setCardinality(100);
+        star.patterns().get(1).setCardinality(1000);
+        for (final double missing : List.of(1.0, Double.MAX_VALUE, Double.NaN)) {
+            star.patterns().getFirst().setCardinality(missing);
+            assertTrue(StarPrefetchCost.estimate(star).isEmpty());
+        }
+        star.patterns().getFirst().setCardinality(2000);
+        assertFalse(StarPrefetchCost.estimate(star).orElseThrow().stageFirst(2));
+    }
 
     @Test
     public void requiredAttributes() {

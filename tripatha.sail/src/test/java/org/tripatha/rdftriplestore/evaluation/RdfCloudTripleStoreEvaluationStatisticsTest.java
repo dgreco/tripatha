@@ -120,10 +120,13 @@ public class RdfCloudTripleStoreEvaluationStatisticsTest {
         subProperties.statements.add(VF.createStatement(COLLEAGUE_OF, RDFS.SUBPROPERTYOF, KNOWS));
         final DoNotExpandSP uses = new DoNotExpandSP(new Var("s"), new Var("p"), new Var("o"));
 
-        statistics(Map.of(FRIEND_OF, 5.0)).getCardinality(new Join(subProperties, uses));
+        final var stats = statistics(Map.of(FRIEND_OF, 5.0));
+        final var trace = ReadTrace.capture(() -> stats.getCardinality(new Join(subProperties, uses)));
 
         assertEquals(2.0, subProperties.getCardinality());
         assertEquals(5.0 + 1.0, uses.getCardinality());
+        assertTrue(trace.notes().stream().anyMatch(n -> n.kind().equals("estimate")
+                && n.text().contains("= 6 (sum of inference counters)")), trace.notes()::toString);
     }
 
     private static Var constant(final String name, final Value value) {

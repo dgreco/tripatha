@@ -21,6 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
@@ -50,6 +51,8 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.junit.jupiter.api.Test;
 import org.tripatha.api.persist.RdfEvalStatsDAO;
 import org.tripatha.store.StoreRdfConfiguration;
+import org.tripatha.store.trace.StoreTrace;
+import org.tripatha.store.trace.TraceEvent;
 
 /**
  * Which stars {@link SubjectMergeOptimizer} merges, and what it leaves: the list lengths come
@@ -63,6 +66,23 @@ public class SubjectMergeOptimizerTest {
     private static final IRI C = VF.createIRI("urn:C");
     /** The length of {@code ?x <urn:p> o} for each object o. */
     private static final Map<Value, Double> LENGTHS = Map.of(A, 10.0, B, 30.0, C, 1000.0);
+
+    @Test
+    void explainsAcceptedAndRejectedListsAndADisabledMerge() {
+        final List<String> decisions = new ArrayList<>();
+        try (var scope = StoreTrace.start(event -> {
+            if (event instanceof TraceEvent.Note note && note.kind().equals("merge")) {
+                decisions.add(note.text());
+            }
+        })) {
+            optimize(new QueryRoot(new Join(new Join(star(A), star(B)), star(C))), 35);
+            optimize(new QueryRoot(new Join(star(A), star(B))), 0);
+        }
+        assertEquals(2, decisions.size());
+        assertTrue(decisions.getFirst().contains("Merge 2 lists (shortest 10, ratio 35, limit 350"), decisions::toString);
+        assertTrue(decisions.getFirst().contains("<urn:C> = 1000 above limit"), decisions::toString);
+        assertTrue(decisions.getLast().contains("merge ratio disabled"), decisions::toString);
+    }
 
     @Test
     public void listsWithinTheRatioAreMergedAndTheLongOneIsLookedUpAfter() {

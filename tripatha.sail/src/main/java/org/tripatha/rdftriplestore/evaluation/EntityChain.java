@@ -93,6 +93,11 @@ record EntityChain(TupleExpr driver, List<BinaryTupleOperator> links, List<State
         return null;
     }
 
+    /** A required constant lookup binds no new variables, so the remaining keys still follow from the driver. */
+    EntityChain afterFirst() {
+        return new EntityChain(links.getFirst(), links.subList(1, links.size()), patterns.subList(1, patterns.size()));
+    }
+
     /** @return the statement pattern this node adds if it can be a link, else null. */
     private static StatementPattern linkPattern(final TupleExpr node) {
         final TupleExpr right;

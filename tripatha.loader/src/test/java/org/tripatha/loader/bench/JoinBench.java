@@ -35,7 +35,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.IntFunction;
 import java.util.stream.Collectors;
 
@@ -65,7 +64,6 @@ import org.tripatha.store.spi.Store;
 import org.tripatha.store.spi.TableKind;
 import org.tripatha.store.spi.WriterOptions;
 import org.tripatha.store.trace.StoreTrace;
-import org.tripatha.store.trace.TraceEvent;
 import org.tripatha.test.TestBackend;
 import org.tripatha.test.TestBackends;
 
@@ -134,7 +132,7 @@ public final class JoinBench {
         final LoaderOptions dataset = LoaderOptions.parse(datasetArgs("load"), external ? System.getenv() : Map.of());
         final GenConfig gen = dataset.genConfig();
         if (settings.writeQueries != null) {
-            writeQueries(suite(new EntityGenerator(gen)), settings.writeQueries);
+            writeQueries(suite(new EntityGenerator(gen), false), settings.writeQueries);
             return;
         }
         Files.createDirectories(settings.out);
@@ -199,6 +197,10 @@ public final class JoinBench {
                     final SailRepository repo = RyaSailFactory.createRepository(store, conf);
                     repo.init();
                     repos.put(v, repo);
+                }
+                if (settings.explain) {
+                    explain(where, suite, repos);
+                    return;
                 }
                 final List<Result> results = new ArrayList<>();
                 for (final Query q : suite) {
@@ -401,7 +403,7 @@ public final class JoinBench {
     }
 
     /** The suite, with constants picked from the generated data so that every query finds something. */
-    private static List<Query> suite(final EntityGenerator generator) {
+    private static List<Query> suite(final EntityGenerator generator, final boolean estimates) {
         final Constants c = Constants.pick(generator, 200_000);
         final List<Query> q = new ArrayList<>();
         q.add(new Query("lookup", "one subject, every statement: one range",
@@ -481,7 +483,38 @@ public final class JoinBench {
         q.add(new Query("class-value-wide", "class-value with a condition most results pass (?v > 0)",
                 "SELECT ?obs ?v WHERE { ?obs a o:Observation ; o:observedProperty <" + c.topProperty
                         + "> ; o:hasResult ?v FILTER(?v > 0) }"));
+        if (estimates) {
+            final List<String> joins = List.of("star-in", "star-optional", "class-2", "class-3",
+                    "class-value", "class-value-mid", "class-value-wide", "range-double");
+            q.removeIf(query -> !joins.contains(query.name));
+            addProbes(q, c);
+        }
         return withPrefixes(generator, q);
+    }
+
+    /** Independent counts for the inputs to the joins. Reading these adds no work to a traced user query. */
+    private static void addProbes(final List<Query> queries, final Constants c) {
+        final String employer = "?p o:worksFor <" + c.popularEmployer + ">";
+        final String country = "?p o:nationality <" + c.topCountry + ">";
+        final String member = "?p o:memberOf <" + c.popularEmployer + ">";
+        queries.add(probe("employer", employer));
+        queries.add(probe("country", country));
+        queries.add(probe("people", "?p a o:Person"));
+        queries.add(probe("incoming", "?p o:knows <" + c.popularPerson + ">"));
+        queries.add(probe("employer-label", employer + " . ?p rdfs:label ?n"));
+        queries.add(probe("with-email", employer + " . ?p o:email ?e"));
+        queries.add(probe("optional-email", employer + " OPTIONAL { ?p o:email ?e }"));
+        queries.add(probe("member", member));
+        queries.add(probe("member-country", member + " . " + country));
+        queries.add(probe("observations", "?obs a o:Observation"));
+        queries.add(probe("property", "?obs o:observedProperty <" + c.topProperty + ">"));
+        queries.add(probe("results", "?obs o:hasResult ?v"));
+        queries.add(probe("range-mid", "?obs o:hasResult ?v FILTER(?v > 40)"));
+        queries.add(probe("range-wide", "?obs o:hasResult ?v FILTER(?v > 0)"));
+    }
+
+    private static Query probe(final String name, final String pattern) {
+        return new Query(name, "cardinality of " + name, "SELECT * WHERE { " + pattern + " }");
     }
 
     private static List<Query> withPrefixes(final EntityGenerator generator, final List<Query> q) {
@@ -495,11 +528,14 @@ public final class JoinBench {
                 : new Query(x.name, x.purpose, prefixes + x.sparql, run -> prefixes + x.perRun.apply(run))).toList();
     }
 
-    /** The suites {@code --suite} picks: the default one, the selective one (M3), or both. */
+    /** Keep the extra estimate probes out of the timed default and all suites. */
     private List<Query> suites(final EntityGenerator generator) {
+        if (settings.suite.equals("estimates")) {
+            return suite(generator, true);
+        }
         final List<Query> q = new ArrayList<>();
         if (!settings.suite.equals("selective")) {
-            q.addAll(suite(generator));
+            q.addAll(suite(generator, false));
         }
         if (!settings.suite.equals("default")) {
             q.addAll(selective(generator, settings.anchors, settings.anchorRange, settings.sameAnchors));
@@ -796,7 +832,7 @@ public final class JoinBench {
     }
 
     /** What one traced run did in storage. */
-    record Traced(int scans, long ranges, long cells, double storageMs, double wallMs) {
+    record Traced(long scans, long ranges, long cells, double storageMs, double wallMs) {
     }
 
     private static final ThreadMXBean THREADS = ManagementFactory.getThreadMXBean();
@@ -863,6 +899,30 @@ public final class JoinBench {
         return results;
     }
 
+    private void explain(final String backend, final List<Query> suite, final Map<Variant, SailRepository> repos)
+            throws IOException {
+        final Path path = settings.out.resolve(backend + "-" + LocalDateTime.now().format(STAMP) + "-plans.txt");
+        try (var writer = Files.newBufferedWriter(path)) {
+            writer.write("Backend " + backend + ", dataset " + settings.triples + ", suite " + settings.suite + "\n");
+            for (final Query query : suite) {
+                if (!settings.only.isEmpty() && !settings.only.contains(query.name)) {
+                    continue;
+                }
+                for (final var entry : repos.entrySet()) {
+                    final String label = query.name + " [" + entry.getKey().name + "]";
+                    final BenchmarkTrace report = new BenchmarkTrace();
+                    final long rows;
+                    try (StoreTrace.Scope scope = StoreTrace.start(report)) {
+                        rows = execute(entry.getValue(), query.text(0));
+                    }
+                    writer.write("\n## " + label + "\n" + report.render(rows));
+                    out.println(label + " rows=" + rows);
+                }
+            }
+        }
+        out.println("Plans: " + path);
+    }
+
     private long execute(final SailRepository repo, final String sparql) {
         try (RepositoryConnection conn = repo.getConnection()) {
             final TupleQuery tq = conn.prepareTupleQuery(sparql);
@@ -880,32 +940,17 @@ public final class JoinBench {
 
     /** One more run, traced: a traced query runs exactly like an untraced one (QueryTraceIT). */
     private Traced traced(final SailRepository repo, final Query q) {
-        final AtomicLong scans = new AtomicLong();
-        final AtomicLong ranges = new AtomicLong();
-        final AtomicLong cells = new AtomicLong();
-        final double[] storageMs = new double[1];
+        final BenchmarkTrace trace = new BenchmarkTrace();
         // Its own anchors, the same whether or not the profile ran.
         final String text = q.text(settings.warmup + settings.runs);
         final long t0 = System.nanoTime();
-        try (StoreTrace.Scope scope = StoreTrace.start(event -> {
-            if (event instanceof TraceEvent.ScanStart s) {
-                scans.incrementAndGet();
-                ranges.addAndGet(s.rangeCount());
-            } else if (event instanceof TraceEvent.ScanEnd e) {
-                cells.addAndGet(Math.max(0, e.entries()));
-                synchronized (storageMs) {
-                    storageMs[0] += e.ms();
-                }
-            }
-        })) {
+        try (StoreTrace.Scope scope = StoreTrace.start(trace)) {
             execute(repo, text);
         } catch (final Exception e) {
             throw new IllegalStateException(q.name + ": " + e.getMessage(), e);
         }
         final double wall = (System.nanoTime() - t0) / 1e6;
-        synchronized (storageMs) {
-            return new Traced((int) scans.get(), ranges.get(), cells.get(), storageMs[0], wall);
-        }
+        return trace.totals(wall);
     }
 
     // ---- profiling ----
@@ -1133,7 +1178,8 @@ public final class JoinBench {
     record Settings(String triples, int warmup, int runs, int timeoutSeconds, int loadThreads, boolean profile, Path out,
             Path baseline, List<String> only, Map<String, String> conf, List<Variant> variants, boolean entityIndex,
             Path writeQueries, boolean loadOnly, boolean bulk, boolean fixedCost, String prefix, List<String> store,
-            boolean scanRates, int lookups, String entityShards, String suite, int anchors, long anchorRange, boolean sameAnchors) {
+            boolean scanRates, int lookups, String entityShards, String suite, int anchors, long anchorRange, boolean sameAnchors,
+            boolean explain) {
         /** The loader's connection options that name an existing store, instead of a test cluster. */
         static final List<String> STORE_OPTIONS = List.of("--accumulo-properties", "--hbase-properties", "--hbase-site", "--hbase-conf",
                 "--hbase-user", "--rocksdb-path", "--backend");
@@ -1149,11 +1195,12 @@ public final class JoinBench {
                   --warmup 3 --runs 10 runs per query, before and while timing
                   --timeout 120        seconds per query run
                   --profile            record where the CPU time of the timed runs goes (JFR)
+                  --explain            one traced run per query and variant, writing plans and actual row counts instead of timings
                   --entity-index       keep the entity index too (O23): loaded with it, or built on a kept store
                   --entity-shards N    its shards (the loader's default by size otherwise), as the store was loaded
                   --only a,b           run only these queries
                   --suite default      which queries: default, selective (answers that don't grow with the
-                                       store, for comparing two sizes: ARCH.md 20.8) or all
+                                       store, for comparing two sizes: ARCH.md 20.8), all (both), or estimates (join probes)
                   --anchors 100        entities each selective query starts from
                   --anchor-range 10000000  drawn among the dataset's first N entities (capped at its size): the
                                        same N and --anchors draw the same anchors at every size that holds N
@@ -1189,6 +1236,7 @@ public final class JoinBench {
             int timeout = 120;
             int loadThreads = 8;
             boolean profile = false;
+            boolean explain = false;
             boolean entityIndex = false;
             boolean loadOnly = false;
             boolean bulk = false;
@@ -1210,6 +1258,10 @@ public final class JoinBench {
             final List<Variant> variants = new ArrayList<>();
             for (int i = 0; i < args.length; i++) {
                 final String a = args[i];
+                if (a.equals("--explain")) {
+                    explain = true;
+                    continue;
+                }
                 if (a.equals("--profile")) {
                     profile = true;
                     continue;
@@ -1264,8 +1316,8 @@ public final class JoinBench {
                     case "--table-prefix" -> prefix = v;
                     case "--entity-shards" -> entityShards = v;
                     case "--suite" -> {
-                        if (!List.of("default", "selective", "all").contains(v)) {
-                            throw new IllegalArgumentException("--suite takes default, selective or all (got '" + v + "')");
+                        if (!List.of("default", "selective", "all", "estimates").contains(v)) {
+                            throw new IllegalArgumentException("--suite takes default, selective, all or estimates (got '" + v + "')");
                         }
                         suite = v;
                     }
@@ -1283,6 +1335,9 @@ public final class JoinBench {
             if (variants.isEmpty()) {
                 variants.add(new Variant("default", Map.of()));
             }
+            if (explain && (profile || fixedCost || scanRates || loadOnly || writeQueries != null || baseline != null)) {
+                throw new IllegalArgumentException("--explain is a separate mode from timing, loading only or exporting queries");
+            }
             if (!store.isEmpty() && bulk) {
                 throw new IllegalArgumentException("--bulk loads a test cluster: an existing store is never loaded here");
             }
@@ -1292,7 +1347,7 @@ public final class JoinBench {
             }
             return new Settings(triples, warmup, runs, timeout, loadThreads, profile, out, baseline, only, conf, List.copyOf(variants),
                     entityIndex, writeQueries, loadOnly, bulk, fixedCost, prefix, List.copyOf(store), scanRates, lookups, entityShards,
-                    suite, anchors, anchorRange, sameAnchors);
+                    suite, anchors, anchorRange, sameAnchors, explain);
         }
 
         private static Variant variant(final String v) {

@@ -236,6 +236,8 @@ public class ValueRangeIT extends RyaSailITBase {
         final Read withHistogram = read(enabled, query);
         final Read markersOnly = read(disabled, query);
         assertTrue(withHistogram.counted, withHistogram.plan);
+        assertTrue(withHistogram.range.contains("cached predicate fits"), withHistogram.range);
+        assertTrue(markersOnly.range.contains("histogram disabled"), markersOnly.range);
         assertEquals(markersOnly.scans, withHistogram.scans, "checking the cached count must not add a scan");
         assertEquals(markersOnly.cells, withHistogram.cells, "the histogram cannot beat the whole predicate count");
         assertEquals(10, withHistogram.rows.size());
@@ -251,6 +253,7 @@ public class ValueRangeIT extends RyaSailITBase {
         final Read hist = read(repository(false, true, false, 5, true), star);
         assertFalse(hist.counted, "above cap: histogram skips the count scan\n" + hist.plan);
         assertTrue(hist.plan.contains("(histogram)"), hist.plan);
+        assertTrue(hist.range.contains("above cap 5, skip range count"), hist.range);
         assertEquals("ValueRangePattern", driver(hist.plan), hist.plan);
         assertEquals(rows(repository(false, false, false), star), rows(repository(false, true, false, 5, true), star));
 
@@ -362,7 +365,7 @@ public class ValueRangeIT extends RyaSailITBase {
 
     // ------------------------------------------------------------------ helpers
 
-    private record Read(boolean narrowed, boolean counted, int scans, long cells, String plan, List<String> rows) {
+    private record Read(boolean narrowed, boolean counted, int scans, long cells, String plan, List<String> rows, String range) {
     }
 
     /** The first pattern of the plan, which drives its joins. */
@@ -380,7 +383,8 @@ public class ValueRangeIT extends RyaSailITBase {
     private static Read read(final SailRepository repo, final String query) {
         final var trace = ReadTrace.capture(() -> rows(repo, query));
         return new Read(trace.hasScan("value ranges: only"), trace.hasScan("value ranges: count"),
-                trace.scans().size(), trace.cells(), trace.plan(), trace.rows());
+                trace.scans().size(), trace.cells(), trace.plan(), trace.rows(),
+                trace.notes().stream().filter(n -> n.kind().equals("range")).map(n -> n.text()).findFirst().orElse(""));
     }
 
     private SailRepository repository(final boolean labelled, final boolean valueRanges, final boolean inference) {

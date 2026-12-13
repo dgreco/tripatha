@@ -50,6 +50,7 @@ import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 import org.tripatha.api.RdfCloudTripleStoreConfiguration;
 import org.tripatha.api.domain.RyaValueRange;
 import org.tripatha.store.DatatypeMarkers;
+import org.tripatha.store.trace.StoreTrace;
 
 /**
  * Replaces a pattern {@code ?s p ?o} whose object a filter compares with constants by a
@@ -178,22 +179,34 @@ public final class ValueRangeOptimizer implements QueryOptimizer {
         final long cap = join == null ? 0 : countCap(join, sp, ceiling);
         // A histogram only changes the plan above the cap. O27 can already have the
         // entire predicate's count. Never read a counter just to make this decision.
-        final boolean histogram = join != null && conf.isValueRangeHistograms() && !stats.predicateFits(predicate, cap);
-        return reads.metadata(predicate, histogram).flatMap(data -> {
+        final boolean enabled = join != null && conf.isValueRangeHistograms();
+        final boolean histogram = enabled && !stats.predicateFits(predicate, cap);
+        final var metadata = reads.metadata(predicate, histogram);
+        if (metadata.isEmpty()) {
+            StoreTrace.planningNote("range", () -> PlannerTrace.pattern(sp) + " skipped, no datatype metadata");
+        }
+        return metadata.flatMap(data -> {
             final List<RyaValueRange> ranges = bounds.ranges(data.datatypes());
             if (ranges == null) {
+                StoreTrace.planningNote("range", () -> PlannerTrace.pattern(sp) + " skipped, unsupported value bounds");
                 return Optional.empty();
             }
             if (join == null || ranges.isEmpty()) {
+                StoreTrace.planningNote("range", () -> PlannerTrace.pattern(sp) + " uncounted, "
+                        + (ranges.isEmpty() ? "empty range" : ceiling <= 0 ? "count disabled"
+                        : stats == null ? "no store counters" : "no join to order"));
                 return Optional.of(new Plan(ranges, new RangeEstimate.Uncounted(ceiling)));
             }
-            if (histogram && data.histogram() != null) {
-                final double cells = bounds.estimate(data.datatypes(), data.histogram());
-                if (cells > cap) {
-                    return Optional.of(new Plan(ranges, new RangeEstimate.Histogram(cells, cap)));
-                }
+            final double cells = histogram && data.histogram() != null
+                    ? bounds.estimate(data.datatypes(), data.histogram()) : Double.NaN;
+            if (cells > cap) {
+                StoreTrace.planningNote("range", () -> PlannerTrace.pattern(sp) + " histogram " + PlannerTrace.number(cells)
+                        + " above cap " + cap + ", skip range count");
+                return Optional.of(new Plan(ranges, new RangeEstimate.Histogram(cells, cap)));
             }
-            return Optional.of(new Plan(ranges, new RangeEstimate.Counted(reads.count(predicate, ranges, cap), cap)));
+            final long count = reads.count(predicate, ranges, cap);
+            PlannerTrace.counted(sp, count, cap, enabled, histogram, cells);
+            return Optional.of(new Plan(ranges, new RangeEstimate.Counted(count, cap)));
         });
     }
 

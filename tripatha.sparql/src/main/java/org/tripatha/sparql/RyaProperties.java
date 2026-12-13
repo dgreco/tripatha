@@ -46,6 +46,7 @@ import org.tripatha.store.visibility.VisibilityExpression;
  *        scan; 1 turns batching off.
  * @param entityPrefetch whether the attributes a query reads for a batch of entities (its joins
  *        and OPTIONALs on them) are fetched together in one batch scan.
+ * @param costBasedPrefetch whether to check a selective required pattern before prefetching a star's other attributes
  * @param joinMergeRatio how much longer than a star's shortest constant pattern another may be
  *        and still be merged with it (read in subject order and intersected) instead of looked
  *        up per row; 0 turns merge joins off, unset takes the backend's own figure.
@@ -86,6 +87,7 @@ public record RyaProperties(
         @DefaultValue("true") boolean stats,
         @DefaultValue("1000") int joinBatchSize,
         @DefaultValue("true") boolean entityPrefetch,
+        @DefaultValue("false") boolean costBasedPrefetch,
         Double joinMergeRatio,
         Integer joinMergeSlices,
         Long joinMergeSingle,

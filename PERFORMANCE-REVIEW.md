@@ -1,5 +1,111 @@
 # Tripatha performance review
 
+## Phase 8.3 cost-based prefetch
+
+**13 December 2026 · Phase 8.2 working tree · Java 25 · 10M generated triples on RocksDB**
+
+The [new prefetch policy](ARCH.md#2029-checking-a-required-pattern-before-prefetch-o38) is opt-in. The existing merge rule gets the first choice. If a star still needs separate lookups, the planner can check one required condition before fetching the remaining attributes. The [benchmark commands](tripatha.loader/README.md#comparing-prefetch-strategies) compare the four strategies on the same store.
+
+### Results
+
+Two passes each alternated four variants for five warm-ups and 18 timed executions per query and variant. The second pass reversed variant order. Each pair below gives the two medians in milliseconds. Storage totals come from a separate traced execution.
+
+| Query | Existing default | Cost-based prefetch | Merge ratio 35 | Entity prefetch off |
+| --- | ---: | ---: | ---: | ---: |
+| `class-3` | 8.86 / 8.68 | 7.65 / 7.14 | 7.08 / 6.68 | 7.47 / 7.11 |
+| `class-attrs` | 13.57 / 13.34 | 9.07 / 8.64 | 8.50 / 8.36 | 9.50 / 9.19 |
+| `class-3-count` | 10.81 / 10.91 | 9.27 / 9.92 | 7.44 / 7.08 | 8.85 / 10.05 |
+| `class-2` | 6.72 / 6.49 | 6.67 / 6.66 | 6.36 / 6.08 | 7.00 / 6.42 |
+| `star-in` | 33.20 / 32.48 | 33.11 / 32.35 | 33.07 / 31.30 | 40.13 / 38.30 |
+| `star-optional` | 10.43 / 9.66 | 10.04 / 9.60 | 10.11 / 9.83 | 25.98 / 25.80 |
+
+| Query | Result rows | Scans, default → cost-based | Ranges, default → cost-based | Cells, default → cost-based |
+| --- | ---: | ---: | ---: | ---: |
+| `class-3` | 312 | 18 → 15 | 5,068 → 2,848 | 5,379 → 3,159 |
+| `class-attrs` | 361 | 21 → 15 | 10,134 → 3,474 | 10,690 → 3,806 |
+| `class-3-count` | 1 | 18 → 15 | 5,068 → 2,848 | 5,379 → 3,159 |
+
+The country check was expected to retain 345 employees and retained 312. The estimate for `class-attrs` fell from 10,128 to 3,567 lookup keys. The first batched join checks nationality. The remaining chain prefetches type, labels and optional birth dates together, saving 6,660 ranges. With entity prefetch disabled entirely, that query needed 379 scans. For `class-3` there is only one lookup left, so both lookups use batched joins.
+
+Raising the merge ratio to 35 was the fastest local option for all three affected queries. It read 50,657 cells for `class-attrs` and 50,010 for each of the other two. Choosing this globally would also change `class-2`, which has no later attributes to defer. The new policy leaves that query and the existing merge cutoff alone.
+
+### Scope and checks
+
+Across the 29 default and eight selective templates, the opt-in policy changed storage work for just the three queries above. All 37 retained their row counts, planning scan counts and planning entries. Additional traces confirmed that a 20,000-row batch kept the original chain, an existing two-list merge took precedence, and a sliced single driver could still use the check.
+
+A separate comparison matched projected column order, row counts and sorted row digests, including duplicates, against the pre-change build. It covered all 29 default queries with the setting off and on, plus each of the three affected queries with a sliced driver, two-row windows, a higher merge ratio and disabled entity prefetch. All 70 cases matched with tracing off and on.
+
+The standalone Spring Boot endpoint returned identical result digests for `class-2`, `class-3`, `class-attrs`, `class-3-count`, `star-optional` and `class-large` before and after enabling `tripatha.cost-based-prefetch`. The server-sent events reported the split for the three affected queries, including the join prepared under `COUNT`. The scan and cell totals matched the in-process runs.
+
+The RocksDB build for standalone, loader and their dependencies passed 817 tests and skipped 24. The local Accumulo and HBase clusters each passed 19 targeted tests covering prefetch, merge selection, planning reads and query tracing. Rebuilding with `bench.sh --build` reproduced the same six benchmark plans and storage counts.
+
+Keep the setting off by default. The cost estimate assumes independent membership within a class. A correlated population can pass the first check more often than expected, making the extra batch unnecessary. A distributed trial should include both high and low overlap, request concurrency, cold and warm caches, and the backend's normal merge ratio.
+
+## Phase 8 optimizer diagnostics and cardinality estimates
+
+**13 December 2026 · baseline `ed22cae` · Java 25 · RocksDB · 10M generated triples**
+
+Keep the current defaults. The largest error was in a subproperty inference estimate. For constant stars, exact input counts still left a choice between reading a long list and doing many point lookups. The [explanation commands](tripatha.loader/README.md#explaining-join-plans) reproduce these measurements. The distributed cluster was outside this local run.
+
+### Comparing the same quantities
+
+The 22 queries in `--suite estimates` include independent SELECTs for the inputs to each join. A counter describes a pattern before other variables are bound. A range estimate describes candidate cells before the final filter. The planner's join cost uses the larger input, so it cannot predict the overlap of two lists.
+
+| Input | Planner estimate | Matching rows from independent SELECT |
+| --- | ---: | ---: |
+| `employer` | 2,532 | 2,532 |
+| `country` | 47,218 | 47,218 |
+| `people` | 347,303 | 347,303 |
+| `incoming` | 8,795 | 8,795 |
+| `observations` | 240,441 | 240,441 |
+| `property` | 56,173 | 56,173 |
+| `results` | 240,441 | 240,441 |
+| `member`, explicit only | 1 | 0 |
+| `member`, inference enabled | 242,875 | 2,532 |
+
+**Inference.** The ontology makes `worksFor` a subproperty of `memberOf`. For one bound employer, the inferred pattern sums the entire `worksFor` predicate (242,874) and one for the missing `memberOf` counter, overestimating by 95.9×. The explicit employer counter already gives 2,532.
+
+An experimental build outside the repository summed predicate-object counters for the bound employer with the same missing-counter rule. This reduced the estimate to 2,533. The inferred country join still started with the two fixed ontology statements and returned 312 people in 17 scans and 2,847 entries, including five planning scans and three planning entries. The improved estimate left the join order and storage work unchanged, so the experimental rule remains out of production. Look for an inference query whose order actually changes before revisiting it.
+
+**Correlation.** Only 312 of 2,532 employees matched the country (12.3%). Assuming independence within Person would predict 344 from 2,532 × 47,218 / 347,303. Adding Person in `class-3` retains all 312. The global Person count says little about the cost of checking it before the country eliminates 2,220 employees.
+
+**OPTIONAL.** Requiring email returned 1,500 rows. Making email optional preserved all 2,532 employees. Joining the labels alone produced 3,005 rows, exactly the output size of `star-optional` with both optional attributes. Multiple labels explain the extra rows. The global email counter of 208,600 cannot estimate the number of matches among these employees.
+
+### Join choices
+
+On a disposable copy of the same store, each timing comparison alternated variants after three warm-ups and took the median of nine runs. Each variant had a separate traced execution for storage totals. Times are local observations.
+
+| Query | Default p50 | Merge ratio 35 | Entity prefetch off | Scans, default → prefetch off |
+| --- | ---: | ---: | ---: | ---: |
+| `class-2` | 6.69 ms | 7.39 ms | 6.85 ms | 12 → 12 |
+| `class-3` | 9.97 ms | 6.85 ms | 7.21 ms | 18 → 15 |
+| `star-in` | 34.69 ms | 36.60 ms | 38.88 ms | 42 → 52 |
+| `star-optional` | 11.16 ms | 10.87 ms | 32.62 ms | 19 → 6,022 |
+
+RocksDB's merge ratio of 8 admits up to 20,256 entries here. It rejects the country list. `class-2` then batches one lookup and `class-3` prefetches two. At ratio 35 the cutoff is 88,620. Both queries merge employer and country, leaving Person for the 312 survivors in `class-3`. Its range count falls from 5,068 to 323 while entries read rise from 5,379 to 50,010. For `class-2`, the same merge reads 49,697 entries instead of 2,846. A second comparison produced a small change in the opposite direction for `class-2`. Neither result justifies raising the global ratio.
+
+The benchmark previously counted individual trace events, which stop at 1,000. For `star-optional` without prefetch this missed 5,022 scans. The updated benchmark reads the summary for all 6,022 scans, 8,547 ranges and 10,067 cells. Recheck older runs at the detail limit before relying on their storage totals.
+
+### Range selection
+
+All three joins have a cap of 56,173 from the observed property. The filtered inputs come from `range-double`, `range-mid` and `range-wide`. The final joined rows add the property and class restrictions.
+
+| Filter | Estimate used in join | Filtered input rows | Joined rows | Planning entries, default / histogram off | p50 ms, default / histogram off / count disabled |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `?v > 60` | 924 counted | 922 | 218 | 1,232 / 928 | 9.02 / 8.21 / 7.68 |
+| `?v > 40` | 21,975 counted | 21,951 | 5,233 | 22,283 / 21,979 | 92.18 / 91.98 / 83.76 |
+| `?v > 0` | 218,566 histogram | 218,548 | 51,116 | 308 / 56,177 | 139.97 / 157.02 / 734.54 |
+
+The histogram adds 304 entries for the two narrower ranges, which still need a count. On the wide range it avoids a capped count and saves 55,869 planning entries net. With counting disabled, the 10% heuristic gives 24,044.1 for every range, chooses the wide range as driver and raises the range count from 56,185 to 437,101. Retain the histogram path. Any cheaper selection rule needs to preserve this wide-range decision.
+
+### Verification
+
+Against the baseline, the revised build matched rows, scans, ranges and cells on 11 queries with two warm-ups and five timed repetitions. They covered `lookup`, `star-in`, `star-optional`, `chain-limit`, `prefix`, `class-2`, `class-3` and all four `class-value` queries. Only storage work was compared across builds.
+
+A separate check compared the baseline, the revised build and the revised build with tracing. All 29 default SELECTs and 15 additional cases matched on projected column order, row count and SHA-256 of sorted row hashes, preserving duplicates and ignoring row order. The extra cases covered the inferred equivalent of `class-2`, the four star queries under both join variants, and the three numeric filters under both range variants.
+
+The RocksDB Maven build for standalone and loader with their dependencies passed 813 tests and skipped 24. The local Accumulo and HBase clusters each passed 63 targeted tests covering tracing, inference, planning reads, join strategies, range estimation and the HTTP event stream. The benchmark script also reproduced the explicit and inferred counts after rebuilding the modules.
+
 ## Phase 7 regression checks
 
 **13 December 2026 · baseline `8cf352f` · Java 25 · RocksDB**

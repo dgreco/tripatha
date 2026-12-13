@@ -34,6 +34,24 @@ import org.tripatha.store.spi.KeyRange;
 public class TraceTest {
 
     @Test
+    void planningNotesAreLazyAndHaveTheirOwnLimit() {
+        final List<TraceEvent> events = new ArrayList<>();
+        final int[] computed = {0};
+        StoreTrace.planningNote("estimate", () -> Integer.toString(++computed[0]));
+        try (var scope = StoreTrace.start(events::add)) {
+            for (int i = 0; i < Trace.MAX_PLANNING_NOTES + 10; i++) {
+                StoreTrace.planningNote("estimate", () -> Integer.toString(++computed[0]));
+            }
+            StoreTrace.note("query", () -> "unaffected");
+        }
+        assertEquals(Trace.MAX_PLANNING_NOTES, computed[0]);
+        assertEquals(Trace.MAX_PLANNING_NOTES + 3, events.size());
+        assertEquals("planning", ((TraceEvent.Note) events.get(Trace.MAX_PLANNING_NOTES)).kind());
+        assertEquals("unaffected", ((TraceEvent.Note) events.get(Trace.MAX_PLANNING_NOTES + 1)).text());
+        assertEquals(0, ((TraceEvent.Summary) events.getLast()).omitted());
+    }
+
+    @Test
     public void bytesShowSeparatorsAndKeepText() {
         final byte[] row = {'a', 0, 'b', 1, 5, (byte) 0xff};
         assertEquals("a⟨00⟩b⟨01⟩⟨05⟩⟨ff⟩", TraceText.bytes(row));

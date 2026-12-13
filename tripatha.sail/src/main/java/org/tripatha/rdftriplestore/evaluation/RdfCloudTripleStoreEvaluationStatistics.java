@@ -35,6 +35,7 @@ import org.tripatha.api.persist.RdfEvalStatsDAO.CounterRead;
 import org.tripatha.rdftriplestore.inference.DoNotExpandSP;
 import org.tripatha.rdftriplestore.evaluation.index.IndexedStatementPattern;
 import org.tripatha.rdftriplestore.utils.FixedStatementPattern;
+import org.tripatha.store.trace.StoreTrace;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Statement;
@@ -114,7 +115,7 @@ public class RdfCloudTripleStoreEvaluationStatistics<C extends RdfCloudTripleSto
         }
     }
 
-    /** The counter a pattern's estimate reads, or null when it reads none (as {@code plainCardinality} decides). */
+    /** The counter a pattern's estimate reads, or null when it reads none. */
     CounterRead counterRead(final StatementPattern sp) {
         if (sp instanceof FixedStatementPattern) {
             return null;
@@ -167,13 +168,13 @@ public class RdfCloudTripleStoreEvaluationStatistics<C extends RdfCloudTripleSto
         }
 
 
-        @Override
-        protected double getCardinality(final StatementPattern sp) {
-            final double plain = plainCardinality(sp);
-            if (sp instanceof ValueRangePattern ranged) {
-                return ranged.estimate(plain);
+        private double estimated(final StatementPattern sp, final double plain, final String source) {
+            final double result = sp instanceof ValueRangePattern ranged ? ranged.estimate(plain)
+                    : sp instanceof IndexedStatementPattern ? Math.max(1, plain * IndexedStatementPattern.SELECTIVITY) : plain;
+            if (StoreTrace.isActive()) {
+                PlannerTrace.estimate(sp, plain, result, source);
             }
-            return sp instanceof IndexedStatementPattern ? Math.max(1, plain * IndexedStatementPattern.SELECTIVITY) : plain;
+            return result;
         }
 
         /**
@@ -185,13 +186,14 @@ public class RdfCloudTripleStoreEvaluationStatistics<C extends RdfCloudTripleSto
             return TRIPLE_REF_CARDINALITY;
         }
 
-        private double plainCardinality(final StatementPattern sp) {
+        @Override
+        protected double getCardinality(final StatementPattern sp) {
             final PatternConstants constants = PatternConstants.from(sp, this::getConstantValue);
             if (constants == null) {
-                return 0;
+                return estimated(sp, 0, "invalid constants");
             }
             if (statistics.pushEmptyRdfTypeDown && constants.unboundType()) {
-                return Double.MAX_VALUE;
+                return estimated(sp, Double.MAX_VALUE, "defer unbound type");
             }
             if (sp instanceof FixedStatementPattern fixed) {
                 final Var subject = fixed.getSubjectVar();
@@ -201,16 +203,21 @@ public class RdfCloudTripleStoreEvaluationStatistics<C extends RdfCloudTripleSto
                     }
                     fspMap.put(subject, fixed.statements);
                 }
-                return fixed.statements.size();
+                return estimated(sp, fixed.statements.size(), "fixed statements");
             }
             if (fspMap != null && sp instanceof DoNotExpandSP) {
                 final Double inferred = inferredCardinality(sp, constants.context());
                 if (inferred != null) {
-                    return inferred;
+                    return estimated(sp, inferred, "sum of inference counters");
                 }
             }
             final CounterRead read = constants.counter(statistics.useCompositeCardinalities);
-            return read == null ? Double.MAX_VALUE - 1 : Math.min(Double.MAX_VALUE - 1, estimate(read));
+            if (read == null) {
+                return estimated(sp, Double.MAX_VALUE - 1, "no applicable counter");
+            }
+            final double count = statistics.cardinality(read);
+            return estimated(sp, Math.min(Double.MAX_VALUE - 1, estimate(count)),
+                    count >= 0 ? read.card().name() : "missing counter, assume one");
         }
 
         /** Inference can bind a variable to the subjects of a preceding fixed pattern. */
@@ -234,14 +241,13 @@ public class RdfCloudTripleStoreEvaluationStatistics<C extends RdfCloudTripleSto
         private double sum(final Collection<Statement> statements, final CARDINALITY_OF card, final Resource context) {
             double total = 0;
             for (final Statement statement : statements) {
-                total += estimate(new CounterRead(card, List.of(statement.getSubject()), context));
+                total += estimate(statistics.cardinality(new CounterRead(card, List.of(statement.getSubject()), context)));
             }
             return total;
         }
 
-        private double estimate(final CounterRead read) {
+        private static double estimate(final double count) {
             // A missing counter can be an omitted one, including in an inference sum.
-            final double count = statistics.cardinality(read);
             return count >= 0 ? count : 1;
         }
 

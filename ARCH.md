@@ -800,7 +800,7 @@ The two-value counters (`sp`, `po`, `so`) are used because `query.usecompositeca
 
 More rules:
 - **Indexed patterns:** an `IndexedStatementPattern` ([section 15](#15-text-and-geo-search)) gets its plain estimate times 0.001 (`SELECTIVITY`), but at least 1.
-- **Value ranges:** a `ValueRangePattern` ([section 12.9](#129-comparisons-as-value-ranges)) in a join is estimated at the number of cells its ranges hold, counted up to the estimate of the shortest other pattern of the join, and at most `query.valueranges.count` (1,000,000). A range that reaches the cap gets the larger of the cap and its plain estimate. A pattern that isn't counted (on its own, or with the cap at 0) gets a tenth of its plain estimate. 1 when no value can match.
+- **Value ranges**. A `ValueRangePattern` ([section 12.9](#129-comparisons-as-value-ranges)) in a join uses the shortest other pattern's estimate, capped at `query.valueranges.count` (1,000,000), as its counting budget. An available histogram estimate above that cap replaces the count. Otherwise the planner counts cells up to the cap. A count that reaches the cap gives only a lower bound, so the estimate becomes the larger of the cap and the plain estimate. With no join to order or counting disabled the estimate is a tenth of the plain estimate, with a minimum of one. Empty ranges also get one.
 - **Filters:** a `Filter` node is estimated at a tenth of its argument.
 - **Joins:** a `Join` is estimated at the larger of its two sides.
 
@@ -1244,6 +1244,12 @@ LeftJoin                    OPTIONAL { ?s ex:email ?e }     link
    - **Closing:** closing the step waits for a fetch still running, so none outlives the query.
 
 It is on by default: `query.join.entityprefetch`, or `tripatha.entity-prefetch` on the endpoint. Joins in a chain show `algorithm: RyaEntityPrefetch` in the plan, and the trace reason is `entity prefetch: N lookups for M rows fetched together`.
+
+**Optional cost check (O38).** After merge selection, `StarPrefetchCost` considers a chain beginning with a constant star driver, a second required constant predicate and object on the same subject, and a required class on that subject. A sliced single list also qualifies as a driver. It needs cached composite cardinalities above one for all three patterns. An absent estimate, a missing counter, a multi-list merge, or an enclosing `LIMIT` leaves the chain unchanged.
+
+For driver length D, first lookup list length F, class size C and L links, fetching together asks for about D × L keys. Checking the first link before prefetching predicts D + ceil(D × min(1, F / C)) × (L − 1) keys. This assumes independent membership within the class. The estimates use the counts already on the plan. The split must save more than `query.join.batchsize` keys to justify another batch. The trace records both costs and the decision.
+
+When the check wins, `BatchedJoinStep` evaluates the first required lookup. One remaining required pattern uses a second batched join. A longer tail keeps `EntityPrefetchStep`, including its OPTIONALs and window limits. The first lookup binds no new variables. The original order and join semantics stay intact even if correlation makes the estimate inaccurate. See [section 20.2.9](#2029-checking-a-required-pattern-before-prefetch-o38).
 
 **Limits.** Patterns rewritten by inference (subPropertyOf, inverseOf, symmetric and so on) are not single statement patterns any more, so they end the chain. Lookups are shared only within a window: an entity met in two windows is fetched twice.
 
@@ -1829,6 +1835,7 @@ A trace answers *what does this query do in the store?* while it runs. It covers
   - Without a trace, a read costs one thread-local lookup.
 - **Reasons come from the call sites.** Code that is about to scan opens `StoreTrace.reason(() -> "…")` around creating the scanner. Reasons nest, so a scan can read `batched join: 5 right-hand lookups fetched together › batched lookup of 5 patterns on SPO`. Reasons are recorded by: the query engine (lookups, batched lookups), the statistics reader, graph sizes, the index searcher, the DAO (deletes, graph drops, graph list, size, namespaces), the batched join, inference (transitive closures, `owl:sameAs`), and query planning.
 - **Plans.** `RdfCloudTripleStoreConnection.evaluateInternal` reports the tree as parsed and as optimized. When traced, it prepares the optimized tree exactly as `evaluate` would and then reports it, so the plan shows which joins became `RyaBatchedJoin`. Tracing doesn't turn on RDF4J's own result-size or time tracking, which would turn batched joins off.
+- **Planner decisions** appear as ordinary `note` events. The `estimate` notes show the pattern, its estimate and the source. The `range` notes explain counting and histogram choices. The `merge` notes show eligibility, the shortest list and the cutoff when a ratio applies. The `join` notes explain batching, entity prefetch or fallback to RDF4J. Some joins under a group are prepared lazily and their notes follow the optimized tree. These notes reuse planning data without reading more counters or executing alternatives. A separate limit of 100 planner notes per trace produces one omission notice when exceeded. The scan budget is independent.
 - **Progress of long scans.** A scan's counters live in its iterator: entries, time inside Accumulo calls, the call in progress (if any) and the last key read. A daemon thread (`tripatha-trace-progress`) asks every running trace once a second for a `progress` event. The event lists each scan that has run for at least a second: its entries so far, the time spent, how long the current call has been waiting for the tablet servers, and the last row it read. A long scan therefore shows where it is in the table instead of looking stuck. Progress is only read, never written, by that thread.
 - **One trace per thread.** A trace lives in a `ThreadLocal` from `StoreTrace.start(listener)` until its `Scope` is closed, which reports the `summary`. Scans capture their trace when they are created, so closing one from another thread still reports to the right trace.
 - **Caps.** Up to 1,000 scans and flushes are reported one by one, with at most 10 ranges each. Past that, only the totals grow, and the summary says how many were left out.
@@ -2094,6 +2101,7 @@ Each optimization has a short tag, such as `O26`, by which the code, the commit 
 | 20.2.6 | Planning's counter reads together | O27 | [11.2](#112-how-a-patterns-cardinality-is-estimated) |
 | 20.2.7 | Counted patterns: how many, not which | O26 | [13.8](#138-counted-patterns-a-matchs-number-not-its-statements) |
 | 20.2.8 | One range per subject (built, off) | O21 | [13.4](#134-keeping-the-answers-identical) |
+| 20.2.9 | Checking a required pattern before prefetch (off) | O38 | [13.5](#135-entity-prefetch-a-chain-of-joins-at-once) |
 | **20.3** | **Reading only what the query needs** | | |
 | 20.3.1 | One table per pattern | | [7](#7-storage-layout), [8](#8-from-a-triple-pattern-to-a-range-scan) |
 | 20.3.2 | Statistics for the join order | | [11](#11-statistics-and-join-ordering) |
@@ -2168,7 +2176,8 @@ Each optimization has a short tag, such as `O26`, by which the code, the commit 
 **How the gains were measured:**
 - **The join benchmark** (`tripatha.loader/bench.sh`, `JoinBench`; [tripatha.loader/README.md](tripatha.loader/README.md)):
   - a fixed suite of queries over a generated store of 10M triples, in-process, on any backend: stars, chains, OPTIONALs, `LIMIT`s, value and prefix filters, text and geo searches, class stars, counts;
-  - it reports each query's median latency (p50), its CPU time, and, from the trace, the scans, ranges and cells it reads;
+  - it reports each query's median latency (p50), CPU time and storage work. Scan counts, ranges, cells and storage time come from the complete trace summary. With entity prefetch off on the local 10M store, `star-optional` made 6,022 scans, of which only 1,000 had individual events. Older reports based on these events undercounted long runs.
+  - [`--explain --suite estimates`](tripatha.loader/README.md#explaining-join-plans) records decisions and independently counts the inputs to selected joins. See the [Phase 8 measurements](PERFORMANCE-REVIEW.md#phase-8-optimizer-diagnostics-and-cardinality-estimates).
   - the query names in the entries (`star-in`, `class-large`, `range-date`, …) are its queries;
   - it measures Tripatha's own optimizations only, never other engines.
 - **The test clusters:** the Accumulo and HBase figures come from the in-process test clusters of one development machine (12 cores, 24 GB, an NVMe disk), with one server and no network. A lookup there costs much less than on a real cluster, so the gains that save round trips are larger on a cluster.
@@ -2402,6 +2411,12 @@ SELECT * WHERE { ?s a ex:Person ; ex:name ?n OPTIONAL { ?s ex:email ?e } }
 
 **Still open:** on a cold cache a seek is a block read, and a subject's other statements come in the same block. That is untried (20.8).
 
+#### 20.2.9 Checking a required pattern before prefetch (O38)
+
+**Setting.** `query.join.costbasedprefetch` or `tripatha.cost-based-prefetch` on the endpoint. Both default to false. This requires batching, entity prefetch and store statistics with composite counts. The merge thresholds keep their existing meaning.
+
+**Local measurements (2026-12-13).** On RocksDB with 10M generated triples, 312 of 2,532 employees matched the country. [The cost check](#135-entity-prefetch-a-chain-of-joins-at-once) predicted 345 survivors using the class and country counts. With `class-attrs` it deferred the type, label and optional birth date until the country matched. The number of cells read fell from 10,690 to 3,806, and median latency from 13.57 to 9.07 ms. Reversing variant order gave 13.34 to 8.64 ms. Raising the merge ratio to 35 ran slightly faster at 8.50 and 8.36 ms but read 50,657 cells. These costs depend on the backend, data distribution and network. See the [Phase 8.3 results](PERFORMANCE-REVIEW.md#phase-83-cost-based-prefetch).
+
 ### 20.3 Reading only what the query needs
 
 A filter, an index or a counter can tell, before anything is read, which statements a query could keep. The entries of this section read only those, or nothing at all, and leave the exact decision to the query.
@@ -2579,6 +2594,8 @@ The exact count grows with the class and the counter read doesn't, so at 10^12 t
 
 **Setting:** `query.valueranges.histograms` (on).
 
+**Planning cost on the 10M RocksDB store (2026-12-13).** The [Phase 8 probes](PERFORMANCE-REVIEW.md#range-selection) show when this read pays for itself. For `class-value` the planner read 304 histogram entries and still counted 924 candidate cells. For `class-value-wide` the estimate of 218,566 exceeded the 56,173 cap and saved 55,869 planning entries after the histogram read. The separate filter returned 218,548 rows.
+
 **Planner refactor measurements (2026-12-12).** On RocksDB 10M, Java 25, `JoinBench` alternated defaults and `query.valueranges.histograms=false` for four warm-ups and twelve timed runs per variant. All twelve before/after comparisons had identical row, scan, range and cell counts. Medians in milliseconds follow.
 
 | Query | Default before | Default after | Histograms off after |
@@ -2620,6 +2637,8 @@ Such a star is the shape that grows worst. Each pattern's list of subjects grows
 - `SubjectMergeStep` opens one range per list and advances them together, comparing subjects as unsigned bytes. That is the UTF-8 order the rows are stored in; Java's `String.compareTo` isn't.
 - A subject with n1 statements in one list and n2 in the other gives n1 × n2 rows, as the nested loop does.
 - The merge becomes the chain's driver, so batched joins and entity chains run above it as over any driver.
+
+**Threshold check on the 10M RocksDB store (2026-12-13).** In [the Phase 8 comparison](PERFORMANCE-REVIEW.md#join-choices), `class-3` had a shortest list of 2,532 and a country list of 47,218. Raising the ratio from 8 to 35 admitted that list and cut the range count from 5,068 to 323, while the number of cells read grew from 5,379 to 50,010. Both plans returned the same 312 people. The default stays at 8.
 
 **When it doesn't apply:** without counters, with a dataset or `query.limit`, with the hashed row layout, and for value conditions, whose ranges are sorted by value and then by subject.
 

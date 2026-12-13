@@ -74,9 +74,15 @@ class RyaPropertiesTest {
         assertEquals(0.0, props.joinMergeRatio());
         assertNull(props.joinLookupThreads());
         assertFalse(props.adaptiveLookups());
+        assertFalse(props.costBasedPrefetch());
         assertNull(props.joinMergeSlices());
         assertEquals(Duration.ZERO, props.sparql().queryTimeout());
         assertEquals(Duration.ZERO, props.sparql().maxQueryTimeout());
+    }
+
+    @Test
+    void costBasedPrefetchIsOptIn() {
+        assertTrue(bind(Map.of("tripatha.backend", "hbase", "tripatha.cost-based-prefetch", "true")).costBasedPrefetch());
     }
 
     @Test

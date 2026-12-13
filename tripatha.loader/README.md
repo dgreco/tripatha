@@ -189,6 +189,62 @@ Add `--hold-compactions` to `prepare` on Accumulo or HBase. After the last impor
 
 Accumulo restores the previous ratio or inheritance if the held ratio is unchanged. HBase leaves tables disabled by an administrator alone and refuses to compact them. A hold from a version that did not record ownership needs manual review. Check the original settings before restoring those tables. RocksDB ignores holds.
 
+## Explaining join plans
+
+Use `--explain` to execute each selected query once per variant. It drains the result and writes
+`*-plans.txt` under `--out` (default `tripatha.loader/target/bench`). Each section shows the final
+row count, scan totals, planner decisions and the optimized RDF4J tree. This run uses the first
+set of anchors for selective queries. Use a separate run without `--explain` for timings.
+
+```bash
+# Start with the generated 10M RocksDB benchmark store. Rebuild after changing code.
+tripatha.loader/bench.sh --build --explain --suite estimates
+tripatha.loader/bench.sh --explain --suite estimates --only member,member-country,employer,class-2 \
+  --variant explicit: --variant inferred:query.infer=true
+tripatha.loader/bench.sh --explain --only class-2,class-3,star-optional \
+  --variant default: --variant merge35:query.join.mergeratio=35 --variant noPrefetch:query.join.entityprefetch=false
+tripatha.loader/bench.sh --explain --only class-value,class-value-mid,class-value-wide \
+  --variant default: --variant nohist:query.valueranges.histograms=false --variant uncounted:query.valueranges.count=0
+```
+
+`--suite estimates` adds independent SELECTs to a subset of the default suite. The default,
+selective and all suites keep their usual queries. Compare estimates with the matching input.
+
+| Joined query | Independent probes |
+| --- | --- |
+| `class-2`, `class-3` | `employer`, `country`, `people` |
+| `star-in` | `incoming` |
+| `star-optional` | `employer`, `employer-label`, `with-email`, `optional-email` |
+| `member-country` | `member` for the inferred predicate, `employer` for the explicit subproperty |
+| `class-value`, `class-value-mid`, `class-value-wide` | `observations`, `property`, `results` and the filtered `range-double`, `range-mid`, `range-wide` |
+
+An estimate describes one pattern at planning time. The `rows` count includes all joins, filters
+and duplicates. A range can admit extra cells that the SPARQL filter removes. Planning counts
+cover the detailed scans before the optimized plan. The trace summary supplies full scan and
+entry totals even when individual scans are omitted. Use `--only` on a large cluster because
+the independent probes can return entire classes or predicates.
+
+### Comparing prefetch strategies
+
+The [O38 experiment](../ARCH.md#2029-checking-a-required-pattern-before-prefetch-o38) uses the existing
+merge selection first. When a star still needs lookups, `query.join.costbasedprefetch=true`
+can check a required pattern before reading the rest of the attributes. Run the plans and
+timings separately on the same store. The flag defaults to false.
+
+```bash
+queries=class-2,class-3,class-attrs,class-3-count,star-in,star-optional
+tripatha.loader/bench.sh --build --explain --only "$queries" \
+  --variant default: --variant cost:query.join.costbasedprefetch=true
+tripatha.loader/bench.sh --only "$queries" --warmup 5 --runs 18 \
+  --variant default: --variant cost:query.join.costbasedprefetch=true \
+  --variant merge35:query.join.mergeratio=35 --variant noPrefetch:query.join.entityprefetch=false
+```
+
+In the plan report, `Check first` means the planner expects to save more than one batch of lookups.
+`Prefetch together` means it considered the split and kept the chain intact. A group such as
+`COUNT` can prepare joins lazily, so the join notes can include decisions made after the tree was printed.
+Compare rows, ranges, cells and median latency. A lower range count can still mean more cells read.
+
 ## Measuring on a cluster
 
 The cluster measurements behind [ARCH.md section 20](../ARCH.md#20-speed-and-scale-the-optimizations) (bytes on disk, the load's rates, one client's scan rates, the query suite, maintenance) run the same tools against a store loaded on the cluster. Run `bench.sh` with the loader's connection options and it reads that store instead of a test cluster: it checks that the store holds the benchmark's dataset, and never loads or deletes anything. It needs this repository, JDK 25 and Maven on a machine that reaches the cluster's ZooKeeper and tablet servers, the same access the loader needs.
