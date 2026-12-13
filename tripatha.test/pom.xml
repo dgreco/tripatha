@@ -56,7 +56,7 @@ under the License.
             <artifactId>tripatha.hbase.coprocessor</artifactId>
         </dependency>
         <dependency>
-            <!-- On the test Accumulo cluster's classpath (its servers start with this JVM's), as in lib/ext on real tablet servers. -->
+            <!-- The mini-cluster inherits this JVM's classpath. Production tablet servers load the same iterator JAR. -->
             <groupId>org.tripatha</groupId>
             <artifactId>tripatha.accumulo.iterators</artifactId>
         </dependency>
