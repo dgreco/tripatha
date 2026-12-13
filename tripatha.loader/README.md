@@ -245,6 +245,76 @@ In the plan report, `Check first` means the planner expects to save more than on
 `COUNT` can prepare joins lazily, so the join notes can include decisions made after the tree was printed.
 Compare rows, ranges, cells and median latency. A lower range count can still mean more cells read.
 
+## Automated join regression checks
+
+`--regression` times each strategy, verifies the answers and saves the planner's decisions in
+one run. Start with the generated 10M dataset on RocksDB. The normal local benchmark can load
+or replace its own test tables. Use an existing store's connection options for a checked store
+that should never be loaded by this command.
+
+```bash
+tripatha.loader/bench.sh --build --regression --warmup 4 --runs 12 --out runs
+
+# Copy the directory printed after "Regression artifacts" above.
+previous=runs/rocksdb-REPLACE-WITH-RUN-ID
+tripatha.loader/bench.sh --regression --warmup 4 --runs 12 --out runs --baseline "$previous"
+```
+
+By default this compares the normal configuration with `query.join.costbasedprefetch=true`
+on `class-2`, `class-3`, `class-attrs`, `class-3-count`, `star-in` and `star-optional`.
+Use `--only` to select other queries or `--suite all` for all 29 default and eight selective
+templates. Explicit `--variant` arguments replace the pair. The first is the reference.
+Give at least two distinct names, or one if comparing with a saved baseline. Use `query.*`
+settings in `--conf` and `--variant`. Store selection belongs in the connection options.
+
+For the existing 500M Accumulo store described below, start with a short comparison. Run
+from a machine with access to the cluster. Use the actual prefix, size and index options of
+the prepared store. `StoreCheck.forLoad` checks the dataset before any query runs.
+
+```bash
+tripatha.loader/bench.sh --build --regression --out runs \
+  --accumulo-properties accumulo-client.properties --table-prefix b500m_ \
+  --triples 500M --entity-index --timeout 600 --warmup 1 --runs 3 \
+  --only class-2,class-3,class-attrs,star-in \
+  --variant default: --variant cost:query.join.costbasedprefetch=true \
+  --variant noMerge:query.join.mergeratio=0
+```
+
+The order rotates by one position for each timed repetition. Choose a multiple of the
+number of variants to give each the same number of first runs. Keep the store unchanged
+throughout the measurement. Run a separate cold pass and warm pass if cache state matters.
+Each fixed query also has **two untimed executions per variant**, one traced and one plain.
+For varying anchors, the first timed input is traced and each timed input is replayed once.
+Account for these extra executions when planning a large run.
+
+| File in the new run directory | Contents |
+| --- | --- |
+| `report.md`, `results.csv` | Check outcome in Markdown, p50 and p90 latency, CPU, scans, ranges and cells in both formats |
+| `strategies.csv` | Settings after applying backend defaults, including merge ratio, lookup threads and prefetch |
+| `samples.csv` | Wall time, CPU, row count and execution position of every timed sample |
+| `plans.txt` | Estimates, strategy decisions, optimized trees and storage counts for the first timed input |
+| `checks.csv`, `*.rq` | Replayed query texts, input and answer digests, row counts, trace digests and pass/fail status |
+| `dataset.txt`, `PASS` | Generator fingerprint and a completion marker written only after all checks pass |
+
+The signature covers projected names in order and the full multiset of RDF bindings,
+including unbound columns, datatypes and duplicates. It sums SHA-256 row hashes modulo
+2²⁵⁶, then hashes that sum with the column names and row count. The verifier retains no
+result rows. Hashing and tracing run outside the timed samples. Review differences for
+unordered `LIMIT` queries carefully, since a different plan can legally return a different
+subset. This comparison targets the benchmark's generated data with stable term identifiers.
+
+Use the entire passing directory as `--baseline` for another regression run. It must match
+the dataset fingerprint, query texts, input indices and variant names being compared.
+The ordinary timing mode still accepts a CSV baseline. Median latency changes are reported
+without a threshold by default. To enforce a team-defined limit, add e.g.
+`--max-slowdown-pct 15` to the regression baseline command. A p50 increase above that
+percentage for any query and variant fails the run. Compare timings under similar load
+and cache conditions.
+
+An answer mismatch, a changed timed row count, or a breached timing limit returns a
+nonzero exit code and leaves the completed comparison available for diagnosis. A timeout
+or interrupted run may leave partial files. Only a directory with `PASS` can serve as a baseline.
+
 ## Measuring on a cluster
 
 The cluster measurements behind [ARCH.md section 20](../ARCH.md#20-speed-and-scale-the-optimizations) (bytes on disk, the load's rates, one client's scan rates, the query suite, maintenance) run the same tools against a store loaded on the cluster. Run `bench.sh` with the loader's connection options and it reads that store instead of a test cluster: it checks that the store holds the benchmark's dataset, and never loads or deletes anything. It needs this repository, JDK 25 and Maven on a machine that reaches the cluster's ZooKeeper and tablet servers, the same access the loader needs.

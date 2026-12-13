@@ -1,5 +1,24 @@
 # Tripatha performance review
 
+## Phase 8.4.1 join regression suite
+
+**13 December 2026 · Java 25 · Local validation**
+
+[`bench.sh --regression`](tripatha.loader/README.md#automated-join-regression-checks) compared four strategies on a copy of the 10M RocksDB dataset. Each of six queries ran four warm-ups and 12 timed repetitions per strategy, rotating the first strategy. A second run used the first as its baseline. All 24 pairs matched on projected columns, unordered bindings with duplicates, and storage counts (scans, ranges and cells). The first input for each strategy also produced the same answer with tracing enabled.
+
+| Query | Default p50, first / replay (ms) | Cost-based p50, first / replay (ms) | Cells, default → cost-based |
+| --- | ---: | ---: | ---: |
+| `class-3` | 10.27 / 8.48 | 8.27 / 7.03 | 5,379 → 3,159 |
+| `class-attrs` | 16.41 / 13.11 | 9.53 / 8.22 | 10,690 → 3,806 |
+| `class-3-count` | 9.64 / 9.03 | 7.99 / 7.86 | 5,379 → 3,159 |
+| `class-2` | 7.43 / 6.29 | 7.30 / 6.26 | 2,846 → 2,846 |
+| `star-in` | 36.60 / 30.11 | 37.18 / 31.25 | 25,445 → 25,445 |
+| `star-optional` | 11.51 / 9.68 | 11.42 / 9.99 | 9,345 → 9,345 |
+
+Both runs recorded the early nationality check on the first three queries only. The other strategies were merge ratio 35 and disabled entity prefetch. On `class-attrs` the higher merge ratio read 50,657 cells and disabling prefetch required 379 scans, versus 3,806 cells and 15 scans with cost-based prefetch. The variation in latency between runs with identical storage work is a reason to compare strategies within a run and set any latency limit for the target environment.
+
+The full RocksDB sweep passed 90 input and strategy checks across 37 templates, including two sets of anchors per selective query. Accumulo and HBase mini-clusters each passed eight checks on 100k triples. Deliberately changing inference, altering a saved answer digest at the same row count and lowering a saved time below the allowed budget each produced a failing report. These local runs leave the distributed 500M trial and any change to planner defaults open.
+
 ## Phase 8.3 cost-based prefetch
 
 **13 December 2026 · Phase 8.2 working tree · Java 25 · 10M generated triples on RocksDB**

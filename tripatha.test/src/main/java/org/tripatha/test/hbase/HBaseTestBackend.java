@@ -39,6 +39,11 @@ public final class HBaseTestBackend implements TestBackend {
         return "hbase";
     }
 
+    @Override
+    public void stopCluster() {
+        MiniHBaseSingleton.stop();
+    }
+
     /** {@code -Dtripatha.test.hbaseCounters=increment} runs the tests with HBase increments instead of the coprocessor. */
     public static HBaseStore.CounterMode counterMode() {
         return HBaseStore.CounterMode.valueOf(System.getProperty("tripatha.test.hbaseCounters", "coprocessor").trim()

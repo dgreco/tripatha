@@ -33,6 +33,11 @@ public interface TestBackend {
      */
     Store openStore();
 
+    /** Stop a local cluster before CLI exit. Test cases share the cluster and leave it running. */
+    default void stopCluster() {
+        // Embedded stores have no cluster.
+    }
+
     /** Gives the test account these labels, registering them first where the backend needs it. Only ever adds. */
     void grantLabels(String... labels);
 
