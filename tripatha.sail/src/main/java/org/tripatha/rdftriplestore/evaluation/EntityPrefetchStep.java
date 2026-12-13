@@ -61,7 +61,6 @@ import org.tripatha.store.trace.Trace;
  * Closing the step waits for a fetch still running, so none outlives the query.
  */
 final class EntityPrefetchStep implements QueryEvaluationStep {
-    static final int FIRST_WINDOW = 64;
     /** Threads fetching windows ahead: daemons, kept a minute when idle. */
     private static final ExecutorService AHEAD_THREADS = Executors.newCachedThreadPool(r -> {
         final Thread t = new Thread(r, "tripatha-prefetch-ahead");
@@ -72,14 +71,14 @@ final class EntityPrefetchStep implements QueryEvaluationStep {
     private final QueryEvaluationStep driver;
     private final List<StatementPattern> patterns;
     private final StoreTripleSource<?> source;
-    private final int batchSize;
+    private final JoinWindow sizes;
 
     EntityPrefetchStep(final QueryEvaluationStep driver, final List<StatementPattern> patterns,
-            final StoreTripleSource<?> source, final int batchSize) {
+            final StoreTripleSource<?> source, final JoinWindow sizes) {
         this.driver = driver;
         this.patterns = patterns;
         this.source = source;
-        this.batchSize = batchSize;
+        this.sizes = sizes;
     }
 
     @Override
@@ -93,7 +92,7 @@ final class EntityPrefetchStep implements QueryEvaluationStep {
         private final Deque<BindingSet> pending = new ArrayDeque<>();
         /** Rows whose lookups are in memory, to hand on. */
         private final Deque<BindingSet> ready = new ArrayDeque<>();
-        private int window = Math.min(FIRST_WINDOW, batchSize);
+        private int window = sizes.first();
         private StoreTripleSource<?>.Prefetch prefetch;
         private final boolean fetchAheadOn = source.getConf().isJoinPrefetchAhead();
         /** Windows handed on so far: fetching ahead starts once the first one is used up. */
@@ -173,7 +172,7 @@ final class EntityPrefetchStep implements QueryEvaluationStep {
             }
             prefetch = result.batch() == null ? null : source.hold(result.batch());
             ready.addAll(a.rows());
-            window = Math.min(a.rows().size() * 2, batchSize);
+            window = sizes.grow(a.rows().size());
         }
 
         /** Fetches for all pending rows, or for as large a first part of them as fits, and readies those rows. */
@@ -193,7 +192,7 @@ final class EntityPrefetchStep implements QueryEvaluationStep {
                     for (int i = 0; i < n; i++) {
                         ready.add(pending.poll());
                     }
-                    window = fetched != null && fetched.isOverflow() ? 1 : Math.min(n * 2, batchSize);
+                    window = fetched != null && fetched.isOverflow() ? 1 : sizes.grow(n);
                     return;
                 }
                 n /= 2;

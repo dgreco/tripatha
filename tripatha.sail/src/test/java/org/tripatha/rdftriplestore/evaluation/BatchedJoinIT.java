@@ -207,7 +207,7 @@ public class BatchedJoinIT extends RyaSailITBase {
             assertEquals(1, limited.getPrefetchCount());
         }
         // One scan, or one per chunk when the batch is read on several threads (O16).
-        assertEquals(64, ranges.stream().mapToInt(Integer::intValue).sum(), "the first window's lookups only: " + ranges);
+        assertEquals(10, ranges.stream().mapToInt(Integer::intValue).sum(), "only the requested rows: " + ranges);
     }
 
     // ------------------------------------------------------------------ helpers

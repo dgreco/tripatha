@@ -85,11 +85,18 @@ final class BlankNodeOutput {
 
             @Override
             public void handleSolution(final BindingSet bindings) {
-                final MapBindingSet converted = new MapBindingSet(bindings.size());
+                MapBindingSet converted = null;
                 for (final Binding b : bindings) {
-                    converted.addBinding(b.getName(), convert(b.getValue()));
+                    final Value value = convert(b.getValue());
+                    if (value != b.getValue()) {
+                        if (converted == null) {
+                            converted = new MapBindingSet(bindings.size());
+                            bindings.forEach(converted::addBinding);
+                        }
+                        converted.setBinding(b.getName(), value);
+                    }
                 }
-                delegate.handleSolution(converted);
+                delegate.handleSolution(converted == null ? bindings : converted);
             }
         };
     }
@@ -101,6 +108,10 @@ final class BlankNodeOutput {
                 final Resource ctx = st.getContext() == null ? null : (Resource) convert(st.getContext());
                 final Resource subj = (Resource) convert(st.getSubject());
                 final Value obj = convert(st.getObject());
+                if (ctx == st.getContext() && subj == st.getSubject() && obj == st.getObject()) {
+                    super.handleStatement(st);
+                    return;
+                }
                 super.handleStatement(ctx == null ? VF.createStatement(subj, st.getPredicate(), obj)
                         : VF.createStatement(subj, st.getPredicate(), obj, ctx));
             }
