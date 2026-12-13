@@ -26,7 +26,12 @@ limitations under the License.
     <name>Tripatha Accumulo iterators</name>
     <description>Server-side iterators for Accumulo's tablet servers: the intersection of the entity index's posting
         lists inside each shard (ARCH.md 20.4.4, O23). Depends only on Accumulo itself, so that this one jar is what
-        an operator puts in every tablet server's lib/ext directory.</description>
+        an operator puts on every tablet server's classpath.</description>
+
+    <properties>
+        <!-- This jar runs inside Accumulo 2.1 tablet servers, which may still use Java 17. -->
+        <maven.compiler.release>17</maven.compiler.release>
+    </properties>
 
     <dependencies>
         <dependency>

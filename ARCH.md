@@ -1347,7 +1347,7 @@ On Accumulo:
 - **The leapfrog:** it seeks each term's list to the largest subject the lists are at, until they all agree, so a long list costs about as many seeks as the shortest has postings, not its length.
 - **What comes back:** one key per match, `(shard, empty family, subject)`, with the product of the subject's postings per term as value. Labels are applied below user iterators, so only visible postings count. Resumed after a key, it resumes after that subject.
 - **The query:** a batch scan over the shard rows with the iterator (priority 50, above Accumulo's TTL and regular-expression filters), traced as any scan.
-- **When it can:** the servers must load the class: the store asks once per table (`Store.canIntersect`, through Accumulo's `testClassLoad`) and logs when they can't.
+- **Availability.** The [iterator JAR](tripatha.accumulo.iterators/README.md) targets Java 17 and must be on every tablet server's classpath. The application still targets Java 25. `Store.canIntersect` uses Accumulo's `testClassLoad` and caches the result for each existing table. Reopen long-lived stores after installing the JAR so they check again. With server intersection enabled and available, the planner can combine eligible lists even when their lengths exceed the client merge ratio.
 
 **In a merge join** (`RyaStoreQueryEngine.entityMatches`), when the index is READY, `query.useindex` and `query.entityindex.servers` are on and the store can intersect, each thread's group of shards is one `Store.intersect` call, under the query's trace. Otherwise the shards are intersected on the client as above: same answers, more data moved.
 - **One queue:** the threads, one per group of shards (`query.join.mergeslices`), all feed one queue, since shards are hash partitions and their order doesn't matter.
@@ -2311,7 +2311,7 @@ SELECT * WHERE { ?s a ex:Person ; ex:name ?n OPTIONAL { ?s ex:email ?e } }
 - **Accumulo at 500M, on the user's cluster** (1 thread against the new default, 16 threads with fetching ahead): `star-optional` 29.6 → 8.9 s (−70 %), `chain` 31.2 → 11.9 s (−62 %), `star-unused` 29.7 → 15.7 s (−47 %), `chain-unused` 25.0 → 11.9 s (−52 %).
   - 4 threads gave most of that; 16 gained more where a window holds many lookups, as in an entity chain with several links.
   - Fetching ahead changed no time there, but took most of the query thread's CPU off it (`star-optional`: 858 → 319 ms).
-  - `star-in` stayed at about 96 s on 4 or 16 threads (−30 %): something else bounds it (20.8).
+  - An earlier run of `star-in` stayed at about 96 s with a limit of 4 or 16 threads. In the [13 December 2026 trial](PERFORMANCE-REVIEW.md#phase-843-lookup-parallelism-and-merge-selection) the limits gave 30.48 and 27.71 s respectively. The default 256 keys per thread split a full 2,000-key window into seven chunks. At 64 keys per thread it reached the 16-thread cap and ran in 26.07 s, using 15% more client CPU than the default. Turning off prefetch ahead alone gave 28.37 s.
 
 **Cost:** more CPU in total (C3's JVM CPU rose from 1,392 to 1,804 ms while its time halved), and more load on the servers at once.
 
@@ -2417,6 +2417,10 @@ SELECT * WHERE { ?s a ex:Person ; ex:name ?n OPTIONAL { ?s ex:email ?e } }
 **Setting.** `query.join.costbasedprefetch` or `tripatha.cost-based-prefetch` on the endpoint. Both default to false. This requires batching, entity prefetch and store statistics with composite counts. The merge thresholds keep their existing meaning.
 
 **Local measurements (2026-12-13).** On RocksDB with 10M generated triples, 312 of 2,532 employees matched the country. [The cost check](#135-entity-prefetch-a-chain-of-joins-at-once) predicted 345 survivors using the class and country counts. With `class-attrs` it deferred the type, label and optional birth date until the country matched. The number of cells read fell from 10,690 to 3,806, and median latency from 13.57 to 9.07 ms. Reversing variant order gave 13.34 to 8.64 ms. Raising the merge ratio to 35 ran slightly faster at 8.50 and 8.36 ms but read 50,657 cells. These costs depend on the backend, data distribution and network. See the [Phase 8.3 results](PERFORMANCE-REVIEW.md#phase-83-cost-based-prefetch).
+
+**Distributed measurements (2026-12-13).** On [Accumulo at 500M](PERFORMANCE-REVIEW.md#phase-842-distributed-accumulo-join-trial), the check predicted 7,143 survivors and retained 7,149. It reduced cells read by 40% for `class-3` and 63% for `class-attrs`, but p50 rose from 8.72 to 12.65 s and 9.09 to 12.34 s respectively. The split changes how many keys can be fetched in parallel. Keep the check opt-in pending a test of lookup concurrency and prefetch ahead under load.
+
+**Lookup parallelism at 500M.** In a [separate comparison](PERFORMANCE-REVIEW.md#phase-843-lookup-parallelism-and-merge-selection) with the check enabled, reducing the keys per thread from 256 to 64 took `class-3` from 13.20 to 8.59 s and `class-attrs` from 12.46 to 8.38 s. The scan counts rose from 201 to 912 and 256 to 946 respectively. Whether that extra concurrency helps with several clients remains open.
 
 ### 20.3 Reading only what the query needs
 
@@ -2641,6 +2645,8 @@ Such a star is the shape that grows worst. Each pattern's list of subjects grows
 
 **Threshold check on the 10M RocksDB store (2026-12-13).** In [the Phase 8 comparison](PERFORMANCE-REVIEW.md#join-choices), `class-3` had a shortest list of 2,532 and a country list of 47,218. Raising the ratio from 8 to 35 admitted that list and cut the range count from 5,068 to 323, while the number of cells read grew from 5,379 to 50,010. Both plans returned the same 312 people. The default stays at 8.
 
+**Threshold check on the 500M Accumulo store (2026-12-13).** Raising the ratio from 35 to 46 admitted the country list for the [three class queries](PERFORMANCE-REVIEW.md#phase-843-lookup-parallelism-and-merge-selection). The client intersected the lists across 16 entity shards because the tablet servers could not load `EntityIntersectingIterator`. On `class-2` p50 fell from 11.97 to 3.50 s, ranges from 52,507 to 34 and cells read rose from 59,640 to 2,414,680. With server intersection, the planner can admit both lists at the default ratio (20.4.4).
+
 **When it doesn't apply:** without counters, with a dataset or `query.limit`, with the hashed row layout, and for value conditions, whose ranges are sorted by value and then by subject.
 
 **Why not RDF4J's own merge join:** it joins two inputs at a time, decides with a fixed factor of 10, relies on its comparator matching the stored order, and turns off the batched joins above it.
@@ -2751,7 +2757,9 @@ Whole-predicate scans use the separate path in section 20.4.6.
 
 - **Stars** are 2.3 to 4 times faster on Accumulo and RocksDB, and 39 to 81 % faster on HBase, with 15 to 160 times fewer cells reaching the client.
 - **Value stars** are 5 to 10 % slower: their matches are each looked up for their value, and that is most of their time.
-- **The client's own intersection** gains little: it reads the same postings as the `po` lists.
+- **The client's own intersection** reads the same postings as the `po` lists. It gained little at 10M.
+
+**Distributed Accumulo at 500M (2026-12-13).** With the [iterators installed on eight tablet servers](PERFORMANCE-REVIEW.md#phase-844-server-side-intersection), the planner intersected two or three lists across 16 shards. At the default ratio of 35, enabling server intersection cut median latency from 12.03 to 0.47 s on `class-2`, 9.10 to 1.57 s on `class-3` and 9.36 to 2.57 s on `class-attrs`. The two-list client merge at ratio 46 also beat the standard client plan, but transferred over 2.4M cells per query. With server intersection, the traces recorded 7,151, 7,152 and 22,140 cells respectively, including planning. These are client-visible cells. The trial used one client and did not measure tablet-server CPU.
 
 **Cost:** about another copy of `po` (17 % more disk; 22.1 bytes per triple at 500M), a load 17 % slower on RocksDB and 21 % on Accumulo, and a server jar to deploy. Built on a loaded store, it took 18 s on RocksDB at 10M.
 
@@ -2771,6 +2779,8 @@ Whole-predicate scans use the separate path in section 20.4.6.
 - `class-count`: 51.8 → 18.9 ms, 247,657 → 19 cells;
 - `class-3-count` (a selective intersection of long lists): 61.1 → 14.7 ms; on HBase at 3M 24.8 → 4.6 ms (−81 %);
 - `count-class` (a class's size): 45.9 → 11.6 ms (−75 %), on RocksDB 26.3 → 4.4 ms (−83 %).
+
+On [distributed Accumulo at 500M](PERFORMANCE-REVIEW.md#phase-844-server-side-intersection), `class-3-count` took 9.26 s with client execution and 2.15 s with server intersection at the same ratio of 35. The server plan returned 16 shard counts plus three planning cells, down from 112,130 cells. All strategies counted 7,149 matches. The server count transferred fewer cells than listing the matches, but the latency ranges overlapped.
 
 At 10^12 a count returns one cell per shard instead of one per matching entity.
 
@@ -3123,7 +3133,7 @@ At 10^12 what must not happen is a client reading billions of cells to keep a fe
 - **HBase's defaults:** one lookup thread and no fetching ahead (20.2.4), until measured on a cluster.
 - **One range per subject on a cold cache** (20.2.8).
 - **Hash or subject-range shards for the entity index:** at 100M, while lookups missed the cache, `class-value-mid` from the index was 50 % slower than from `po` (16.6 against 10.9 s), its 560,000 matches exceeding one sorted run. Shards cut at subject boundaries would give a merge global subject order, at the cost of balance as the data grows.
-- **Two queries at 500M:** `star-in` takes about 96 s whatever its threads, and `class-2` wasn't merged (78 s, where `class-3`, with one more pattern, took 29 s). Their traces are next.
+- **Join parallelism at 500M.** Extend the [server intersection trial](PERFORMANCE-REVIEW.md#phase-844-server-side-intersection) to concurrent clients. Measure throughput, tail latency and tablet-server CPU before changing the merge ratio or keys per lookup thread.
 - **Value-range histograms at 500M and 1B** (O36, 20.3.10): built; cluster measurements of `class-value`, `-mid`, `-wide` and `-int` plans and planning times at 500M (after `backfillValueHistograms`) and 1B remain.
 - **The online write path at scale,** and maintenance (graph drops, graph sizes, an index rebuild) at 500M and 1B: not measured yet.
 

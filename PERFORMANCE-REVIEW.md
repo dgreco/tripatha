@@ -1,5 +1,142 @@
 # Tripatha performance review
 
+## Phase 8.4.4 server-side intersection
+
+**13 December 2026 · Client [`f746416`](https://github.com/dgreco/tripatha/commit/f746416fc75ffd8ee7f5aa47117dc31e8ae17ee6) · 500M target · Eight Accumulo 2.1.6 tablet servers**
+
+**Keep server intersection enabled and leave the merge ratio at 35.** With the iterators installed, the four multi-list queries ran 3.6–25.4 times as fast as the standard client plan. The server plan also beat the two-list client merge at ratio 46 in every timed run of those queries. All four queries use the same selective employer and nationality conditions. These results establish the benefit for that workload. They do not establish an optimal ratio for stores without the iterator.
+
+- **Two lists.** On `class-2` the planner estimated 52,489 employer postings and 2,362,857 nationality postings. Server intersection admitted both lists. The tablet servers sent 7,149 matches. Including two planning entries, the client received 7,151 cells, compared with 59,640 for the standard plan and 2,414,680 for the client merge.
+- **Three lists and follow-up lookups.** The server also intersected the full Person list on `class-3` and `class-attrs`. On `class-attrs`, only the label and optional birth date remained to fetch. The result retained all 8,568 rows, with 14,319 ranges in place of 209,977.
+- **Counting.** `class-3-count` used `SubjectMergeCount`, returning one count per shard and three planning entries. All three result signatures matched the expected RDF integer 7,149, derived from the number of `class-3` bindings. The timing ranges for counting and listing those bindings overlapped. The count saved transfers, with 19 cells versus 7,152.
+- **Single-list control.** `star-in` had only one eligible list. Grouping 16 shard scans into four saved 12 scans overall. Both strategies still prefetched two properties and read 551,264 cells across 380,015 ranges. The latency ranges overlapped, with medians of 28.14 and 28.18 s.
+
+### Deployment and checks
+
+The tablet servers run Java 17. The previous JAR targeted Java 25 and was absent from the servers. The [iterator module](tripatha.accumulo.iterators/README.md) now targets Java 17 using JDK 25. Both classes loaded on Java 17.0.21 in the same server image. The single read-only mount at `/opt/accumulo/lib/tripatha-iterators.jar` uses immutable ConfigMap `tripatha-iterators-d1c76e3aaead` with JAR SHA-256 `d1c76e3aaead30f54b7ad67fc4f954137dfdf7808f96f17ecd40ee15d965257d`.
+
+The live StatefulSet rolled one server at a time starting at ordinal 7. After each step the new checksum matched, all eight tablet servers registered and all 194 benchmark tablets were online in two successive checks. The cluster source manifests are maintained separately. Preserve the ConfigMap and mount there when rebuilding. Reopen existing stores that cached a failed capability check.
+
+A fresh client without the iterator JAR checked `EntityIntersectingIterator` on `b500m_entity`. Eight exact row counts with `RangeCountingIterator` on `b500m_spo` matched direct reads. The local build passed 11 iterator unit tests and 28 MiniAccumulo tests across `EntityIndexIT`, `SubjectMergeIT` and `CountedPatternIT`. No table settings, dataset, index definitions or query defaults changed.
+
+### Same-run measurements
+
+The [reproduction commands](tripatha.loader/README.md#verifying-server-side-intersection) use the Phase 8.4.3 store and its 16 entity shards. `server` uses the defaults. `client` disables server intersection. `client46` also raises the ratio to 46. Other settings, including range counting, stayed fixed. Changes below use `client` in the same JVM as the reference.
+
+Each template ran in a fresh Java 25 JVM with three CPUs and a 1,280 MiB heap. Each strategy warmed up once. The starting strategy rotated over six rounds for the first three queries, three for the count and four for `star-in`. Nearest-rank p50 uses the lower middle sample for even counts. The p90 is the slowest sample. CPU is the median for the entire client JVM. Scans, ranges and cells include planning and come from a separate trace.
+
+| Query | Strategy | p50 (s) | p90 (s) | p50 change | JVM CPU (s) | Scans | Ranges | Cells |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `class-2` | `server` | 0.474 | 0.502 | -96.1% | 0.070 | 5 | 18 | 7,151 |
+| `class-2` | `client` | 12.032 | 12.801 | — | 1.760 | 177 | 52,507 | 59,640 |
+| `class-2` | `client46` | 3.995 | 4.253 | -66.8% | 4.280 | 33 | 34 | 2,414,680 |
+| `class-3` | `server` | 1.568 | 2.201 | -82.8% | 0.100 | 5 | 19 | 7,152 |
+| `class-3` | `client` | 9.100 | 9.629 | — | 3.580 | 386 | 104,997 | 112,130 |
+| `class-3` | `client46` | 5.607 | 5.794 | -38.4% | 4.690 | 57 | 7,184 | 2,421,830 |
+| `class-attrs` | `server` | 2.574 | 3.228 | -72.5% | 0.690 | 56 | 14,319 | 22,140 |
+| `class-attrs` | `client` | 9.357 | 9.639 | — | 6.210 | 805 | 209,977 | 222,254 |
+| `class-attrs` | `client46` | 4.866 | 5.040 | -48.0% | 5.560 | 112 | 21,484 | 2,436,818 |
+| `class-3-count` | `server` | 2.153 | 2.182 | -76.8% | 0.070 | 5 | 19 | 19 |
+| `class-3-count` | `client` | 9.259 | 9.268 | — | 3.800 | 386 | 104,997 | 112,130 |
+| `class-3-count` | `client46` | 5.275 | 5.328 | -43.0% | 5.260 | 57 | 7,184 | 2,421,830 |
+| `star-in` | `server` | 28.137 | 29.367 | -0.2% | 10.850 | 1,337 | 380,015 | 551,264 |
+| `star-in` | `client` | 28.182 | 30.482 | — | 10.270 | 1,349 | 380,015 | 551,264 |
+
+All 14 comparisons of traced and untimed results passed. The four repeat queries also matched the Phase 8.4.3 query texts and result signatures, including duplicate bindings. All 71 timed runs returned the expected row counts. Recomputing the percentiles and CPU medians from the samples reproduced the reports. This single-client trial did not measure physical reads, server CPU or throughput under concurrency. Measure those costs and tail latency under simultaneous requests before tuning parallelism.
+
+## Phase 8.4.3 lookup parallelism and merge selection
+
+**13 December 2026 · [`f746416`](https://github.com/dgreco/tripatha/commit/f746416fc75ffd8ee7f5aa47117dc31e8ae17ee6) · 500M target · Eight Accumulo tablet servers**
+
+**The two-list merge was fastest for all three class queries.** Raising the merge ratio from 35 to 46 cut median latency by 71% on `class-2`, 41% on `class-3` and 50% on `class-attrs`. Even the slowest merge run beat the fastest default run on each query. The client read 11–40 times as many cells. Keep the existing defaults until a concurrent workload measures how much of that extra traffic the cluster can sustain.
+
+### What changed
+
+- **Merge selection.** At ratio 46 the cutoff was 2,414,494 entries, just above the country list's 2,362,857. The plans merged country with employer and excluded the 17,365,170-entry Person list. In `class-2` this replaced 52,507 ranges with 34. Median client CPU rose from 1.75 to 4.27 s even as latency fell from 11.97 to 3.50 s. In `class-attrs` only the 7,149 survivors needed the remaining lookups and client CPU fell from 5.48 to 4.73 s.
+- **Lookup chunks.** With 1,000 input rows and one lookup per subject, `class-2` can use 3, 7 or 15 chunks as the keys-per-thread setting falls from 256 to 128 to 64. Cell and range counts stayed constant. Median latency fell from 11.97 to 8.03 to 7.58 s, while scans rose from 177 to 386 to 805. For `class-attrs` the default already permits 15 chunks at a full window. The 64-key setting permitted 16, and the timing ranges overlapped.
+- **Cost-based prefetch.** Holding the early nationality check fixed, 64 keys instead of 256 cut median latency from 13.20 to 8.59 s on `class-3` and 12.46 to 8.38 s on `class-attrs`. The cell and range counts stayed the same for each query. At a fixed 64 keys, enabling the check slowed `class-3` by 7.8% but reduced its client CPU by 24%. On `class-attrs` the check reduced median time by 4.4% and client CPU by 46%, with overlapping latency ranges. This trade-off depends on the work that remains after the check.
+- **Fetching ahead.** Turning off the next-window fetch changed median latency by +2.9% on `class-3` and +0.6% on `class-attrs`. Both timing ranges overlapped the defaults. The query thread itself did more work, while whole-client CPU changed little.
+- **Thread cap on `star-in`.** The default can use seven chunks for the 2,000 keys in a full window, despite its cap of 16. Capping it at four increased p50 by 10.0% and reduced client CPU by 7.2%. With 64 keys per thread, the full window reached the 16-chunk cap and p50 fell by 5.9%, at 15.0% more client CPU. Disabling prefetch ahead raised p50 by 2.4% with overlapping timing ranges. All four strategies used 380,015 ranges and read 551,264 cells.
+
+**Server capability matters.** A separate untimed `class-2` plan confirmed that Accumulo could not load `EntityIntersectingIterator` for `b500m_entity`. The client intersected the two lists across 16 shards. The `server_intersection` column in `strategies.csv` records the requested setting. The actual path depends on the store's capability check. If server intersection is available, the planner can ignore the ratio and the amount of data sent to the client can change substantially. Confirm iterator deployment and retest that path before tuning the global merge threshold.
+
+### Trial design and results
+
+The [reproduction commands](tripatha.loader/README.md#separating-lookup-parallelism-from-merge-selection) show the settings for each strategy. The trial reused the `b500m_` store, 16 entity shards and client limits from Phase 8.4.2. The generator fingerprint matched the previous run. A single three-CPU client with a 1,280 MiB heap ran one query at a time. Each template started a new Java 25 JVM. Server caches were left intact.
+
+Each strategy had one warm-up, then four timed runs for `class-2` and `star-in` or six for `class-3` and `class-attrs`. Every strategy ran once in each position. The nearest-rank p50 is the lower middle sample and p90 is the maximum. Changes use the default in the same JVM. JVM CPU covers the client process. Scans, ranges and cells come from an untimed trace and describe work visible to the client. The trial did not measure physical disk reads or server CPU.
+
+| Query | Strategy | p50 (s) | p90 (s) | p50 change | JVM CPU (s) | Scans | Ranges | Cells |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `class-2` | `default` | 11.97 | 12.15 | — | 1.75 | 177 | 52,507 | 59,640 |
+| `class-2` | `keys128` | 8.03 | 8.53 | -33.0% | 2.28 | 386 | 52,507 | 59,640 |
+| `class-2` | `keys64` | 7.58 | 7.65 | -36.7% | 2.64 | 805 | 52,507 | 59,640 |
+| `class-2` | `merge46` | 3.50 | 3.82 | -70.8% | 4.27 | 33 | 34 | 2,414,680 |
+| `class-3` | `default` | 8.64 | 8.99 | — | 2.98 | 386 | 104,997 | 112,130 |
+| `class-3` | `keys64` | 7.97 | 8.21 | -7.8% | 3.46 | 879 | 104,997 | 112,130 |
+| `class-3` | `noAhead` | 8.89 | 9.21 | +2.9% | 2.97 | 386 | 104,997 | 112,130 |
+| `class-3` | `merge46` | 5.06 | 5.42 | -41.5% | 4.30 | 57 | 7,184 | 2,421,830 |
+| `class-3` | `cost` | 13.20 | 13.68 | +52.8% | 1.89 | 201 | 59,657 | 66,790 |
+| `class-3` | `cost64` | 8.59 | 9.66 | -0.6% | 2.62 | 912 | 59,657 | 66,790 |
+| `class-attrs` | `default` | 8.84 | 9.11 | — | 5.48 | 805 | 209,977 | 222,254 |
+| `class-attrs` | `keys64` | 8.77 | 9.25 | -0.8% | 5.63 | 893 | 209,977 | 222,254 |
+| `class-attrs` | `noAhead` | 8.89 | 8.96 | +0.6% | 5.35 | 805 | 209,977 | 222,254 |
+| `class-attrs` | `merge46` | 4.42 | 4.72 | -50.0% | 4.73 | 112 | 21,484 | 2,436,818 |
+| `class-attrs` | `cost` | 12.46 | 12.73 | +40.9% | 2.20 | 256 | 73,957 | 81,778 |
+| `class-attrs` | `cost64` | 8.38 | 8.94 | -5.2% | 3.02 | 946 | 73,957 | 81,778 |
+| `star-in` | `default` | 27.71 | 28.42 | — | 9.88 | 1,349 | 380,015 | 551,264 |
+| `star-in` | `keys64` | 26.07 | 26.18 | -5.9% | 11.36 | 3,072 | 380,015 | 551,264 |
+| `star-in` | `threads4` | 30.48 | 30.85 | +10.0% | 9.17 | 782 | 380,015 | 551,264 |
+| `star-in` | `noAhead` | 28.37 | 28.53 | +2.4% | 9.88 | 1,349 | 380,015 | 551,264 |
+
+All 20 comparisons matched Phase 8.4.2 on query text and the signature of projected columns and unordered bindings, including duplicates. All 104 timed executions returned their expected row counts. The individual samples reproduced the reported percentiles and CPU medians. The [lookup chunk calculation](tripatha.sail/src/main/java/org/tripatha/rdftriplestore/evaluation/BatchLookup.java) reproduced every scan count for the single-list plans. All three `merge46` plans showed a two-list merge.
+
+## Phase 8.4.2 distributed Accumulo join trial
+
+**13 December 2026 · [`f746416`](https://github.com/dgreco/tripatha/commit/f746416fc75ffd8ee7f5aa47117dc31e8ae17ee6) · 500M target · Eight Accumulo tablet servers**
+
+**Keep cost-based prefetch opt-in.** On this store, testing nationality first increased p50 by 45% on `class-3` and 36% on `class-attrs`. It reduced client JVM CPU time and the number of cells read. For both templates, even the fastest timed run with the early check was slower than the slowest default run. A lower lookup count alone cannot predict distributed latency.
+
+### Method
+
+The [four-strategy trial](tripatha.loader/README.md#automated-join-regression-checks) used the existing `b500m_` store with 66,789,114 generated entities, 16 entity shards and ready text, geo and entity indexes. The generator fingerprint matched the 500M configuration. The store reported version 1.2.0, datatype markers and no stored value histograms. No tables were loaded, rebuilt or compacted for the trial.
+
+One client ran each template in a fresh Temurin 25.0.5.1 JVM with a 1,280 MiB heap and a three-CPU limit. Server caches were left intact. Each strategy ran one warm-up, then four timed repetitions with the first strategy rotating each round. The timeout was 600 seconds per execution. Each strategy also ran once with tracing and once without tracing to compare result signatures outside the timings.
+
+The default uses a merge ratio of 35. `cost` enables `query.join.costbasedprefetch`, `noMerge` sets `query.join.mergeratio=0`, and `noMergeCost` applies both. All four keep the 1,000-row maximum window, 16 lookup threads and prefetch ahead. The zero ratio also disables single-list slicing.
+
+### Measured results
+
+The pairs below are p50 / p90 in seconds. With four observations, the benchmark's nearest-rank p50 is the second-fastest observation and p90 is the maximum. Use these results for a within-run comparison. They do not establish production tail latency or concurrent throughput.
+
+| Query | Rows | Default | Cost-based | Merge off | Merge off + cost |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `class-2` | 7,149 | 11.22 / 11.38 | 11.21 / 11.40 | 11.30 / 11.69 | 11.31 / 11.63 |
+| `class-3` | 7,149 | 8.72 / 8.98 | 12.65 / 12.97 | 8.83 / 9.01 | 12.99 / 13.24 |
+| `class-attrs` | 8,568 | 9.09 / 9.28 | 12.34 / 12.56 | 8.91 / 9.14 | 12.65 / 12.74 |
+| `star-in` | 159,795 | 27.95 / 28.65 | 27.91 / 28.25 | 27.97 / 28.62 | 28.30 / 28.72 |
+
+The next table shows default → cost-based prefetch at a merge ratio of 35. Scans, ranges and cells come from an untimed trace. JVM CPU is median CPU time in the client process, excluding the tablet servers.
+
+| Query | Scans | Ranges | Cells | Client JVM CPU (s) |
+| --- | ---: | ---: | ---: | ---: |
+| `class-2` | 177 → 177 | 52,507 → 52,507 | 59,640 → 59,640 | 1.92 → 1.91 |
+| `class-3` | 386 → 201 | 104,997 → 59,657 | 112,130 → 66,790 | 3.64 → 2.50 |
+| `class-attrs` | 805 → 256 | 209,977 → 73,957 | 222,254 → 81,778 | 5.87 → 2.68 |
+| `star-in` | 1,349 → 1,349 | 380,015 → 380,015 | 551,264 → 551,264 | 10.82 → 11.02 |
+
+All 16 input and strategy checks matched the reference, including projected names, values and duplicates. All 64 timed executions returned the expected row count for their query. The two queries projecting just `?p` also had identical result digests. The measured `class-3` and `class-attrs` splits cut client JVM CPU by 31% and 54% respectively. The trial did not measure server CPU.
+
+### What the plans explain
+
+- **Why `class-2` skipped the merge.** The employer list had 52,489 entries. The country list had 2,362,857, above the cutoff of 35 × 52,489 = 1,837,115. The additional Person list in `class-3` had 17,365,170 entries. Both queries skipped the multi-list merge. The default sliced the employer list and `noMerge` read it in one scan. This comparison therefore cannot establish whether forcing a two-list merge would help.
+- **Why a shorter query can take longer.** `class-2` used a batched nationality lookup and took 11.22 s. The default `class-3` fetched nationality and Person together with prefetch ahead and took 8.72 s. The old 78 s and 29 s timings were not reproduced. The current plans show the same ordering, with a much smaller gap.
+- **What the cost estimate got right.** It predicted 7,143 of the 52,489 employees would survive the nationality check. The query retained 7,149. The `class-3` plan then used two sequential batched joins. For `class-attrs`, only survivors needed the Person, label and optional birth date lookups. The estimate was close even though the split increased latency.
+- **How the split affects parallelism.** For these disjoint ranges, [`BatchLookup`](tripatha.sail/src/main/java/org/tripatha/rdftriplestore/evaluation/BatchLookup.java) assigns one chunk per 256 keys, rounded down, with a minimum of one and a cap of 16. A full window with one, two or four keys per subject can use 3, 7 or 15 chunks respectively. The separate nationality check uses three chunks at that full window size. This changes how much work can overlap as well as how many keys are read. A controlled test of chunk size and prefetch ahead would separate their effects.
+- **What changed on `star-in`.** The earlier 96 s result did not repeat. All four strategies used entity prefetch for the label and employer. Only the `knows` pattern had a constant object. That left no second list to merge or required constant to check first. All four read 551,264 cells and returned 159,795 rows, with p50 between 27.91 and 28.30 s. The trace summary includes the scans beyond the 1,000-event detail limit. This trial kept the thread limit fixed, so the earlier lack of improvement from 4 to 16 threads remains an open question.
+
+The trace counts agree with the chunk calculation. Windows of 64, 128, 256, 512 and then up to 1,000 rows over 52,489 subjects yield 160, 369 or 788 lookup scans for one, two or four keys per subject. The 7,149 survivors need another 24 scans for one key or 79 for three. Adding one planning scan and 16 driver scans gives 177 for `class-2`, 386 → 201 for `class-3` and 805 → 256 for `class-attrs`. With slicing disabled each count falls by 15.
+
 ## Phase 8.4.1 join regression suite
 
 **13 December 2026 · Java 25 · Local validation**
@@ -17,7 +154,7 @@
 
 Both runs recorded the early nationality check on the first three queries only. The other strategies were merge ratio 35 and disabled entity prefetch. On `class-attrs` the higher merge ratio read 50,657 cells and disabling prefetch required 379 scans, versus 3,806 cells and 15 scans with cost-based prefetch. The variation in latency between runs with identical storage work is a reason to compare strategies within a run and set any latency limit for the target environment.
 
-The full RocksDB sweep passed 90 input and strategy checks across 37 templates, including two sets of anchors per selective query. Accumulo and HBase mini-clusters each passed eight checks on 100k triples. Deliberately changing inference, altering a saved answer digest at the same row count and lowering a saved time below the allowed budget each produced a failing report. These local runs leave the distributed 500M trial and any change to planner defaults open.
+The full RocksDB sweep passed 90 input and strategy checks across 37 templates, including two sets of anchors per selective query. Accumulo and HBase mini-clusters each passed eight checks on 100k triples. Deliberately changing inference, altering a saved answer digest at the same row count and lowering a saved time below the allowed budget each produced a failing report. The [distributed 500M trial](#phase-842-distributed-accumulo-join-trial) followed with the same benchmark.
 
 ## Phase 8.3 cost-based prefetch
 
