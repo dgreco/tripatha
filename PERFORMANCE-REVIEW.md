@@ -1,5 +1,35 @@
 # Tripatha performance review
 
+## Phase 8.7 value-range histograms (O36) on 500M Accumulo
+
+**14 December 2026 · Client `b94c55f` · 500M target (`b500m_`) · Eight Accumulo 2.1.6 tablet servers**
+
+**Value-range histograms (`query.valueranges.histograms=true`) cut `class-value-mid` wall time nearly in half (`222.2` vs `439.3` s, 1.98× faster) and cells by 2.77× (`2.46M` vs `6.81M`), while eliminating 1,000,000-cell `po` planning scans on both `class-value-mid` and `class-value-wide` (`planningEntries` `1,000,004 → 316`).** Backfilling `b500m_` via `RyaStoreDAO.backfillValueHistograms()` completed in **940.5 s** (15m 41s) without reloading data. Below-cap queries (`class-value`, `class-value-int`) kept identical plans and matched `nohist` within 1%.
+
+### Backfill and plan comparison (`--explain`)
+
+Before backfill, `b500m_` lacked the `valueranges.histograms` flag (`histogram unavailable`). Both `class-value-mid` (`?v > 40`, 265,142 rows) and `class-value-wide` (`?v > 0`, 2,643,166 rows) hit O25's 1,000,000-cell planning cap on `po`, fell back to the 12.02M predicate estimate, and planned a 2.91M × 12.02M `SubjectMergeJoin` + `RyaBatchedJoin` (6,814,932 total entries). After `backfillValueHistograms()`:
+
+| Query | Rows | `nohist` planning entries | `default` planning entries | `default` histogram est. | Plan change | Total entries (`nohist → default`) |
+| --- | ---: | ---: | ---: | ---: | --- | ---: |
+| `class-value` | 11,155 | 46,198 | 46,510 | 46,194 (≤ cap) | Unchanged (`ValueRangePattern` + prefetch) | 149,648 → 149,960 |
+| `class-value-int` | 10,678 | 133,707 | 133,944 | 132,105 (≤ cap) | Unchanged (`ValueRangePattern` + prefetch) | 336,780 → 337,017 |
+| `class-value-mid` | 265,142 | 1,000,004 | **316** | **1,098,321** (> cap) | **Flipped** from `SubjectMergeJoin` to `ValueRangePattern` + prefetch | **6,814,932 → 2,460,814 (−63.9%)** |
+| `class-value-wide` | 2,643,166 | 1,000,004 | **316** | **10,927,797** (> cap) | Kept `SubjectMergeJoin` (skipped 1M `po` scan) | **6,814,932 → 5,815,244 (−14.7%)** |
+
+### Timed comparison (`default` vs `nohist`)
+
+Alternating `default` and `nohist` (`query.valueranges.histograms=false`) in the same JVM (`--warmup 1 --runs 2 --timeout 900`, raw reports in `tripatha.loader/target/phase8/phase8.7/`):
+
+| Query | Variant | Rows | p50 (ms) | p90 (ms) | vs `default` | Query CPU (ms) | Scans | Ranges | Cells |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `class-value` | `default` | 11,155 | 6,169.0 | 6,520.4 | — | 113.3 | 328 | 92,208 | 149,960 |
+| `class-value` | `nohist` | 11,155 | 6,221.2 | 6,244.4 | +1% | 133.9 | 328 | 92,208 | 149,648 |
+| `class-value-int` | `default` | 10,678 | 15,848.5 | 16,607.4 | — | 315.0 | 930 | 264,216 | 337,017 |
+| `class-value-int` | `nohist` | 10,678 | 16,075.7 | 16,812.0 | +1% | 329.4 | 930 | 264,216 | 336,780 |
+| `class-value-mid` | `default` | 265,142 | **222,244.4** | 224,284.8 | — | **3,397.2** | 7,684 | 2,194,075 | **2,460,814** |
+| `class-value-mid` | `nohist` | 265,142 | **439,331.6** | 462,956.5 | **+98%** | **9,821.0** | 8,731 | 2,907,485 | **6,814,932** |
+
 ## Phase 8.6 selective suite (M3) and open-loop Accumulo concurrency
 
 **14 December 2026 · Client `d6c71ec` + `--write-queries` `--suite` fix · 500M target (`b500m_`) · Eight Accumulo 2.1.6 tablet servers**
