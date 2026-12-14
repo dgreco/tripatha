@@ -73,7 +73,7 @@ class RyaPropertiesTest {
         assertEquals(0, props.joinMergeSingle());
         assertEquals(0.0, props.joinMergeRatio());
         assertNull(props.joinLookupThreads());
-        assertFalse(props.adaptiveLookups());
+        assertTrue(props.adaptiveLookups());
         assertFalse(props.costBasedPrefetch());
         assertTrue(props.entityIndexServers());
         assertNull(props.joinMergeSlices());
@@ -92,8 +92,8 @@ class RyaPropertiesTest {
     }
 
     @Test
-    void lookupParallelismIsOptInAndCappedByTheConfiguredMaximum() {
-        assertTrue(bind(Map.of("tripatha.backend", "hbase", "tripatha.adaptive-lookups", "true")).adaptiveLookups());
+    void lookupParallelismCanBeDisabledAndIsCappedByTheConfiguredMaximum() {
+        assertFalse(bind(Map.of("tripatha.backend", "hbase", "tripatha.adaptive-lookups", "false")).adaptiveLookups());
         assertEquals(4, SparqlOperations.lookupThreads(4, 12, 1));
         assertEquals(3, SparqlOperations.lookupThreads(4, 12, 4));
         assertEquals(1, SparqlOperations.lookupThreads(4, 12, 64));
