@@ -94,7 +94,7 @@ public record RyaProperties(
         Integer joinMergeSlices,
         Long joinMergeSingle,
         Integer joinLookupThreads,
-        @DefaultValue("false") boolean adaptiveLookups,
+        @DefaultValue("true") boolean adaptiveLookups,
         Boolean joinPrefetchAhead,
         @DefaultValue("true") boolean joinCountUnused,
         @DefaultValue("false") boolean textIndex,
