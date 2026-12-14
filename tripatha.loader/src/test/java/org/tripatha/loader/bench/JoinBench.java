@@ -137,7 +137,7 @@ public final class JoinBench {
         final LoaderOptions dataset = LoaderOptions.parse(datasetArgs("load"), external ? System.getenv() : Map.of());
         final GenConfig gen = dataset.genConfig();
         if (settings.writeQueries != null) {
-            writeQueries(suite(new EntityGenerator(gen), false), settings.writeQueries);
+            writeQueries(suites(new EntityGenerator(gen)), settings.writeQueries);
             return;
         }
         // Validate the regression selection before opening or loading any store.
