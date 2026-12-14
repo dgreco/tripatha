@@ -1,5 +1,19 @@
 # Tripatha performance review
 
+## Phase 8.8 adaptive-lookups default, online writes, and maintenance on Accumulo
+
+**14 December 2026 · Client `5195145` + `adaptive-lookups=true` default · Eight Accumulo 2.1.6 tablet servers**
+
+- **Endpoint default change:** Flipped `tripatha.adaptive-lookups` default from `false` to `true` (`RyaProperties`, `application.yaml`, `README.md`, `ARCH.md`), following the Phase 8.5 (mixed star) and Phase 8.6 (multi-anchor selective open-loop) concurrency wins.
+- **Approximate sizes on 500M (`b500m_`):**
+  - `stats:approxInstances` (`approx-class`): **3.5 ms p50** (4.6 ms p90; 1 range, 1 cell).
+  - `stats:approxSize` (9 named graphs, ~399.9M triples in named graphs): **1,123.9 ms** cold skip-scan of `po`, **31.7–44.5 ms** cached.
+- **Online write path (`w10m_`, 10M triples, `--threads 16`, text + geo + entity indexes + stats + histograms):**
+  - `prepare` (quantile pre-splits + 16 entity shards + reference data): **22 s**.
+  - `load`: **9,998,249 triples in 11m 35s (14,368 triples/s)** sustained from one local client process against the 8-tserver cluster (initial burst 37k triples/s before compaction/flush backpressure).
+- **Maintenance (`DROP GRAPH` on `w10m_`):**
+  - Dropping `<urn:tripatha-gen:g/0>` (~997,369 triples across `spo`, `po`, `osp`, `eval`, `text`, `geo`, `entity`, `textcount`, `graphs`): **74.39 s** (~13,407 triples/s). `w10m_` was dropped afterwards.
+
 ## Phase 8.7 value-range histograms (O36) on 500M Accumulo
 
 **14 December 2026 · Client `b94c55f` · 500M target (`b500m_`) · Eight Accumulo 2.1.6 tablet servers**
