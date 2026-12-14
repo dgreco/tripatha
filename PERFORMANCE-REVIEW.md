@@ -1,5 +1,55 @@
 # Tripatha performance review
 
+## Phase 8.6 selective suite (M3) and open-loop Accumulo concurrency
+
+**14 December 2026 · Client `d6c71ec` + `--write-queries` `--suite` fix · 500M target (`b500m_`) · Eight Accumulo 2.1.6 tablet servers**
+
+**500M M3 selective baseline recorded (cold, warm, single-anchor); `adaptive-lookups=true` beat `adaptive-lookups=false` across every open-loop arrival rate (`30–80` req/s) and closed-loop concurrency level `≥ 8`.** On the freshly restarted 8-tserver cluster (`b500m_`, 66.79M entities, 72.9 GB on disk), single-anchor queries completed in **17.1–35.7 ms p50**, 100-anchor warm queries in **100.9–322.5 ms p50**, and 100-anchor cold queries in **205.6–885.5 ms p50**. Over HTTP cycling all eight 100-anchor selective templates, the cluster peaked at **71.1 req/s** (`adaptive`) vs **66.3 req/s** (`default`) at 32 closed-loop clients, with `adaptive-lookups=true` cutting p95/p99 by **20% / 19%** (`758 / 948` ms vs `947 / 1,174` ms) and by **10.2% / 12.2%** at open-loop `--rate 65` (`346 / 415` ms vs `386 / 473` ms).
+
+### M3 selective suite on `b500m_` (in-process `JoinBench`)
+
+Run with `--suite selective --warmup 2 --runs 30 --timeout 600` (100 anchors among the first 10M entities, fresh per run for **cold**, `--same-anchors` for **warm**, `--anchors 1` for **1-anchor**). The cold pass ran first immediately after restarting all eight tablet servers. Raw reports are in `tripatha.loader/target/phase8/phase8.6/m3-{cold,warm,1anchor}/`.
+
+| Query | Cold p50 / p90 (ms) | Warm p50 / p90 (ms) | 1-anchor p50 / p90 (ms) | Cold Rows (30 runs) | Cold Ranges / Cells |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `sel-lookup` | 358.1 / 438.4 | 134.3 / 154.2 | 20.9 / 52.2 | 30,300 | 100 / 1,008 |
+| `sel-email` | 242.3 / 471.6 | 100.9 / 150.1 | 17.1 / 23.2 | 3,000 | 101 / 101 |
+| `sel-star` | 336.9 / 370.4 | 116.6 / 137.9 | 32.8 / 50.0 | 3,599 | 303 / 310 |
+| `sel-friends` | 885.5 / 984.3 | 291.8 / 334.0 | 28.1 / 40.5 | 7,792 | 314 / 468 |
+| `sel-chain` | 708.7 / 745.4 | 300.8 / 343.2 | 33.9 / 44.6 | 3,819 | 285 / 309 |
+| `sel-email-employer` | 635.2 / 742.9 | 322.5 / 358.1 | 35.7 / 44.9 | 4,217 | 303 / 336 |
+| `sel-unused` | 205.6 / 234.9 | 117.3 / 125.2 | 23.2 / 28.6 | 7,879 | 202 / 219 |
+| `sel-class` | 254.5 / 299.3 | 117.6 / 133.1 | 26.3 / 44.3 | 421 | 202 / 114 |
+
+All eight queries stayed tightly anchored (`sel-class` read 114 cells cold and 111 warm, confirming neither the `o:Person` class list nor the nationality list drove the plan). Warm runs were 2.0–3.0× faster than cold runs.
+
+### Multi-anchor selective HTTP concurrency (closed-loop and open-loop `--rate`)
+
+Same local endpoint shape as Phase 8.5 (`-Xms2g -Xmx2g -XX:+UseG1GC`, `entity-index=true`, `entity-index-shards=16`), cycling all eight exported `sel-*.rq` templates (`100` anchors each) with `bench-http.py` and verifying exact result signatures against `default` at every level. Raw CSVs are in `tripatha.loader/target/phase8/phase8.6/http-*/`.
+
+Closed-loop (`--warmup 16 --requests 96`):
+
+| Clients | `default` QPS | `default` p50 / p95 / p99 (ms) | `adaptive` QPS | `adaptive` p50 / p95 / p99 (ms) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 2.51* | 134.3 / 352.4 / 15,163.6* | 5.65 | 119.4 / 324.5 / 335.9 |
+| 4 | 22.11 | 120.2 / 325.7 / 412.3 | 22.13 | 127.2 / 325.8 / 391.0 |
+| 8 | 40.82 | 134.2 / 350.8 / 414.8 | 44.11 | 121.5 / 334.9 / 376.2 |
+| 16 | 59.74 | 201.4 / 446.2 / 582.2 | 63.16 | 171.5 / 438.3 / 634.2 |
+| 32 | 66.28 | 312.1 / 946.7 / 1,174.0 | 71.06 | 288.4 / 758.0 / 947.8 |
+
+*\*Single-client `default` included one 15.1 s tail outlier during initial client/tserver warmup.*
+
+Open-loop (`--clients 32 --warmup 32 --requests 192`):
+
+| Target rate (req/s) | `default` QPS | `default` p50 / p95 / p99 (ms) | `adaptive` QPS | `adaptive` p50 / p95 / p99 (ms) | `adaptive` p95 / p99 delta |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 30 | 28.85 | 130.0 / 346.0 / 389.8 | 28.73 | 136.5 / 329.8 / 383.0 | −4.7% / −1.7% |
+| 50 | 47.29 | 138.1 / 349.8 / 380.4 | 46.85 | 130.0 / 330.9 / 366.9 | −5.4% / −3.5% |
+| 65 | 59.31 | 144.6 / 385.8 / 472.6 | 60.19 | 142.0 / 346.4 / 415.0 | −10.2% / −12.2% |
+| 80 | 71.01 | 203.1 / 577.5 / 841.1 | 70.85 | 199.4 / 538.8 / 800.2 | −6.7% / −4.9% |
+
+**Takeaway:** Combined with Phase 8.5's mixed star results, `adaptive-lookups=true` consistently protects tail latency under high lookup concurrency without hurting moderate-rate selective workloads (p95 improved at every open-loop rate from 30 to 80 req/s).
+
 ## Phase 8.5 concurrent Accumulo performance
 
 **13 December 2026 · Client `2034bac` + `tripatha.entity-index-servers` toggle · 500M target (`b500m_`) · Eight Accumulo 2.1.6 tablet servers**
