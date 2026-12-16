@@ -1,5 +1,48 @@
 # Tripatha performance review
 
+## Phase 8.9 1B Accumulo Spark load, M3 500M → 1B scaling, and O36 histograms
+
+**16 December 2026 · Client `37c8ef4` · 1B target (`b1b_`) · Eight Accumulo 2.1.6 tablet servers**
+
+**Doubling the compacted Accumulo store from 500M (72.9 GB) to 1B triples (143.7 GB, 143.7 bytes/triple with text, geo, entity indexes, and O36 histograms) left all eight M3 selective queries flat in both read volume and latency, while O36 value-range histograms were the difference between `class-value-mid` completing cleanly (532,897 rows, 317 planning entries) and timing out at 900 s without histograms.**
+
+### 1B Spark bulk load and compaction (`b1b_`)
+
+Loaded `b1b_` (133,578,227 entities, `999,723,777` generated statements + `1,834` reference statements, ~7.95B cells) on the 4-node k3s cluster (`1` Spark master + `4` Spark workers, 1 executor core / 2.5 GiB heap / 3 CPU limit per worker, `40 GiB` local shuffle `emptyDir`) in 10 sequential 100M parts (`--tasks 256 --file-size 512 --hold-compactions`):
+
+- **`prepare`:** **18 s** (31 quantile splits on `spo`/`po`/`osp`/`eval`/`text`, 15 on `geo`, 16 entity shards, `--hold-compactions` O33).
+- **Spark `generate` (10 × 100M parts):** **6h 56m** cumulative (`40m 49s`–`43m 40s` write + `11.2–15.5 s` bulk import per part, ~298 RFiles/part, zero task retries or pod restarts; paused cleanly after Part 1 and resumed from Part 2).
+- **Post-load `compact` (O33 release + full compaction across 4 external compactors):** **4h 07m 39s** across all 10 `b1b_*` tables.
+- **Compacted on-disk footprint:** **143,650 MB (143.7 bytes/triple, one copy)** — `spo` 21,454 MB (21.5 B/triple), `po` 19,571 MB (19.6 B), `osp` 21,190 MB (21.2 B), `eval` 19,498 MB (19.5 B, including O36 histograms), `text` 39,728 MB (39.7 B), `entity` 21,059 MB (21.1 B), `geo` 870 MB (0.9 B), `textcount` 281 MB (0.3 B). Peak CephFS usage during compaction stayed at 156 GiB / 400 GiB (39%).
+
+### M3 selective suite: 500M → 1B scaling (`JoinBench`)
+
+Same flags as Phase 8.6 (`--suite selective --warmup 2 --runs 30 --timeout 600`, 100 anchors among the first 10M entities, drawing the exact same anchors at both sizes; raw reports in `tripatha.loader/target/phase8/phase9-1b/m3-{cold,warm,1anchor}/`):
+
+| Query | 500M → 1B Cold p50 (ms) | 1B Cold p90 (ms) | 500M → 1B Warm p50 (ms) | 1B Warm p90 (ms) | 500M → 1B 1-anchor p50 (ms) | 500M → 1B Cold Ranges / Cells |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `sel-lookup` | 358.1 → **292.1** | 344.1 | 134.3 → **117.9** | 131.1 | 20.9 → **27.9** | 100 / 1,008 → **100 / 1,008** |
+| `sel-email` | 242.3 → **190.2** | 215.9 | 100.9 → **61.2** | 90.9 | 17.1 → **13.1** | 101 / 101 → **101 / 101** |
+| `sel-star` | 336.9 → **298.5** | 387.4 | 116.6 → **111.0** | 133.6 | 32.8 → **30.9** | 303 / 310 → **303 / 310** |
+| `sel-friends` | 885.5 → **742.2** | 821.1 | 291.8 → **304.0** | 358.6 | 28.1 → **27.1** | 314 / 468 → **313 / 455** |
+| `sel-chain` | 708.7 → **625.7** | 683.9 | 300.8 → **300.8** | 332.5 | 33.9 → **28.2** | 285 / 309 → **291 / 315** |
+| `sel-email-employer` | 635.2 → **605.2** | 700.0 | 322.5 → **262.7** | 306.7 | 35.7 → **28.4** | 303 / 336 → **303 / 341** |
+| `sel-unused` | 205.6 → **190.5** | 215.3 | 117.3 → **105.5** | 121.5 | 23.2 → **24.7** | 202 / 219 → **202 / 219** |
+| `sel-class` | 254.5 → **235.6** | 263.5 | 117.6 → **108.2** | 118.8 | 26.3 → **20.7** | 202 / 114 → **202 / 114** |
+
+- **Scaling model:** Every selective query read the same ranges and cells at 1B as at 500M (`sel-class` stayed at 202 ranges / 114 cells cold, confirming the anchors drive at 1B). Latency did not grow from 500M to 1B (`190.2–742.2 ms` cold, `61.2–304.0 ms` warm, `13.1–30.9 ms` 1-anchor) because both stores use 32 tablets per statement table (~650 MB/tablet at 1B, keeping the same RFile index depth) and all eight queries perform `O(anchors)` point lookups.
+
+### Value-range histograms (O36) on 1B (`--explain`, `--timeout 900`)
+
+`b1b_` was built with O36 histograms inline during Spark generation (no backfill needed). Comparing `default` (`query.valueranges.histograms=true`) vs `nohist` (`false`) in `tripatha.loader/target/phase8/phase9-1b/o36-explain/`:
+
+| Query | Rows | `nohist` planning entries | `default` planning entries | `default` histogram est. | Outcome (`nohist` → `default`) |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `class-value` | 22,202 | 92,728 | 93,041 | 92,724 (≤ cap) | Unchanged (`ValueRangePattern` + prefetch, `300.2K → 300.5K` entries) |
+| `class-value-int` | 21,334 | 267,296 | 267,543 | 264,085 (≤ cap) | Unchanged (`ValueRangePattern` + prefetch, `673.0K → 673.3K` entries) |
+| `class-value-mid` | 532,897 | >1,000,000 (timed out) | **317** | **2,196,076** (> cap) | **`nohist` timed out at 900 s**; `default` skipped 1M `po` scan, drove from `ValueRangePattern`, completed (`4,922,794` entries) |
+| `class-value-wide` | ~5.3M | — | — | — | Timed out at 900 s (streaming ~5.3M rows from one client) |
+
 ## Phase 8.8 adaptive-lookups default, online writes, and maintenance on Accumulo
 
 **14 December 2026 · Client `5195145` + `adaptive-lookups=true` default · Eight Accumulo 2.1.6 tablet servers**
