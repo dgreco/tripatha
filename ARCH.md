@@ -2204,7 +2204,7 @@ On 2026-11-19, before the work of 20.2.4, 20.2.5, 20.2.7 and 20.5, the same comp
 **What the store weighs at scale.** Compacted on the user's 8-tserver Accumulo cluster with text, geo, and entity indexes:
 - **On disk:** 145.8 bytes per triple at 500M (`b500m_`), **143.7 bytes per triple at 1B (`b1b_`, 143,650 MB total including O36 histograms, [Phase 8.9](PERFORMANCE-REVIEW.md#phase-89-1b-accumulo-spark-load-m3-500m--1b-scaling-and-o36-histograms))**, one copy, so about **144 TB at 10^12**. Per triple at 1B: `spo` 21.5 B, `po` 19.6, `osp` 21.2, `eval` 19.5, `text` 39.7, `entity` 21.1, `geo` 0.9, `textcount` 0.3.
 - **One client's reads (500M):** a long scan of `spo` ran at 147,000 cells a second cold and 160,000 warm. A lookup alone took 12.2 ms cold and 9.1 ms warm (p50). 1,000 lookups in one batch took 2.9 s on one thread and 0.28 s on 16.
-- **500M → 1B selective scaling (M3):** doubling the store from 500M to 1B kept ranges and cells invariant across all eight selective queries and latency flat (100-anchor cold `190.2–742.2 ms`, warm `61.2–304.0 ms`, 1-anchor `13.1–30.9 ms`).
+- **500M → 1B selective scaling (M3):** doubling the store from 500M to 1B kept ranges and cells invariant across all eight selective queries and latency flat (100-anchor cold `190.2–742.2 ms`, warm `61.2–304.0 ms`, 1-anchor `13.1–30.9 ms`). Over HTTP (`adaptive-lookups=true` default), the 8-tserver cluster sustained **81.9 req/s** at 32 closed-loop clients (`648.2 ms` p95) and **74.3 req/s** at 80 req/s open-loop (`312.6 ms` p95 / `350.8 ms` p99); `stats:approxInstances` took `5.1–8.5 ms` and `stats:approxSize` `21.25 s` cold / `31.6–41.3 ms` cached.
 
 #### 20.1.1 Local validation on 12 December 2026
 

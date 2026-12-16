@@ -267,6 +267,7 @@ footer a:hover { color: var(--fg); }
     </a>
     <nav class="nav-links" aria-label="Sections">
       <a class="hide-sm" href="#benchmark">Benchmark</a>
+      <a class="hide-sm" href="#cluster">At 1B</a>
       <a class="hide-sm" href="#inside">Inside</a>
       <a class="hide-sm" href="#start">Get started</a>
       <a class="gh" href="https://github.com/dgreco/tripatha">GitHub</a>
@@ -359,6 +360,34 @@ footer a:hover { color: var(--fg); }
         </div>
       </div>
       <p class="score-note" style="margin-top: 22px; max-width: 75ch">Measured on 2026-12-12 at commit <span style="font-family: var(--mono)">b400107</span>, one engine at a time on one machine (12 cores, macOS, NVMe): the median of 10 timed runs to the last byte of a TSV result over HTTP, with a warm cache. All three engines held the same statements, and every query returned the same rows on all three. QLever leads on L2, L5, S4, C2 and C3, and Oxigraph on S3, S6, F2, F3, F4 and F5. One benchmark on one machine is a guide, not a ranking. <a href="https://github.com/dgreco/tripatha#benchmarks">The full report, and how to run it yourself</a>.</p>
+    </div>
+  </section>
+
+  <section id="cluster" aria-labelledby="cluster-title">
+    <div class="wrap">
+      <div class="section-head">
+        <p class="eyebrow">Accumulo cluster · 1,000,000,000 triples · 8 tablet servers on 4 ARM64 nodes</p>
+        <h2 id="cluster-title">Doubling 500M to 1B triples kept selective latency flat.</h2>
+        <p>Bulk-loaded with Spark onto eight 2 GiB Accumulo tablet servers with text, geo, entity indexes and value-range histograms. Every selective query touched the same ranges and cells at 1B as at 500M.</p>
+      </div>
+      <div class="race">
+        <article class="race-card">
+          <div><h3>Compact on disk</h3><p class="sub">all 10 tables, including 3 secondary indexes</p></div>
+          <p class="verdict"><em class="num">143.7 B</em> / triple</p>
+          <p class="sub">143.7 GB total at 1B (down from 145.8 B/triple at 500M) — about 144 TB per copy at 10¹².</p>
+        </article>
+        <article class="race-card">
+          <div><h3>500M → 1B selective latency</h3><p class="sub">8 anchored queries, same anchors at both sizes</p></div>
+          <p class="verdict"><em class="num">13–31 ms</em> 1-anchor</p>
+          <p class="sub">100-anchor warm p50: 61–304 ms (vs 101–323 ms at 500M). Cold p50: 190–742 ms (vs 206–886 ms).</p>
+        </article>
+        <article class="race-card">
+          <div><h3>1B HTTP concurrency</h3><p class="sub">100-anchor selective mix, adaptive lookups</p></div>
+          <p class="verdict"><em class="num">81.9 req/s</em> at 32 clients</p>
+          <p class="sub">74.3 req/s at 80 req/s open-loop with 313 ms p95 (351 ms p99). Histograms cut range planning from &gt;1M to 317 cells.</p>
+        </article>
+      </div>
+      <p class="score-note" style="margin-top: 22px; max-width: 78ch">Measured on 2026-12-16 at commit <span style="font-family: var(--mono)">37c8ef4</span> on a 4-node k3s cluster (8 × Accumulo 2.1.6 tablet servers, 4 × Spark 4.2.1 workers). <a href="https://github.com/dgreco/tripatha/blob/main/PERFORMANCE-REVIEW.md#phase-89-1b-accumulo-spark-load-m3-500m--1b-scaling-and-o36-histograms">Full 1B report and 500M → 1B tables</a>.</p>
     </div>
   </section>
 
