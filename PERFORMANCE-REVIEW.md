@@ -43,6 +43,34 @@ Same flags as Phase 8.6 (`--suite selective --warmup 2 --runs 30 --timeout 600`,
 | `class-value-mid` | 532,897 | >1,000,000 (timed out) | **317** | **2,196,076** (> cap) | **`nohist` timed out at 900 s**; `default` skipped 1M `po` scan, drove from `ValueRangePattern`, completed (`4,922,794` entries) |
 | `class-value-wide` | ~5.3M | — | — | — | Timed out at 900 s (streaming ~5.3M rows from one client) |
 
+### 1B HTTP concurrency and approximate sizes (`tripatha.sparql`, `adaptive-lookups=true` default)
+
+Same local endpoint shape as Phase 8.6 (`-Xms2g -Xmx2g -XX:+UseG1GC`, `entity-index=true`, `entity-index-shards=16`, `adaptive-lookups=true` default), cycling the same eight 100-anchor `sel-*.rq` templates (`tripatha.loader/target/phase8/phase9-1b/http-*/`):
+
+- **Approximate sizes on 1B (`b1b_`):**
+  - `stats:approxSize` (8 named graphs, ~799.85M triples in named graphs): **21.25 s** cold skip-scan of `po`, **31.6–41.3 ms** cached.
+  - `stats:approxInstances` (`o:Person`, `34,730,339` instances): **8.5 ms** cold, **5.1–5.7 ms** cached.
+- **Closed-loop HTTP (`--warmup 16 --requests 96`):**
+
+| Clients | 1B QPS | 1B Wall p50 / p95 / p99 (ms) | 500M `adaptive` QPS / p95 (ms) |
+| ---: | ---: | ---: | ---: |
+| 1 | 6.28 | 111.9 / 287.4 / 314.9 | 5.65 / 324.5 |
+| 4 | 24.79 | 110.0 / 295.7 / 305.2 | 22.13 / 325.8 |
+| 8 | 45.93 | 118.8 / 317.9 / 333.3 | 44.11 / 334.9 |
+| 16 | **77.46** | **134.3 / 335.9 / 402.6** | 63.16 / 438.3 |
+| 32 | **81.89** | **264.8 / 648.2 / 750.4** | 71.06 / 758.0 |
+
+- **Open-loop HTTP (`--clients 32 --warmup 32 --requests 192`):**
+
+| Target rate (req/s) | 1B QPS | 1B Wall p50 / p95 / p99 (ms) | 500M `adaptive` QPS / p95 (ms) |
+| ---: | ---: | ---: | ---: |
+| 30 | 29.19 | 122.7 / 307.1 / 340.0 | 28.73 / 329.8 |
+| 50 | 47.22 | 116.8 / 294.2 / 333.3 | 46.85 / 330.9 |
+| 65 | **61.38** | **123.0 / 301.4 / 336.6** | 60.19 / 346.4 |
+| 80 | **74.31** | **119.4 / 312.6 / 350.8** | 70.85 / 538.8 |
+
+At 1B triples, the 8-tserver cluster held **81.9 req/s** closed-loop (32 clients) and **74.3 req/s** open-loop with **312.6 ms p95** (`350.8 ms` p99) — matching and outperforming the 500M Phase 8.6 baseline across every level.
+
 ## Phase 8.8 adaptive-lookups default, online writes, and maintenance on Accumulo
 
 **14 December 2026 · Client `5195145` + `adaptive-lookups=true` default · Eight Accumulo 2.1.6 tablet servers**
