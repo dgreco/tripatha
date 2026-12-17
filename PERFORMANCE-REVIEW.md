@@ -1,5 +1,48 @@
 # Tripatha performance review
 
+## Phase 8.11 Multi-client online ingest, batch rebuild (O5), and 1B intersection optimizations (O39, O40)
+
+**17 December 2026 · Client `1.1.0-SNAPSHOT` + iterator JAR `2056a5bdc50c` · 20M (`w20m_`) and 1B (`b1b_`) · Eight Accumulo 2.1.6 tablet servers**
+
+**Short-circuiting entity-index leapfrog back to the shortest list on any target advance (O39) and scaling `joinMergeSlices` alongside `joinLookupThreads` under `adaptive-lookups=true` (O40) lifted 1B concurrent star-intersection throughput by +69% at 32 clients (`1.00 → 1.69` req/s, exceeding the previous 500M peak on twice the data), cut p50/p95 latency nearly in half (`26.21 → 13.09 s` p50, `31.67 → 18.91 s` p95), and reduced tablet-server CPU by 44% (`927.0 → 517.8 s`). On the write/maintenance path, 4-client parallel online ingest confirmed the 8-tserver cluster's ~15k triples/s write ceiling (`15,027` vs `14,368` triples/s single-client), while a 5-phase batch `rebuild` (O5) rebuilt the full-text index of 20M triples in 75 s (~267k triples/s end-to-end).**
+
+### 1B before/after: shortest-first leapfrog short-circuit (O39) + adaptive merge slices (O40)
+
+Same `b1b_` store (194/194 tablets online), same four star queries (`class-2`, `class-3`, `class-attrs`, `class-3-count`), and exact SHA-256 signature verification against the Phase 8.10 `smoke-server` reference (`--warmup 8 --requests 32 --timeout 300`; raw outputs in `tripatha.loader/target/phase8/phase9-1b/intersection/server-default-opt/`):
+
+| Clients | Before → After QPS | Before → After Wall p50 / p95 (s) | Before → After TServer CPU (s) | Before → After TServer Mem (MiB) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.22 → **0.38** (+73%) | 3.37 / 18.05 → **1.22 / 17.37** | 752.0 → **576.5** (−23%) | 1035–1286 → **920–1043** |
+| 2 | 0.41 → **0.76** (+85%) | 3.33 / 20.02 → **1.69 / 14.13** | 763.7 → **467.6** (−39%) | 1040–1288 → **922–1044** |
+| 4 | 0.73 → **1.19** (+63%) | 3.63 / 19.80 → **2.22 / 10.46** | 799.4 → **466.6** (−42%) | 1045–1288 → **925–1046** |
+| 8 | 0.98 → **0.98** (0%) | 5.85 / 18.54 → **5.67 / 17.55** | 891.2 → **462.0** (−48%) | 1054–1289 → **928–1048** |
+| 16 | 1.02 → **1.41** (+38%) | 13.04 / 27.25 → **6.93 / 22.27** | 923.4 → **504.7** (−45%) | 1063–1292 → **934–1065** |
+| 32 | 1.00 → **1.69** (+69%) | 26.21 / 31.67 → **13.09 / 18.91** | 927.0 → **517.8** (−44%) | 1073–1293 → **948–1066** |
+
+Per-template median wall latency (s), before → after:
+
+| Clients | `class-2` | `class-3` | `class-attrs` | `class-3-count` |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.58 → **0.43** | 3.38 → **1.21** (**2.8×**) | 11.43 → **2.75** (**4.2×**) | 2.84 → **1.68** (**1.7×**) |
+| 4 | 0.98 → **0.78** | 3.59 → **2.17** | 9.50 → **5.66** | 3.58 → **2.23** |
+| 16 | 7.43 → **3.31** | 14.37 → **7.00** | 23.07 → **15.31** | 13.55 → **6.87** |
+| 32 | 10.17 → **6.92** | 27.02 → **13.25** (**2.0×**) | 30.25 → **18.65** (**1.6×**) | 26.16 → **13.14** (**2.0×**) |
+
+- **Why O39 helped so much on 3-list stars:** In `EntityIntersectingIterator`, `RocksIntersection`, and HBase `Leapfrog`, advancing `target` when list `i` missed did not restart the loop at `lists[0]`, so `lists[2]` (34.7M `a o:Person` postings) was sought on every `lists[1]` miss. Breaking back to `lists[0]` ensures later lists are only sought once all shorter lists agree.
+- **Why O40 helped at 16–32 clients:** Scaling `joinMergeSlices` alongside `joinLookupThreads` in `SparqlOperations` prevented 32 concurrent star queries from opening 128 simultaneous shard-intersection threads, keeping tserver memory at `948–1,066 MiB` and sustaining `14.47` aggregate cores cleanly at 32 clients.
+
+### Multi-client online ingest (`w20m_`) and 5-phase batch `rebuild` (O5)
+
+- **Multi-client online ingest (`w20m_`, 20M triples, 4 concurrent k8s loader pods × `--threads 16` = 64 writer threads, text + geo + entity indexes + stats + histograms):**
+  - `prepare` (quantile splits + 16 entity shards + reference data): **38 s**.
+  - `load` (`--part 0..3 --parts 4`): **19,994,647 triples in 22m 11s (15,027 triples/s aggregate; `3,793–3,820` triples/s per pod)**, `6,689.5` tserver CPU-s (`5.03` avg cores), tserver memory pinned at `1,846–2,045 MiB` (2 GiB limit) under minor-compaction/flush backpressure. Adding 4× clients yielded only `+4.6%` over Phase 8.8's single-client 16-thread rate (`14,368 triples/s`), confirming one 16-thread client already saturates this 8-tserver cluster's online write ceiling.
+- **Resumable 5-phase batch `rebuild` (O5) on `w20m_` (redefining `--text-predicates` to rebuild `w20m_text` + `w20m_textcount` from all 20M `w20m_spo` statements on 1 pod, `--threads 8`):**
+  - **Sort:** `19,996,481` statements across 32 `spo` ranges in **56.7 s** (**352,410 statements/s**, 64 runs).
+  - **Merge:** split `w20m_text` at 31 rows; merged 33 RFiles (`6,680,736` cells) in **15.8 s**.
+  - **Import:** natively bulk-imported 33 RFiles in **1.9 s**.
+  - **Finish:** replayed 0 concurrent deletes in **0.3 s** → `[TEXT] READY`.
+  - **Total:** **~75 s** end-to-end (~267k triples/s on 1 pod; `w20m_` dropped cleanly afterwards).
+
 ## Phase 8.10 1B concurrent server-side intersection on Accumulo
 
 **17 December 2026 · Client `bce5181` (`1.1.0-SNAPSHOT`) · 1B target (`b1b_`) · Eight Accumulo 2.1.6 tablet servers**
