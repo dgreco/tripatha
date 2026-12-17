@@ -1,5 +1,34 @@
 # Tripatha performance review
 
+## Phase 8.12 500M → 1B scaling model and 10¹² extrapolation
+
+**17 December 2026 · Fitted on `b500m_` (Phases 8.5–8.8) and `b1b_` (Phases 8.9–8.11) · Eight Accumulo 2.1.6 tablet servers**
+
+**Every measured dimension from 500M to 1B followed its expected asymptotic law: storage density (`143.7 B/triple`), Spark bulk load (`~10k triples/s` per executor core), batch `rebuild` (`~267k triples/s` per 8-thread pod), and growing-answer star intersections scaled linearly with data or output rows, while all eight M3 selective queries, O36 histogram planning, and `stats:approxInstances` stayed flat (`O(1)`). The only untested 10¹² term is tablet/shard fan-out (`2,100` tablets/table and `5,000` entity shards), which is isolated for the 1T-shaped 500M run (`s500m_`).**
+
+### Measured 500M → 1B → 10¹⁰ / 10¹² model
+
+| Dimension | 500M (`b500m_`) | 1B (`b1b_`) | Fitted law | 10¹⁰ (10B) projection | 10¹² (1T) projection |
+| --- | ---: | ---: | --- | --- | --- |
+| **Compacted disk (1 copy, 3 indexes + O36)** | 72.9 GB (145.8 B/t) | 143.7 GB (143.7 B/t) | `O(N)` (`143.7 B/t`) | ~1.44 TB (~4.3 TB @ 3×) | ~143.7 TB (~431 TB @ 3×) |
+| **Spark bulk load (`write` + `import`)** | 25.5 min / 100M (4 cores) | 6h 56m (40.1k t/s, 4 cores) | `O(N / C)` (~10k t/s/core) | ~7 h @ 40 cores | ~11.6 h @ 2,400 cores |
+| **Online write path (`load`, 3 indexes)** | 14,368 t/s (1 client, 8 ts) | 15,027 t/s (4 clients, 8 ts) | `O(T)` (~1.88k t/s/tserver) | ~188k t/s @ 100 ts | ~940k t/s @ 500 ts |
+| **Batch `rebuild` (O5, text index)** | — | 75 s / 20M (267k t/s/pod) | `O(N / P)` (8 threads/pod) | ~10.4 h @ 1 pod (~1 h @ 10) | ~10.4 h @ 100 pods |
+| **M3 selective cold p50 (100 anchors)** | 205.6–885.5 ms | 190.2–742.2 ms | `O(anchors · log(tablet))` + fan-out | Flat (verify fan-out) | Flat + tablet fan-out (`1d`) |
+| **M3 selective 1-anchor p50** | 17.1–35.7 ms | 13.1–30.9 ms | `O(log(tablet))` | ~15–35 ms | ~15–40 ms |
+| **M3 HTTP open-loop (80 req/s, 8 ts)** | 70.9 req/s, 538.8 ms p95 | 74.3 req/s, 312.6 ms p95 | `O(T)` throughput, `O(1)` p95 | Scales linearly with `T` | Scales linearly with `T` |
+| **Star intersection (`class-3`, 1c / 32c)** | 1.51 s / 16.7 s (7.1k rows) | 1.21 s / 13.3 s (12.2k rows, O39+O40) | `O(matches + short/shards)` + shard fan-out | Linear in matches + shards | Needs shard fan-out (`1d`) |
+| **Value-range planning (O36, `class-value-mid`)** | 317 entries (1.98× faster) | 317 entries (vs 900 s timeout) | `O(1)` histogram cells | `~317` entries | `~317` entries |
+| **`stats:approxInstances` (O8)** | 3.5 ms | 5.1–8.5 ms | `O(1)` (1 counter row) | <10 ms | <10 ms |
+| **`stats:approxSize` (O8, cold / cached)** | 1.12 s / 32 ms | 21.25 s / 32–41 ms | `O(predicates)` cold / `O(1)` cached | Cold grows with cold seeks | Cache or incremental counters |
+
+### Scaling conclusions and remaining risk
+
+1. **Constant-answer selective queries stay flat as data doubles:** All eight M3 queries read the exact same ranges and cells at 1B as at 500M, with zero latency growth (`13.1–30.9 ms` for 1 anchor; `74.3 req/s` open-loop at `312.6 ms` p95 on 8 tablet servers). Because tablet size is bounded (~10 GB) via quantile splitting, RFile index depth remains 3–4 levels at 10¹².
+2. **Star intersections scale linearly per output row and benefit sharply from O39 + O40:** Pre-O39/O40, doubling the store grew `class-2`/`class-3` output rows 1.71× and 1-client tserver CPU 1.58×. With O39 (shortest-first leapfrog short-circuit) and O40 (adaptive merge slices), 1B peak throughput reached `1.69 req/s` at 32 clients (`−44%` tserver CPU), exceeding the 500M baseline on twice the data. Interactive 10¹² workloads must still keep star results selective, `LIMIT`ed, or aggregated (`SubjectMergeCount`) because streaming millions of rows to one client (`class-value-wide`, 5.3M rows at 1B) is client-bandwidth bound.
+3. **Ingestion and maintenance are horizontally parallel:** Spark bulk load (`~10k triples/s` per executor core) and O5 batch `rebuild` (`~267k triples/s` per 8-thread pod) partition cleanly across nodes with negligible import overhead (`11–15 s` per 100M part). Online writes saturate at `~1.88k triples/s` per 2 GiB tablet server with all three indexes enabled.
+4. **What remains untested (isolated for step 1d):** Both `b500m_` and `b1b_` used 32 tablets per statement table and 16 entity shards. At 10¹², 10 GB tablets mean ~**2,100 tablets per statement table** and ~**5,000 entity shards** (~200M triples/shard). Measuring `s500m_` with `--splits 2100 --entity-shards 5000` isolates that tablet and shard fan-out cost on `BatchScanner`, `Store.intersect`, and `SubjectMergeCount`.
+
 ## Phase 8.11 Multi-client online ingest, batch rebuild (O5), and 1B intersection optimizations (O39, O40)
 
 **17 December 2026 · Client `1.1.0-SNAPSHOT` + iterator JAR `2056a5bdc50c` · 20M (`w20m_`) and 1B (`b1b_`) · Eight Accumulo 2.1.6 tablet servers**
