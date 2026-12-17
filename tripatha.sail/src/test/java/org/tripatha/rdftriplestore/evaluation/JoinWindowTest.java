@@ -17,9 +17,13 @@ package org.tripatha.rdftriplestore.evaluation;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
+import org.eclipse.rdf4j.query.algebra.Distinct;
+import org.eclipse.rdf4j.query.algebra.EmptySet;
 import org.eclipse.rdf4j.query.algebra.Join;
+import org.eclipse.rdf4j.query.algebra.LeftJoin;
 import org.eclipse.rdf4j.query.algebra.Order;
 import org.eclipse.rdf4j.query.algebra.Projection;
+import org.eclipse.rdf4j.query.algebra.Reduced;
 import org.eclipse.rdf4j.query.algebra.Slice;
 import org.junit.jupiter.api.Test;
 
@@ -55,5 +59,30 @@ class JoinWindowTest {
         slice.setOffset(2);
         slice.setLimit(Long.MAX_VALUE);
         assertEquals(64, JoinWindow.forJoin(join, 1000).first());
+    }
+
+    @Test
+    void propagatesThroughDistinctAndReduced() {
+        final Join join = new Join();
+        final Projection proj = new Projection();
+        proj.setArg(join);
+        new Slice(new Distinct(proj), 0, 10);
+        assertEquals(10, JoinWindow.forJoin(join, 1000).first());
+
+        final Join reducedJoin = new Join();
+        new Slice(new Reduced(reducedJoin), 2, 5);
+        assertEquals(7, JoinWindow.forJoin(reducedJoin, 1000).first());
+    }
+
+    @Test
+    void doesNotPropagateThroughOuterJoinOrOptional() {
+        final Join inner = new Join();
+        final Join outer = new Join(inner, new EmptySet());
+        new Slice(outer, 0, 10);
+        assertEquals(64, JoinWindow.forJoin(inner, 1000).first());
+
+        final Join underOptional = new Join();
+        new Slice(new LeftJoin(underOptional, new EmptySet()), 0, 10);
+        assertEquals(64, JoinWindow.forJoin(underOptional, 1000).first());
     }
 }
