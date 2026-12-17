@@ -255,6 +255,7 @@ public final class EntityIntersectingIterator implements SortedKeyValueIterator<
                 if (!Arrays.equals(head, target)) {
                     target = head;
                     agreed = false;
+                    break;
                 }
             }
         } while (!agreed);

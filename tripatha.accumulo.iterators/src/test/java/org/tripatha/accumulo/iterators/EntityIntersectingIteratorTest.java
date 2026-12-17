@@ -160,6 +160,55 @@ public class EntityIntersectingIteratorTest {
         assertEquals("1,1", copy.getTopValue().toString());
     }
 
+    @Test
+    public void skipsSeekingThirdListUntilEarlierListsAgree() throws Exception {
+        for (int i = 0; i < 20; i++) {
+            posting("0", A, String.format("s%03d", i * 2), "", "");
+            posting("0", B, String.format("s%03d", i * 2 + 1), "", "");
+        }
+        posting("0", A, "s099", "", "");
+        posting("0", B, "s099", "", "");
+        for (int i = 0; i < 100; i++) {
+            posting("0", C, String.format("s%03d", i), "", "");
+        }
+        final int[] seeksToC = {0};
+        final Text cText = new Text(C);
+        final org.apache.accumulo.core.iterators.SortedKeyValueIterator<Key, Value> counting = new SortedMapIterator(postings) {
+            @Override
+            public void seek(final Range range, final java.util.Collection<org.apache.accumulo.core.data.ByteSequence> cfs,
+                    final boolean inclusive) throws java.io.IOException {
+                if (range.getStartKey() != null && range.getStartKey().compareColumnFamily(cText) == 0) {
+                    seeksToC[0]++;
+                }
+                super.seek(range, cfs, inclusive);
+            }
+
+            @Override
+            public SortedMapIterator deepCopy(final org.apache.accumulo.core.iterators.IteratorEnvironment env) {
+                return new SortedMapIterator(postings) {
+                    @Override
+                    public void seek(final Range range,
+                            final java.util.Collection<org.apache.accumulo.core.data.ByteSequence> cfs,
+                            final boolean inclusive) throws java.io.IOException {
+                        if (range.getStartKey() != null && range.getStartKey().compareColumnFamily(cText) == 0) {
+                            seeksToC[0]++;
+                        }
+                        super.seek(range, cfs, inclusive);
+                    }
+                };
+            }
+        };
+        final EntityIntersectingIterator it = new EntityIntersectingIterator();
+        it.init(counting, Map.of(EntityIntersectingIterator.TERMS, EntityIntersectingIterator.encodeTerms(List.of(
+                A.getBytes(StandardCharsets.UTF_8), B.getBytes(StandardCharsets.UTF_8), C.getBytes(StandardCharsets.UTF_8)))), null);
+        it.seek(new Range(), Set.of(), false);
+        assertEquals(new Key("0", "", "s099"), it.getTopKey());
+        it.next();
+        org.junit.jupiter.api.Assertions.assertFalse(it.hasTop());
+        // Only openRow (at empty) + 1 seek at the single agreed match s099: never sought during the 20 A/B disagreements.
+        assertEquals(2, seeksToC[0]);
+    }
+
     // ------------------------------------------------------------------ helpers
 
     private void posting(final String shard, final String term, final String subject, final String graph, final String label) {

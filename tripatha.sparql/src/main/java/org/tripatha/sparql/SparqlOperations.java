@@ -53,8 +53,9 @@ final class SparqlOperations {
             }
             final int active = activeQueries.incrementAndGet();
             try {
-                conf.setJoinLookupThreads(lookupThreads(conf.getJoinLookupThreads(),
-                        Runtime.getRuntime().availableProcessors(), active));
+                final int processors = Runtime.getRuntime().availableProcessors();
+                conf.setJoinLookupThreads(lookupThreads(conf.getJoinLookupThreads(), processors, active));
+                conf.setJoinMergeSlices(lookupThreads(conf.getJoinMergeSlices(), processors, active));
                 results.write(query);
             } finally {
                 activeQueries.decrementAndGet();

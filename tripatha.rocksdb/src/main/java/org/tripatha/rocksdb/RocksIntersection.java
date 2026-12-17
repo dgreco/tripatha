@@ -177,6 +177,7 @@ final class RocksIntersection implements CellScanner {
                 if (!Arrays.equals(head, target)) {
                     target = head;
                     agreed = false;
+                    break;
                 }
             }
         } while (!agreed);

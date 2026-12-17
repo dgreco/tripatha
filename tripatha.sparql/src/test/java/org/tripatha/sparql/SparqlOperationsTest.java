@@ -59,6 +59,8 @@ class SparqlOperationsTest {
             endpoint.query(TEXT, REQUEST, other);
             assertEquals(Math.max(1, cores / 2), second.getJoinLookupThreads());
             assertEquals(cores, first.getJoinLookupThreads());
+            assertEquals(Math.max(1, cores / 2), second.getJoinMergeSlices());
+            assertEquals(cores, first.getJoinMergeSlices());
             throw new IOException("client disconnected");
         }).when(stream).write(query);
         assertThrows(IOException.class, () -> endpoint.query(TEXT, REQUEST, stream));
@@ -67,11 +69,13 @@ class SparqlOperationsTest {
         endpoint.query(TEXT, REQUEST, other);
         verify(three).close();
         assertEquals(cores, third.getJoinLookupThreads());
+        assertEquals(cores, third.getJoinMergeSlices());
     }
 
     @SuppressWarnings("unchecked")
     private static SailRepositoryConnection connection(final StoreRdfConfiguration conf, final Query query) {
         conf.setJoinLookupThreads(Runtime.getRuntime().availableProcessors());
+        conf.setJoinMergeSlices(Runtime.getRuntime().availableProcessors());
         final RdfCloudTripleStoreConnection<StoreRdfConfiguration> sail = mock(RdfCloudTripleStoreConnection.class);
         when(sail.getConf()).thenReturn(conf);
         final var connection = mock(SailRepositoryConnection.class);

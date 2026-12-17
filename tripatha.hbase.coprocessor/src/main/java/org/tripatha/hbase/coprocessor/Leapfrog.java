@@ -79,6 +79,7 @@ final class Leapfrog {
                     if (Arrays.compareUnsigned(head, target) > 0) {
                         target = head;
                         agreed = false;
+                        break;
                     }
                 }
             } while (!agreed);
