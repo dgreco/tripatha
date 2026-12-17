@@ -2236,7 +2236,7 @@ The entries of this section make a join's lookups few and large, then keep the c
 
 **Windows that grow** (O15). The first fetch is at most 64 rows, reduced for a small slice as described in section 13.2. The following windows double up to `query.join.batchsize` (1,000).
 
-**Measured on 13 December 2026.** On the warm 10M RocksDB store, `chain-limit` returned the same ten rows with 13 ranges and 35 cells, down from 67 ranges and 209 cells. The two median pairs were 0.461 → 0.310 ms and 0.500 → 0.269 ms. Unlimited joins retain the original growth schedule.
+**Measured on 13 December 2026.** On the warm 10M RocksDB store, `chain-limit` returned the same ten rows with 13 ranges and 35 cells, down from 67 ranges and 209 cells. The two median pairs were 0.461 → 0.310 ms and 0.500 → 0.269 ms. Unlimited joins retain the original growth schedule. On 17 December 2026, `JoinWindow.forJoin` was extended to walk through `Distinct`, `Reduced`, and `MultiProjection` (still stopping at outer `Join`/`LeftJoin` to avoid extra round trips on selective inner joins): on 1B Accumulo (`b1b_`), `SELECT DISTINCT … LIMIT 10` dropped from `89.8 → 34.1 ms` p50 (2.6× faster) with zero regression on 3-hop (`38.1 → 37.4 ms`) and `OPTIONAL` (`42.6 → 35.3 ms`) `LIMIT 10` queries.
 
 **When it applies:** a join whose right side is a plain statement pattern, maybe under filters, with no `FROM` dataset, no merge join, no change of variable scope and no `query.limit` ([section 13.3](#133-when-a-join-is-batched)). Otherwise RDF4J's own join runs.
 
