@@ -239,6 +239,38 @@ public class SubjectMergeOptimizerTest {
         }
     }
 
+    @Test
+    public void distributesInferredSubPropertyAndSubClassStarsIntoMergeJoins() {
+        final IRI subP = VF.createIRI("urn:subP");
+        final var fsp = new org.tripatha.rdftriplestore.utils.FixedStatementPattern(
+                Var.of("u"), Var.of("c-u", org.eclipse.rdf4j.model.vocabulary.RDFS.SUBPROPERTYOF, true, true), Var.of("c-p", P, true, true));
+        fsp.statements.add(VF.createStatement(P, org.eclipse.rdf4j.model.vocabulary.RDFS.SUBPROPERTYOF, P));
+        fsp.statements.add(VF.createStatement(subP, org.eclipse.rdf4j.model.vocabulary.RDFS.SUBPROPERTYOF, P));
+        final var inferred = new org.tripatha.rdftriplestore.inference.InferJoin(
+                fsp, new org.tripatha.rdftriplestore.inference.DoNotExpandSP(Var.of("x"), Var.of("u"), Var.of("c-a", A, true, true)));
+        final QueryRoot root = new QueryRoot(new Join(inferred, star(B)));
+        new SubjectMergeOptimizer(statistics(), conf(35), true, true).optimize(root, null, null);
+        final Union union = assertInstanceOf(Union.class, root.getArg());
+        final SubjectMergeJoin left = assertInstanceOf(SubjectMergeJoin.class, union.getLeftArg());
+        final SubjectMergeJoin right = assertInstanceOf(SubjectMergeJoin.class, union.getRightArg());
+        assertEquals("x", left.getSubjectName());
+        assertEquals("x", right.getSubjectName());
+        assertEquals(2, left.getPatterns().size());
+        assertEquals(2, right.getPatterns().size());
+
+        // Flattened Join(Join(FixedStatementPattern, DoNotExpandSP), star), as QueryJoinOptimizer produces.
+        final var fsp2 = new org.tripatha.rdftriplestore.utils.FixedStatementPattern(
+                Var.of("u2"), Var.of("c-u2", org.eclipse.rdf4j.model.vocabulary.RDFS.SUBPROPERTYOF, true, true), Var.of("c-p2", P, true, true));
+        fsp2.statements.add(VF.createStatement(P, org.eclipse.rdf4j.model.vocabulary.RDFS.SUBPROPERTYOF, P));
+        fsp2.statements.add(VF.createStatement(subP, org.eclipse.rdf4j.model.vocabulary.RDFS.SUBPROPERTYOF, P));
+        final var sp2 = new org.tripatha.rdftriplestore.inference.DoNotExpandSP(Var.of("x"), Var.of("u2"), Var.of("c-a2", A, true, true));
+        final QueryRoot flatRoot = new QueryRoot(new Join(new Join(fsp2, sp2), star(B)));
+        new SubjectMergeOptimizer(statistics(), conf(35), true, true).optimize(flatRoot, null, null);
+        final Union flatUnion = assertInstanceOf(Union.class, flatRoot.getArg());
+        assertInstanceOf(SubjectMergeJoin.class, flatUnion.getLeftArg());
+        assertInstanceOf(SubjectMergeJoin.class, flatUnion.getRightArg());
+    }
+
     // ------------------------------------------------------------------ helpers
 
     private static StatementPattern star(final IRI object) {
