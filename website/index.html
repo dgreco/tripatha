@@ -386,8 +386,23 @@ footer a:hover { color: var(--fg); }
           <p class="verdict"><em class="num">81.9 req/s</em> at 32 clients</p>
           <p class="sub">74.3 req/s at 80 req/s open-loop with 313 ms p95 (351 ms p99). Histograms cut range planning from &gt;1M to 317 cells.</p>
         </article>
+        <article class="race-card">
+          <div><h3>1B star intersections</h3><p class="sub">server-side leapfrog (O39) + adaptive slices (O40)</p></div>
+          <p class="verdict"><em class="num">1.69 req/s</em> at 32 clients</p>
+          <p class="sub">Up +69% (+44% less tserver CPU) over baseline; 1-client <code>class-3</code> dropped 3.38 → 1.21 s (2.8×) on 12.2k-row stars.</p>
+        </article>
+        <article class="race-card">
+          <div><h3>1T-shaped fan-out</h3><p class="sub">512 tablets/table (16×) · 1,024 entity shards (64×)</p></div>
+          <p class="verdict"><em class="num">0%</em> selective penalty</p>
+          <p class="sub">10–30 ms 1-anchor and 145 ms per 1,000-lookup batch on 512-tablet <code>spo</code>; 480–767 ms across 1,024 shards on 8 servers.</p>
+        </article>
+        <article class="race-card">
+          <div><h3>Writes &amp; batch rebuild</h3><p class="sub">online ingest ceiling + 5-phase O5 rebuild</p></div>
+          <p class="verdict"><em class="num">267k t/s</em> rebuild / pod</p>
+          <p class="sub">Rebuilt 20M full-text index in 75 s (352k/s sort, 1.9 s import). Online ingest holds 15.0k triples/s across all 3 indexes on 8 servers.</p>
+        </article>
       </div>
-      <p class="score-note" style="margin-top: 22px; max-width: 78ch">Measured on 2026-12-16 at commit <span style="font-family: var(--mono)">37c8ef4</span> on a 4-node k3s cluster (8 × Accumulo 2.1.6 tablet servers, 4 × Spark 4.2.1 workers). <a href="https://github.com/dgreco/tripatha/blob/main/PERFORMANCE-REVIEW.md#phase-89-1b-accumulo-spark-load-m3-500m--1b-scaling-and-o36-histograms">Full 1B report and 500M → 1B tables</a>.</p>
+      <p class="score-note" style="margin-top: 22px; max-width: 78ch">Measured on 2026-12-16–17 on a 4-node k3s cluster (8 × Accumulo 2.1.6 tablet servers, 4 × Spark 4.2.1 workers). <a href="https://github.com/dgreco/tripatha/blob/main/PERFORMANCE-REVIEW.md">Full 1B reports, 10¹² scaling model, and fan-out tables</a>.</p>
     </div>
   </section>
 
