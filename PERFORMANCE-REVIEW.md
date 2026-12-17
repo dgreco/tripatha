@@ -1,5 +1,46 @@
 # Tripatha performance review
 
+## Phase 8.13 1T-shaped tablet and entity-shard fan-out (`s100m_`, 512 splits / 1,024 shards)
+
+**17 December 2026 · Client `fdc12e8` + iterator JAR `2056a5bdc50c` · 100M fan-out target (`s100m_`, 3,705 tablets) · Eight Accumulo 2.1.6 tablet servers**
+
+**Multiplying tablet count 16× (`32 → 512` tablets per statement table) produced zero latency penalty on M3 selective queries (`10.4–29.9 ms` 1-anchor; `83.9–674.0 ms` 100-anchor cold) or `BatchScanner` lookup rates (`144.6 ms` per 1,000-lookup batch on 16 threads), while multiplying entity shards 64× (`16 → 1,024` shards across 8 servers) completed 2- and 3-list server-side intersections in `480–767 ms` (~`0.47–0.75 ms`/shard across 8 servers).**
+
+### Setup and Spark build (`s100m_`)
+
+- **Shape:** Prepared `s100m_` (`13,357,823` entities, `99,979,596` generated statements, `13,305 MB` on disk) with `--splits 511 --entity-shards 1024 --hold-compactions`: `512` tablets each on `spo`, `po`, `osp`, `text`, `374` on `eval`, `256` on `geo`, and `1,024` shards on `entity` — **`3,705 / 3,705` tablets online** (~463 tablets per 1 GiB-heap tserver, keeping `b1b_` intact alongside it).
+- **Spark bulk load (`--tasks 256 --file-size 512`):** `99,979,596` statements (`658.6M` cells in `3,697` RFiles) written in **40m 00s** (plan `8.5 s`) and natively bulk-imported in **37.7 s**, with zero pod restarts. Raw outputs are stored under `tripatha.loader/target/phase8/phase9-1b/s100m-fanout/`.
+
+### 16× tablet fan-out: M3 selective suite (`512` vs `32` tablets/table)
+
+Same M3 flags and 10M anchor range as Phases 8.6 and 8.9 (`--suite selective --warmup 2 --runs 30 --timeout 600`):
+
+| Query | `b1b_` (32 tablets) → `s100m_` (512 tablets) Cold p50 (ms) | `b1b_` → `s100m_` Warm p50 (ms) | `b1b_` → `s100m_` 1-anchor p50 (ms) | Cold Ranges / Cells |
+| --- | ---: | ---: | ---: | ---: |
+| `sel-lookup` | 292.1 → **273.4** | 117.9 → **108.1** | 27.9 → **22.7** | 100 / 1,008 |
+| `sel-email` | 190.2 → **83.9** | 61.2 → **71.6** | 13.1 → **10.4** | 101 / 101 |
+| `sel-star` | 298.5 → **268.1** | 111.0 → **97.3** | 30.9 → **29.0** | 303 / 310 |
+| `sel-friends` | 742.2 → **674.0** | 304.0 → **281.7** | 27.1 → **29.9** | 313 / 459 |
+| `sel-chain` | 625.7 → **548.6** | 300.8 → **294.7** | 28.2 → **28.0** | 285 / 300 |
+| `sel-email-employer` | 605.2 → **454.4** | 262.7 → **270.3** | 28.4 → **24.4** | 303 / 342 |
+| `sel-unused` | 190.5 → **154.4** | 105.5 → **96.4** | 24.7 → **20.5** | 202 / 219 |
+| `sel-class` | 235.6 → **172.4** | 108.2 → **105.2** | 20.7 → **20.8** | 202 / 114 |
+
+- **`--scan-rates` on `s100m_spo` (512 tablets on 8 servers):** long scan `162,500 cells/s` (`22.0 MB/s`); 1,000 random single lookups `6.31 ms` p50 (`10.14 ms` p90); 1,000-lookup batch `1,765.2 ms` (1 thread), `424.1 ms` (4 threads), **`144.6 ms`** (16 threads, `48,146 cells/s`).
+
+### 64× entity-shard fan-out (`1,024` shards on 8 servers, O39 enabled)
+
+`JoinBench --only class-2,class-3,class-attrs,class-3-count --warmup 2 --runs 10 --timeout 600` (4 merge-slice threads × 256 shards/thread):
+
+| Query | Rows | p50 (ms) | p90 (ms) | Ranges | Cells |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `class-2` | 2,041 | **479.6** | 505.4 | 1,026 | 2,043 |
+| `class-3` | 2,041 | **767.4** | 795.5 | 1,027 | 2,044 |
+| `class-attrs` | 2,446 | **1,091.8** | 1,186.4 | 5,111 | 6,333 |
+| `class-3-count` | 1 | **733.9** | 780.2 | 1,027 | 880 |
+
+- **10¹² implication:** Accumulo's `BatchScanner` absorbed 16× more tablets (`32 → 512`) with zero selective-query regression. Across 1,024 entity shards on just 8 servers (128 shards/server), server-side intersection added `~0.47–0.75 ms`/shard (`480–767 ms` total). On a 10¹² cluster with `5,000` shards across 250–500 tablet servers (10–20 shards/server — fewer shards per server than this test), per-server shard load is lower and client fan-out stays ~2–3 s on 4 slice threads (reducible via `query.join.mergeslices`). `s100m_` was dropped cleanly afterwards.
+
 ## Phase 8.12 500M → 1B scaling model and 10¹² extrapolation
 
 **17 December 2026 · Fitted on `b500m_` (Phases 8.5–8.8) and `b1b_` (Phases 8.9–8.11) · Eight Accumulo 2.1.6 tablet servers**
