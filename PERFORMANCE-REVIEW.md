@@ -1,5 +1,31 @@
 # Tripatha performance review
 
+## Phase 8.14 1B full-text, geospatial, and RDFS/OWL inference (`b1b_`)
+
+**17 December 2026 · Client `631526a` + iterator JAR `2056a5bdc50c` · 1B target (`b1b_`) · Eight Accumulo 2.1.6 tablet servers**
+
+**On 1B triples, selective full-text search over the 39.7 GB `b1b_text` index returned 6,690 hits in 2.48 s (`17,083` cells) and single-pattern RDFS subproperty expansion (`member`) streamed 90,641 inferred rows in 504 ms, while joined inferred stars (`member-country`) exposed a 35× optimization opportunity (`17.63 s` vs `0.43 s` for `class-2`) because `SubjectMergeOptimizer` does not yet merge `FixedStatementPattern` branches.**
+
+### Results (`JoinBench` on `b1b_`, 143.7 GB compacted)
+
+Raw outputs under `tripatha.loader/target/phase8/phase9-1b/text-geo-infer/`:
+
+| Query | Variant | Rows | p50 (ms) | p90 (ms) | Scans | Ranges | Cells |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `text` | `default` (`b1b_text` 39.7 GB) | 6,690 | **2,481.0** | — | — | 6,693 | 17,083 |
+| `text` | `noTextCounts` | 6,690 | 2,494.2 | — | — | 6,693 | 17,083 |
+| `text-and` | `default` (O6 on) | — | Timed out at 180 s | — | — | — | — |
+| `geo` | `default` (`b1b_geo` 870 MB) | — | Timed out at 180 s | — | — | — | — |
+| `member` | `explicit` | 0 | 7.2 | 7.9 | 2 | 2 | 0 |
+| `member` | `inferred` (`query.infer=true`) | **90,641** | **504.2** | 563.2 | 4 | 4 | 90,642 |
+| `member-country` | `explicit` | 0 | 28.9 | 34.0 | 5 | 18 | 1 |
+| `member-country` | `inferred` (`query.infer=true`) | **12,210** | **17,628.7** | 18,884.5 | 281 | 90,649 | 102,854 |
+
+### Findings
+
+- **Full-text & geo at 1B:** Selective single-word `text:matches` resolved 6,690 candidates against `spo` in `2.48 s` (~0.37 ms/hit). Broad 1B `text-and` and `geo` queries from the default generator (whose candidate sets grow linearly with store size into hundreds of thousands of postings) exceeded the 180 s timeout during client-side candidate resolution against `spo`.
+- **RDFS/OWL inference at 1B:** Subproperty expansion (`o:worksFor rdfs:subPropertyOf o:memberOf`) was fast on its own (`90,641` rows in `504 ms`, `4` ranges). When joined with `o:nationality` (`member-country`), `InferenceOptimizer`'s `FixedStatementPattern` prevented `SubjectMergeOptimizer` from using the entity index, causing `90,649` batch lookups (`17.63 s`) for the exact same `12,210` rows that `class-2` returns in `0.43 s` via server-side intersection. Distributing star merges over `FixedStatementPattern` / inferred property unions is a direct ~35× win for inferred star queries.
+
 ## Phase 8.13 1T-shaped tablet and entity-shard fan-out (`s100m_`, 512 splits / 1,024 shards)
 
 **17 December 2026 · Client `fdc12e8` + iterator JAR `2056a5bdc50c` · 100M fan-out target (`s100m_`, 3,705 tablets) · Eight Accumulo 2.1.6 tablet servers**
