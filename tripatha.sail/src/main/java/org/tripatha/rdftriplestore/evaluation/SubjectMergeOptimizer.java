@@ -23,6 +23,7 @@ import java.util.Map;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.algebra.AbstractQueryModelNode;
@@ -48,7 +49,10 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
+import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 import org.tripatha.api.RdfCloudTripleStoreConfiguration;
+import org.tripatha.rdftriplestore.inference.InferJoin;
+import org.tripatha.rdftriplestore.utils.FixedStatementPattern;
 import org.tripatha.store.trace.StoreTrace;
 
 /**
@@ -214,21 +218,51 @@ public final class SubjectMergeOptimizer implements QueryOptimizer {
         return true;
     }
 
+    /** Maximum branches of an inferred subproperty/subclass expansion distributed into star merges. */
+    private static final int MAX_INFERRED_BRANCHES = 16;
+
+    private record InferredStar(List<TupleExpr> nodes, String subject, String typeVar, List<StatementPattern> branches) {
+    }
+
     private void rewrite(final Join top, final double ratio) {
         final List<TupleExpr> args = chain(top);
-        if (!(args.get(0) instanceof StatementPattern driver) || !isStarPattern(driver)) {
+        final InferredStar flatInferred = findFlatInferredStar(args);
+        final InferredStar driverInferred = flatInferred != null ? flatInferred : inferredStar(args.get(0));
+        final String subject;
+        if (args.get(0) instanceof StatementPattern driver && isStarPattern(driver)) {
+            subject = driver.getSubjectVar().getName();
+        } else if (driverInferred != null) {
+            subject = driverInferred.subject();
+        } else {
             StoreTrace.planningNote("merge", () -> "Skipped, driver is not a constant predicate/object star");
             return;
         }
-        final String subject = driver.getSubjectVar().getName();
         final Map<StatementPattern, Double> lengths = new IdentityHashMap<>();
         double shortest = Double.MAX_VALUE;
+        InferredStar inferred = flatInferred != null && flatInferred.subject().equals(subject) ? flatInferred : null;
+        int inferredCount = inferred != null ? 1 : 0;
         for (final TupleExpr arg : args) {
+            if (inferred != null && inferred.nodes().contains(arg)) {
+                continue;
+            }
             if (arg instanceof StatementPattern sp && isStarPattern(sp) && sp.getSubjectVar().getName().equals(subject)) {
                 final double length = statistics.getCardinality(sp);
                 lengths.put(sp, length);
                 shortest = Math.min(shortest, length);
+            } else {
+                final InferredStar cand = arg == args.get(0) ? inferredStar(arg) : inferredStar(arg);
+                if (cand != null && cand.subject().equals(subject)) {
+                    inferred = cand;
+                    inferredCount++;
+                }
             }
+        }
+        if (inferredCount == 1 && !lengths.isEmpty() && !typeVarUsedElsewhere(inferred, args)) {
+            rewriteInferred(top, args, subject, inferred, lengths, ratio);
+            return;
+        }
+        if (lengths.size() < 2) {
+            return;
         }
         final double limit = everyStarPattern ? Double.POSITIVE_INFINITY : ratio * Math.max(1, shortest);
         final List<StatementPattern> merged = new ArrayList<>();
@@ -256,6 +290,173 @@ public final class SubjectMergeOptimizer implements QueryOptimizer {
         // the new top keeps that, or the merge would run again for every outer row.
         tree.setVariableScopeChange(top.isVariableScopeChange());
         top.replaceWith(tree);
+    }
+
+    /**
+     * Distributes a join over a small inferred subproperty/subclass expansion ({@link InferJoin} of
+     * {@link FixedStatementPattern} and a star-shaped pattern on {@code subject}) so each concrete
+     * branch can merge with the star's constant patterns via {@link SubjectMergeJoin}.
+     */
+    private void rewriteInferred(final Join top, final List<TupleExpr> args, final String subject,
+            final InferredStar inferred, final Map<StatementPattern, Double> plainLengths, final double ratio) {
+        final List<StatementPattern> plainStars = new ArrayList<>();
+        final List<TupleExpr> rest = new ArrayList<>();
+        for (final TupleExpr arg : args) {
+            if (inferred.nodes().contains(arg)) {
+                continue;
+            }
+            if (arg instanceof StatementPattern sp && plainLengths.containsKey(sp)) {
+                plainStars.add(sp);
+            } else {
+                rest.add(arg);
+            }
+        }
+        final List<TupleExpr> branchTrees = new ArrayList<>(inferred.branches().size());
+        boolean anyMerged = false;
+        for (final StatementPattern branchSp : inferred.branches()) {
+            final double branchLen = statistics.getCardinality(branchSp);
+            double shortest = branchLen;
+            for (final StatementPattern sp : plainStars) {
+                shortest = Math.min(shortest, plainLengths.get(sp));
+            }
+            final double limit = everyStarPattern ? Double.POSITIVE_INFINITY : ratio * Math.max(1, shortest);
+            final Map<StatementPattern, Double> branchLengths = new IdentityHashMap<>();
+            final List<StatementPattern> merged = new ArrayList<>();
+            final List<StatementPattern> unmerged = new ArrayList<>();
+            if (branchLen <= limit) {
+                merged.add(branchSp);
+                branchLengths.put(branchSp, branchLen);
+            } else {
+                unmerged.add(branchSp);
+            }
+            for (final StatementPattern sp : plainStars) {
+                final StatementPattern copy = sp.clone();
+                final double len = plainLengths.get(sp);
+                if (len <= limit) {
+                    merged.add(copy);
+                    branchLengths.put(copy, len);
+                } else {
+                    unmerged.add(copy);
+                }
+            }
+            TupleExpr branchTree;
+            if (merged.size() >= 2) {
+                anyMerged = true;
+                merged.sort(Comparator.comparingDouble(branchLengths::get));
+                branchTree = new SubjectMergeJoin(subject, merged);
+                for (final StatementPattern u : unmerged) {
+                    branchTree = new Join(branchTree, u);
+                }
+            } else {
+                final List<StatementPattern> all = new ArrayList<>(1 + plainStars.size());
+                all.add(branchSp);
+                for (final StatementPattern sp : plainStars) {
+                    all.add(sp.clone());
+                }
+                branchTree = all.get(0);
+                for (int i = 1; i < all.size(); i++) {
+                    branchTree = new Join(branchTree, all.get(i));
+                }
+            }
+            branchTrees.add(branchTree);
+        }
+        if (!anyMerged) {
+            return;
+        }
+        StoreTrace.planningNote("merge", () -> "Distribute inferred star (" + inferred.branches().size()
+                + " branches) on ?" + subject + " into SubjectMergeJoin");
+        TupleExpr union = branchTrees.get(0);
+        for (int i = 1; i < branchTrees.size(); i++) {
+            union = new Union(union, branchTrees.get(i));
+        }
+        AbstractQueryModelNode tree = (AbstractQueryModelNode) union;
+        for (final TupleExpr arg : rest) {
+            tree = new Join((TupleExpr) tree, arg);
+        }
+        tree.setVariableScopeChange(top.isVariableScopeChange());
+        top.replaceWith(tree);
+    }
+
+    private static boolean typeVarUsedElsewhere(final InferredStar inferred, final List<TupleExpr> args) {
+        final VarNameCollector vars = new VarNameCollector();
+        for (final TupleExpr arg : args) {
+            if (!inferred.nodes().contains(arg)) {
+                arg.visit(vars);
+            }
+        }
+        return vars.getVarNames().contains(inferred.typeVar());
+    }
+
+    /** Recognizes a flattened {@code (FixedStatementPattern, DoNotExpandSP)} pair in a join chain. */
+    private static InferredStar findFlatInferredStar(final List<TupleExpr> args) {
+        InferredStar found = null;
+        for (final TupleExpr a : args) {
+            if (!(a instanceof FixedStatementPattern fsp) || TupleExprs.isVariableScopeChange(fsp)) {
+                continue;
+            }
+            for (final TupleExpr b : args) {
+                if (b == a || !(b instanceof StatementPattern sp) || sp instanceof FixedStatementPattern) {
+                    continue;
+                }
+                final InferredStar star = matchInferredPair(List.of(fsp, sp), fsp, sp);
+                if (star != null) {
+                    if (found != null) {
+                        return null; // more than one inferred expansion in the chain
+                    }
+                    found = star;
+                }
+            }
+        }
+        return found;
+    }
+
+    /** Recognizes {@code InferJoin(FixedStatementPattern, DoNotExpandSP)} from subPropertyOf/subClassOf expansion. */
+    private static InferredStar inferredStar(final TupleExpr node) {
+        if (!(node instanceof InferJoin join) || join.isVariableScopeChange()) {
+            return null;
+        }
+        if (!(join.getLeftArg() instanceof FixedStatementPattern fsp) || !(join.getRightArg() instanceof StatementPattern sp)) {
+            return null;
+        }
+        return matchInferredPair(List.of(join), fsp, sp);
+    }
+
+    private static InferredStar matchInferredPair(final List<TupleExpr> nodes, final FixedStatementPattern fsp,
+            final StatementPattern sp) {
+        if (TupleExprs.isVariableScopeChange(sp) || sp.getScope() != StatementPattern.Scope.DEFAULT_CONTEXTS
+                || sp.getContextVar() != null) {
+            return null;
+        }
+        if (fsp.statements == null || fsp.statements.isEmpty() || fsp.statements.size() > MAX_INFERRED_BRANCHES) {
+            return null;
+        }
+        final Var s = sp.getSubjectVar();
+        final Var p = sp.getPredicateVar();
+        final Var o = sp.getObjectVar();
+        final Var fspSubj = fsp.getSubjectVar();
+        if (s == null || s.hasValue() || fspSubj == null || fspSubj.hasValue() || p == null || o == null) {
+            return null;
+        }
+        final String typeVar = fspSubj.getName();
+        final boolean subProp = !p.hasValue() && typeVar.equals(p.getName())
+                && (o.getValue() instanceof IRI || o.getValue() instanceof Literal);
+        final boolean subClass = p.getValue() instanceof IRI && !o.hasValue() && typeVar.equals(o.getName());
+        if (!subProp && !subClass) {
+            return null;
+        }
+        final List<StatementPattern> branches = new ArrayList<>(fsp.statements.size());
+        int idx = 0;
+        for (final Statement st : fsp.statements) {
+            if (!(st.getSubject() instanceof IRI expanded)) {
+                return null;
+            }
+            if (subProp) {
+                branches.add(new StatementPattern(s.clone(), Var.of("inferred-p-" + idx++, expanded, true, true), o.clone()));
+            } else {
+                branches.add(new StatementPattern(s.clone(), p.clone(), Var.of("inferred-o-" + idx++, expanded, true, true)));
+            }
+        }
+        return new InferredStar(nodes, s.getName(), typeVar, branches);
     }
 
     /** The arguments of a left-deep chain of plain joins, first to last. */

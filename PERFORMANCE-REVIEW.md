@@ -4,7 +4,7 @@
 
 **17 December 2026 · Client `631526a` + iterator JAR `2056a5bdc50c` · 1B target (`b1b_`) · Eight Accumulo 2.1.6 tablet servers**
 
-**On 1B triples, selective full-text search over the 39.7 GB `b1b_text` index returned 6,690 hits in 2.48 s (`17,083` cells) and single-pattern RDFS subproperty expansion (`member`) streamed 90,641 inferred rows in 504 ms, while joined inferred stars (`member-country`) exposed a 35× optimization opportunity (`17.63 s` vs `0.43 s` for `class-2`) because `SubjectMergeOptimizer` does not yet merge `FixedStatementPattern` branches.**
+**On 1B triples, selective full-text search over the 39.7 GB `b1b_text` index returned 6,690 hits in 2.48 s (`17,083` cells) and single-pattern RDFS subproperty expansion (`member`) streamed 90,641 inferred rows in 504 ms. Distributing `SubjectMergeOptimizer` over `InferenceOptimizer`'s `FixedStatementPattern` expansions (O41) then cut inferred star join `member-country` (12,210 rows) from `17.63 s` (`90,649` ranges) down to `614.8 ms` (`40` ranges) — a 28.7× speedup and 70× query-CPU reduction.**
 
 ### Results (`JoinBench` on `b1b_`, 143.7 GB compacted)
 
@@ -19,12 +19,13 @@ Raw outputs under `tripatha.loader/target/phase8/phase9-1b/text-geo-infer/`:
 | `member` | `explicit` | 0 | 7.2 | 7.9 | 2 | 2 | 0 |
 | `member` | `inferred` (`query.infer=true`) | **90,641** | **504.2** | 563.2 | 4 | 4 | 90,642 |
 | `member-country` | `explicit` | 0 | 28.9 | 34.0 | 5 | 18 | 1 |
-| `member-country` | `inferred` (`query.infer=true`) | **12,210** | **17,628.7** | 18,884.5 | 281 | 90,649 | 102,854 |
+| `member-country` | `inferred` (before O41) | 12,210 | 17,628.7 | 18,884.5 | 281 | 90,649 | 102,854 |
+| `member-country` | `inferred` (**after O41**) | **12,210** | **614.8** (**28.7×**) | **625.9** | **15** | **40** | **12,214** |
 
 ### Findings
 
 - **Full-text & geo at 1B:** Selective single-word `text:matches` resolved 6,690 candidates against `spo` in `2.48 s` (~0.37 ms/hit). Broad 1B `text-and` and `geo` queries from the default generator (whose candidate sets grow linearly with store size into hundreds of thousands of postings) exceeded the 180 s timeout during client-side candidate resolution against `spo`.
-- **RDFS/OWL inference at 1B:** Subproperty expansion (`o:worksFor rdfs:subPropertyOf o:memberOf`) was fast on its own (`90,641` rows in `504 ms`, `4` ranges). When joined with `o:nationality` (`member-country`), `InferenceOptimizer`'s `FixedStatementPattern` prevented `SubjectMergeOptimizer` from using the entity index, causing `90,649` batch lookups (`17.63 s`) for the exact same `12,210` rows that `class-2` returns in `0.43 s` via server-side intersection. Distributing star merges over `FixedStatementPattern` / inferred property unions is a direct ~35× win for inferred star queries.
+- **RDFS/OWL inference & O41 at 1B:** Subproperty expansion (`o:worksFor rdfs:subPropertyOf o:memberOf`) streamed `90,641` rows in `504 ms` (`4` ranges). Before O41, `member-country` fell back to `90,649` batch lookups (`17.63 s`, `590.5 ms` query CPU) because `QueryJoinOptimizer` flattened `InferJoin(FixedStatementPattern, DoNotExpandSP)` into the join chain where `SubjectMergeOptimizer` skipped it. With O41 recognizing both `InferJoin` and flattened `(FixedStatementPattern, DoNotExpandSP)` pairs and distributing them into a `Union` of `SubjectMergeJoin`s (capped at 16 branches), `member-country` dropped to **`614.8 ms`** (`40` ranges, `12,214` cells, `8.4 ms` query CPU — **28.7× faster**, **2,266× fewer ranges**).
 
 ## Phase 8.13 1T-shaped tablet and entity-shard fan-out (`s100m_`, 512 splits / 1,024 shards)
 
