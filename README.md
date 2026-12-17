@@ -215,6 +215,16 @@ Options: `--scale N` (WatDiv's scale factor), `--per-template N`, `--engines tri
 
 WatDiv is the work of G. Aluç, O. Hartig, M. T. Özsu and K. Daudjee: *[Diversified stress testing of RDF data management systems](https://doi.org/10.1007/978-3-319-11964-9_13)*, ISWC 2014. It publishes no license, so it isn't part of this repository: the script fetches it from its publisher. It seeds its generator from the clock, so each machine gets its own dataset: compare figures only within one.
 
+### Distributed Accumulo at 1B triples (and 10¹² scaling)
+
+Measured on a 4-node ARM64 k3s cluster (8 × 2 GiB Accumulo 2.1.6 tablet servers, 4 × Spark 4.2.1 workers, CephFS) across 500M (`b500m_`), 1B (`b1b_`), and high-fan-out (`s100m_`) stores with text, geo, entity indexes and O36 value-range histograms ([PERFORMANCE-REVIEW.md](PERFORMANCE-REVIEW.md)):
+
+- **Storage density:** `143.7 bytes/triple` compacted at 1B (`143.7 GB` total, down from `145.8 B/triple` at 500M) — about `144 TB` per copy at 10¹².
+- **500M → 1B selective queries (M3):** doubling the store left ranges, cells, and latency flat across all eight anchored queries (`13.1–30.9 ms` 1-anchor p50; `61.2–304.0 ms` 100-anchor warm; `190.2–742.2 ms` cold). Over HTTP (`adaptive-lookups=true`), the 8-tserver cluster sustained **81.9 req/s** at 32 closed-loop clients and **74.3 req/s** at 80 req/s open-loop (`312.6 ms` p95).
+- **1B concurrent star intersections (O23, O39, O40):** shortest-first leapfrog short-circuiting and adaptive merge-slice scaling sustained **1.69 req/s** at 32 clients on 12.2k-row stars (`+69%` QPS and `−44%` tserver CPU vs baseline; 1-client `class-3` dropped `3.38 → 1.21 s`).
+- **1T-shaped tablet & shard fan-out:** scaling to `512` tablets per statement table (`16×` `b1b_`) showed zero M3 selective latency penalty (`10.4–29.9 ms` 1-anchor; `144.6 ms` per 1,000-lookup batch on 16 threads), and `1,024` entity shards (`64×` `b1b_`) completed 2- and 3-list server-side intersections in `480–767 ms` on 8 servers.
+- **Ingestion & maintenance:** Spark bulk load ran at `~10k triples/s` per executor core (`6h 56m` for 1B on 4 cores), online writes sustained `15.0k triples/s` on 8 tservers with all 3 indexes, and a 5-phase batch `rebuild` (O5) rebuilt a 20M-triple full-text index in `75 s` (`267k triples/s` on 1 pod).
+
 ### Tripatha's own benchmark
 
 The **join benchmark** (`tripatha.loader/bench.sh`) measures Tripatha's own optimizations on any of its three backends, in-process, over a generated store of 10M triples. It is how each optimization in [ARCH.md section 20](ARCH.md#20-speed-and-scale-the-optimizations) was measured, and it isn't used against other engines. See [tripatha.loader/README.md](tripatha.loader/README.md).
