@@ -1,5 +1,48 @@
 # Tripatha performance review
 
+## Phase 8.10 1B concurrent server-side intersection on Accumulo
+
+**17 December 2026 · Client `bce5181` (`1.1.0-SNAPSHOT`) · 1B target (`b1b_`) · Eight Accumulo 2.1.6 tablet servers**
+
+**At 1B triples, server-side entity intersection with the default `adaptive-lookups=true` held 1.00–1.02 req/s across 8–32 concurrent clients (p95 27.3–31.7 s) while scaling sub-linearly from 500M, whereas disabling `adaptive-lookups` collapsed throughput 4.6–5.6× at 16–32 clients (`0.18–0.22` req/s, p95 142.5–175.3 s) and disabling server-side intersection timed out at 900 s on a single client.**
+
+### Setup and checks
+
+- **Cluster & endpoint:** Same eight Accumulo 2.1.6 tablet servers on `k3s` (`b1b_`, 194/194 tablets online, Java 17 iterator JAR SHA-256 `d1c76e3aaead30f54b7ad67fc4f954137dfdf7808f96f17ecd40ee15d965257d`, zero pod restarts) and local endpoint JVM (`-Xms2g -Xmx2g -XX:+UseG1GC`, `tripatha.sparql-1.1.0-SNAPSHOT.jar`, `entity-index=true`, `entity-index-shards=16`, `adaptive-lookups=true` default).
+- **Queries and validation:** Reused the four Phase 8.5 star templates (`class-2`, `class-3`, `class-attrs`, `class-3-count`) via `bench-http.py` (`--warmup 8 --requests 32 --timeout 300` for server runs; `--warmup 4 --requests 16 --timeout 900` for client-side). On `b1b_`, `class-2` and `class-3` returned `12,210` rows (1.71× the 500M count of `7,149`) with identical sorted-TSV SHA-256 digests, `class-attrs` returned `14,594` rows (1.70×), and `class-3-count` returned `1` row (`12210`). Every timed run validated exact result signatures against the 1-client smoke reference. Raw outputs are stored under `tripatha.loader/target/phase8/phase9-1b/intersection/`.
+
+### Concurrent mixed-workload results (`b1b_`)
+
+| Variant | Clients | QPS | Wall p50 / p95 / p99 (s) | First-row p50 / p95 (s) | Endpoint CPU (s) / RSS (MiB) / GC (n, ms) | TServer CPU (s) / Avg cores / Mem (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `server-default` | 1 | 0.22 | 3.37 / 18.05 / 22.91 | 1.13 / 11.25 | 12.72 / 541 / 2, 30.5 | 752.0 / 3.71 / 1035–1286 |
+| `server-default` | 2 | 0.41 | 3.33 / 20.02 / 25.00 | 1.13 / 3.45 | 7.83 / 1330 / 3, 38.7 | 763.7 / 5.46 / 1040–1288 |
+| `server-default` | 4 | 0.73 | 3.63 / 19.80 / 23.84 | 1.37 / 4.33 | 6.31 / 1415 / 2, 27.8 | 799.4 / 7.59 / 1045–1288 |
+| `server-default` | 8 | 0.98 | 5.85 / 18.54 / 18.57 | 1.75 / 7.89 | 5.39 / 1444 / 1, 9.2 | 891.2 / 12.48 / 1054–1289 |
+| `server-default` | 16 | **1.02** | **13.04 / 27.25 / 27.44** | 4.84 / 16.11 | 5.60 / 1467 / 2, 29.2 | 923.4 / 13.80 / 1063–1292 |
+| `server-default` | 32 | **1.00** | **26.21 / 31.67 / 32.11** | 10.81 / 27.25 | 5.47 / 1498 / 2, 21.3 | 927.0 / 13.53 / 1073–1293 |
+| `server-noadaptive` | 16 | 0.22 | 8.18 / 142.46 / 142.58 | 4.38 / 127.48 | 12.34 / 1093 / 19, 90.6 | 934.2 / 5.26 / 1688–1924 |
+| `server-noadaptive` | 32 | 0.18 | 24.37 / 175.35 / 175.74 | 14.38 / 24.80 | 9.51 / 907 / 2, 22.2 | 961.1 / 4.65 / 1699–1928 |
+| `client-default` | 1 | — | Timed out at 900 s (`class-attrs`) | — | — | — |
+
+Per-template median / max wall latency (s):
+
+| Variant | Clients | `class-2` | `class-3` | `class-attrs` | `class-3-count` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `server-default` | 1 | 0.58 / 0.61 | 3.38 / 3.42 | 11.43 / 22.91 | 2.84 / 3.38 |
+| `server-default` | 4 | 0.98 / 4.77 | 3.59 / 4.52 | 9.50 / 23.84 | 3.58 / 4.33 |
+| `server-default` | 8 | 2.17 / 5.39 | 6.23 / 7.62 | 16.76 / 18.57 | 5.46 / 8.23 |
+| `server-default` | 16 | 7.43 / 9.35 | 14.37 / 15.52 | 23.07 / 27.44 | 13.55 / 16.75 |
+| `server-default` | 32 | 10.17 / 13.62 | 27.02 / 27.63 | 30.25 / 32.11 | 26.16 / 27.42 |
+| `server-noadaptive` | 16 | 5.97 / 7.99 | 131.38 / 139.81 | 79.50 / 142.58 | 14.19 / 135.62 |
+| `server-noadaptive` | 32 | 16.88 / 18.14 | 24.46 / 24.75 | 107.21 / 175.74 | 24.37 / 25.16 |
+
+### Findings
+
+- **500M → 1B scaling:** Doubling the store from `b500m_` to `b1b_` grew output rows by 1.71× (`7,149 → 12,210`). `server-default` peak throughput moved from `1.50` to `1.02` req/s (0.68×, matching the 1.71× answer growth) and 1-client tserver CPU per 44 queries rose 1.58× (`475.6 → 752.0 s`), confirming linear scaling per output row.
+- **`adaptive-lookups=true` default validated at 1B:** Without adaptive lookup-thread scaling (`server-noadaptive`), 16–32 concurrent clients saturated tserver memory (`1,688–1,928 MiB` vs `1,063–1,293 MiB`) and collapsed aggregate tserver utilization from `13.5–13.8` cores down to `4.65–5.26` cores, cutting throughput **4.6–5.6×** (`0.22 / 0.18` vs `1.02 / 1.00` req/s) and inflating p95 **5.2–5.5×** (`142.5 / 175.3 s` vs `27.3 / 31.7 s`).
+- **Client-side execution unusable at 1B:** `client-default` (`entity-index-servers=false`) passed the 4-query reference signature check in ~14 min, then hit the 900 s query timeout mid-stream on `class-attrs` (`QueryInterruptedException`) during `c=1` after 37 min.
+
 ## Phase 8.9 1B Accumulo Spark load, M3 500M → 1B scaling, and O36 histograms
 
 **16 December 2026 · Client `37c8ef4` · 1B target (`b1b_`) · Eight Accumulo 2.1.6 tablet servers**
