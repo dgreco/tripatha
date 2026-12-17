@@ -15,10 +15,13 @@
  */
 package org.tripatha.rdftriplestore.evaluation;
 
+import org.eclipse.rdf4j.query.algebra.Distinct;
 import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.Filter;
+import org.eclipse.rdf4j.query.algebra.MultiProjection;
 import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
+import org.eclipse.rdf4j.query.algebra.Reduced;
 import org.eclipse.rdf4j.query.algebra.Slice;
 
 /** A LIMIT sizes only the first fetch. A join or filter may need many more input rows. */
@@ -27,10 +30,12 @@ record JoinWindow(int first, int maximum) {
 
     static JoinWindow forJoin(final QueryModelNode join, final int batchSize) {
         final int first = Math.min(INITIAL, batchSize);
-        // Only look through streaming operators. An ORDER BY, aggregate or another join
-        // between this join and a slice can consume the whole input before returning a row.
+        // Only look through streaming unary operators. An ORDER BY, aggregate or another join
+        // between this join and a slice can consume the whole input or trigger extra round trips.
         QueryModelNode parent = join.getParentNode();
-        while (parent instanceof Projection || parent instanceof Extension || parent instanceof Filter) {
+        while (parent instanceof Projection || parent instanceof MultiProjection
+                || parent instanceof Extension || parent instanceof Filter
+                || parent instanceof Distinct || parent instanceof Reduced) {
             parent = parent.getParentNode();
         }
         if (parent instanceof Slice slice && slice.hasLimit() && slice.getLimit() > 0) {
