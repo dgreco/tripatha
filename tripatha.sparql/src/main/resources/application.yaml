@@ -30,6 +30,8 @@ tripatha:
     user: root
     # No default: pass it in the environment (TRIPATHA_ACCUMULO_PASSWORD), not on the command line.
     password:
+    # Read scan consistency: immediate (default, tablet servers) or eventual (Accumulo 2.1 ScanServers).
+    scan-consistency: immediate
   # With tripatha.backend=rocksdb: the directory of the store. One process at a time can open it.
   rocksdb:
     path:

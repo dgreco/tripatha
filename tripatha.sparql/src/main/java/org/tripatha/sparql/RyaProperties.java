@@ -117,6 +117,9 @@ public record RyaProperties(
                     Assert.hasText(accumulo.user(), "tripatha.accumulo.user must be set");
                     Assert.hasText(accumulo.password(), "tripatha.accumulo.password must be set");
                 }
+                final String consistency = accumulo.scanConsistency() == null ? "immediate" : accumulo.scanConsistency().trim();
+                Assert.isTrue("immediate".equalsIgnoreCase(consistency) || "eventual".equalsIgnoreCase(consistency),
+                        "tripatha.accumulo.scan-consistency must be immediate or eventual");
             }
             case "hbase" -> {
                 Assert.hasText(hbase.labelsTable(), "tripatha.hbase.labels-table must be set");
@@ -142,14 +145,16 @@ public record RyaProperties(
 
     /**
      * Either {@code clientProperties} (path to an {@code accumulo-client.properties} file) or
-     * instance, ZooKeepers, user and password.
+     * instance, ZooKeepers, user and password, plus optional {@code scanConsistency} ({@code immediate}
+     * by default, or {@code eventual} to route reads to Accumulo 2.1 ScanServers).
      */
     public record Accumulo(
             String clientProperties,
             String instance,
             String zookeepers,
             String user,
-            String password) {
+            String password,
+            @DefaultValue("immediate") String scanConsistency) {
     }
 
     /**
