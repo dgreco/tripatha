@@ -85,11 +85,12 @@ public class RyaStoreConfiguration {
     // The keys below are those of each backend's StoreProvider. They are spelled out here, not
     // taken from the providers' constants, so that this class compiles without the backends.
 
-    private static Properties accumuloSettings(final RyaProperties props) {
+    static Properties accumuloSettings(final RyaProperties props) {
         final RyaProperties.Accumulo acc = props.accumulo();
         final Properties settings = new Properties();
         // The file may leave the password out; tripatha.accumulo.password (TRIPATHA_ACCUMULO_PASSWORD) fills it in.
         set(settings, "accumulo.password", acc.password());
+        set(settings, "accumulo.scan-consistency", acc.scanConsistency());
         if (StringUtils.hasText(acc.clientProperties())) {
             settings.setProperty("accumulo.client-properties", acc.clientProperties());
             return settings;
