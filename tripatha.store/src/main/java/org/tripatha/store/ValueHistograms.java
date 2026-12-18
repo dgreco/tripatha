@@ -249,6 +249,13 @@ public final class ValueHistograms {
     }
 
     /**
+     * Interpolated histogram estimate together with its strict upper bound ({@code maxCells},
+     * counting 100 % of every overlapping bucket).
+     */
+    public record Estimate(double cells, long maxCells) {
+    }
+
+    /**
      * The histogram of one predicate, read under a query's visibility labels: maps each datatype
      * IRI to its sorted {@code bucketKey -> positiveCount} map.
      */
@@ -273,11 +280,22 @@ public final class ValueHistograms {
          */
         public double estimateNumeric(final String datatype, final boolean integerType, final Double low,
                 final boolean lowInclusive, final Double high, final boolean highInclusive) {
+            return estimateNumericBounds(datatype, integerType, low, lowInclusive, high, highInclusive).cells();
+        }
+
+        /**
+         * Estimates how many statements of {@code datatype} fall in the numeric interval
+         * {@code [low, high]}, returning both the interpolated estimate and the sum of every
+         * overlapping bucket ({@link Estimate#maxCells()}).
+         */
+        public Estimate estimateNumericBounds(final String datatype, final boolean integerType, final Double low,
+                final boolean lowInclusive, final Double high, final boolean highInclusive) {
             final NavigableMap<String, Long> buckets = byDatatype.get(datatype);
             if (buckets == null || buckets.isEmpty()) {
-                return 0.0;
+                return new Estimate(0.0, 0L);
             }
             double total = 0.0;
+            long max = 0L;
             for (final Map.Entry<String, Long> e : buckets.entrySet()) {
                 final long count = e.getValue();
                 if (count <= 0) {
@@ -289,9 +307,13 @@ public final class ValueHistograms {
                 } catch (final NumberFormatException ignored) {
                     continue;
                 }
-                total += count * numericOverlap(code, integerType, low, lowInclusive, high, highInclusive);
+                final double overlap = numericOverlap(code, integerType, low, lowInclusive, high, highInclusive);
+                if (overlap > 0.0) {
+                    total += count * overlap;
+                    max += count;
+                }
             }
-            return total;
+            return new Estimate(total, max);
         }
 
         /**
@@ -300,11 +322,21 @@ public final class ValueHistograms {
          */
         public double estimateDateTime(final String datatype, final Long lowMs, final boolean lowInclusive,
                 final Long highMs, final boolean highInclusive) {
+            return estimateDateTimeBounds(datatype, lowMs, lowInclusive, highMs, highInclusive).cells();
+        }
+
+        /**
+         * Estimates how many statements of {@code xsd:dateTime} fall in {@code [lowMs, highMs]},
+         * returning both the interpolated estimate and the sum of every overlapping day bucket.
+         */
+        public Estimate estimateDateTimeBounds(final String datatype, final Long lowMs, final boolean lowInclusive,
+                final Long highMs, final boolean highInclusive) {
             final NavigableMap<String, Long> buckets = byDatatype.get(datatype);
             if (buckets == null || buckets.isEmpty()) {
-                return 0.0;
+                return new Estimate(0.0, 0L);
             }
             double total = 0.0;
+            long max = 0L;
             for (final Map.Entry<String, Long> e : buckets.entrySet()) {
                 final long count = e.getValue();
                 if (count <= 0) {
@@ -316,9 +348,13 @@ public final class ValueHistograms {
                 } catch (final NumberFormatException ignored) {
                     continue;
                 }
-                total += count * dateTimeOverlap(day, lowMs, lowInclusive, highMs, highInclusive);
+                final double overlap = dateTimeOverlap(day, lowMs, lowInclusive, highMs, highInclusive);
+                if (overlap > 0.0) {
+                    total += count * overlap;
+                    max += count;
+                }
             }
-            return total;
+            return new Estimate(total, max);
         }
     }
 

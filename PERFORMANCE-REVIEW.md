@@ -35,6 +35,17 @@ Raw outputs under `tripatha.loader/target/phase8/phase9-1b/sserver/star-{immedia
 - **Stateless horizontal read scaling:** Even with 4 ScanServer JVMs vs 8 TabletServer JVMs (1/node vs 2/node, `-Xmx1g` each, mounting `tripatha-iterators-2056a5bdc50c`), `EVENTUAL` delivered **+19% QPS** at 32 clients on M3 selective queries and **+39% QPS** (`-31%` p99) at 16 clients on server-side star intersections while reducing tablet-server CPU by **95.6–98.4%**.
 - **Default stays `IMMEDIATE`:** `tripatha.accumulo.scan-consistency` defaults to `immediate` so read-your-writes semantics are preserved by default; `BatchDeleter` always remains `IMMEDIATE`.
 
+### O36 narrow value-range upper-bound shortcut on 1B `b1b_`
+
+Skipping O25's `po` planning count whenever the histogram's strict upper bound (`maxCells`, 100% of overlapping buckets) is strictly below `cap` (`ValueHistograms.Estimate`) eliminated the redundant planning scan on below-cap ranges while keeping exact counting for boundary buckets that straddle `cap`:
+
+| Query (1B `b1b_`) | Rows | `default` cells / p50 (ms) | `nohist` cells / p50 (ms) | Cells saved |
+| --- | ---: | --- | --- | ---: |
+| `class-value` | 22,202 | **207,793** / **10,855.7** | 300,204 / 11,490.2 | **−92,411 (−30.8%)** |
+| `class-value-int` | 21,334 | **405,992** / 55,516.6 | 673,037 / 45,927.9 | **−267,045 (−39.7%)** |
+
+Raw output under `tripatha.loader/target/phase8/phase9-1b/o36-narrow/`. On 10M RocksDB `--explain`, `class-value-mid` dropped from `planningScans=3 / planningEntries=22,283` to `planningScans=2 / planningEntries=308` (`71,442 → 49,467` total cells).
+
 ## Phase 8.14 1B full-text, geospatial, and RDFS/OWL inference (`b1b_`)
 
 **17 December 2026 · Client `631526a` + iterator JAR `2056a5bdc50c` · 1B target (`b1b_`) · Eight Accumulo 2.1.6 tablet servers**
