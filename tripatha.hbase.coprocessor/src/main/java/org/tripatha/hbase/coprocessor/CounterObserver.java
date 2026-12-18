@@ -87,10 +87,22 @@ public final class CounterObserver implements RegionCoprocessor, RegionObserver 
     }
 
     /** A row and qualifier, compared by content. */
-    private record ColumnKey(byte[] row, byte[] qualifier) {
+    private static final class ColumnKey {
+        final byte[] row;
+        final byte[] qualifier;
+
+        ColumnKey(final byte[] row, final byte[] qualifier) {
+            this.row = row;
+            this.qualifier = qualifier;
+        }
+
         @Override
         public boolean equals(final Object o) {
-            return o instanceof ColumnKey k && Arrays.equals(k.row, row) && Arrays.equals(k.qualifier, qualifier);
+            if (!(o instanceof ColumnKey)) {
+                return false;
+            }
+            final ColumnKey k = (ColumnKey) o;
+            return Arrays.equals(k.row, row) && Arrays.equals(k.qualifier, qualifier);
         }
 
         @Override
@@ -236,11 +248,21 @@ public final class CounterObserver implements RegionCoprocessor, RegionObserver 
     }
 
     /** A copy of {@code newest} with the sum as value, keeping its timestamp, labels and sequence id. */
-    private static Cell summed(final Cell newest, final long sum) throws IOException {
+    private static Cell summed(final Cell newest, final long sum) {
         final ExtendedCell e = (ExtendedCell) newest;
-        final KeyValue kv = new KeyValue(CellUtil.cloneRow(e), CellUtil.cloneFamily(e), CellUtil.cloneQualifier(e),
-                e.getTimestamp(), KeyValue.Type.Put, Bytes.toBytes(sum), PrivateCellUtil.getTags(e));
-        kv.setSequenceId(e.getSequenceId());
+        return summedKeyValue(e, sum, e.getSequenceId());
+    }
+
+    /** Zero-copy KeyValue construction compatible with both HBase 2.6 and 3.0. */
+    private static KeyValue summedKeyValue(final ExtendedCell cell, final long sum, final long seqId) {
+        final KeyValue kv = new KeyValue(
+                cell.getRowArray(), cell.getRowOffset(), cell.getRowLength(),
+                cell.getFamilyArray(), cell.getFamilyOffset(), cell.getFamilyLength(),
+                cell.getQualifierArray(), cell.getQualifierOffset(), cell.getQualifierLength(),
+                cell.getTimestamp(), KeyValue.Type.Put,
+                Bytes.toBytes(sum), 0, Bytes.SIZEOF_LONG,
+                cell.getTagsArray(), cell.getTagsOffset(), cell.getTagsLength());
+        kv.setSequenceId(seqId);
         return kv;
     }
 
@@ -294,11 +316,7 @@ public final class CounterObserver implements RegionCoprocessor, RegionObserver 
             if (n == 1) {
                 result.add(first);
             } else {
-                final KeyValue kv = new KeyValue(CellUtil.cloneRow(first), CellUtil.cloneFamily(first),
-                        CellUtil.cloneQualifier(first), first.getTimestamp(), KeyValue.Type.Put, Bytes.toBytes(sum),
-                        PrivateCellUtil.getTags(first));
-                kv.setSequenceId(sequenceId);
-                result.add(kv);
+                result.add(summedKeyValue(first, sum, sequenceId));
             }
             first = null;
         }

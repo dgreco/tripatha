@@ -68,10 +68,10 @@ public final class IntersectionEndpoint extends EntityIntersection implements Re
 
     @Override
     public void start(final CoprocessorEnvironment environment) throws IOException {
-        if (!(environment instanceof RegionCoprocessorEnvironment region)) {
+        if (!(environment instanceof RegionCoprocessorEnvironment)) {
             throw new CoprocessorException("Tripatha's intersection endpoint must be loaded on a table");
         }
-        this.env = region;
+        this.env = (RegionCoprocessorEnvironment) environment;
     }
 
     @Override
@@ -162,7 +162,7 @@ public final class IntersectionEndpoint extends EntityIntersection implements Re
         if (labels != null) {
             scan.setAuthorizations(labels);
         }
-        final RegionCoprocessorHost host = region instanceof HRegion h ? h.getCoprocessorHost() : null;
+        final RegionCoprocessorHost host = region instanceof HRegion ? ((HRegion) region).getCoprocessorHost() : null;
         if (host != null) {
             host.preScannerOpen(scan);
         }

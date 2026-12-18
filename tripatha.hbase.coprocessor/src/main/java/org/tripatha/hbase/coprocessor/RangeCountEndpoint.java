@@ -74,10 +74,10 @@ public final class RangeCountEndpoint extends RangeCount implements RegionCoproc
 
     @Override
     public void start(final CoprocessorEnvironment environment) throws IOException {
-        if (!(environment instanceof RegionCoprocessorEnvironment region)) {
+        if (!(environment instanceof RegionCoprocessorEnvironment)) {
             throw new CoprocessorException("Tripatha's range count endpoint must be loaded on a table");
         }
-        this.env = region;
+        this.env = (RegionCoprocessorEnvironment) environment;
     }
 
     @Override
@@ -99,7 +99,42 @@ public final class RangeCountEndpoint extends RangeCount implements RegionCoproc
     }
 
     /** A range clipped to this region: rows from {@code start}, up to {@code stop} (null: the region's end). */
-    private record Clipped(int index, byte[] start, boolean startInclusive, byte[] stop, boolean stopInclusive) {
+    private static final class Clipped {
+        private final int index;
+        private final byte[] start;
+        private final boolean startInclusive;
+        private final byte[] stop;
+        private final boolean stopInclusive;
+
+        Clipped(final int index, final byte[] start, final boolean startInclusive, final byte[] stop,
+                final boolean stopInclusive) {
+            this.index = index;
+            this.start = start;
+            this.startInclusive = startInclusive;
+            this.stop = stop;
+            this.stopInclusive = stopInclusive;
+        }
+
+        int index() {
+            return index;
+        }
+
+        byte[] start() {
+            return start;
+        }
+
+        boolean startInclusive() {
+            return startInclusive;
+        }
+
+        byte[] stop() {
+            return stop;
+        }
+
+        boolean stopInclusive() {
+            return stopInclusive;
+        }
+
         boolean after(final byte[] row) {
             return stop != null && (Bytes.compareTo(row, stop) > 0 || (!stopInclusive && Bytes.compareTo(row, stop) == 0));
         }
@@ -154,7 +189,7 @@ public final class RangeCountEndpoint extends RangeCount implements RegionCoproc
         }
         region.startRegionOperation(Region.Operation.SCAN);
         try {
-            final RegionCoprocessorHost host = region instanceof HRegion h ? h.getCoprocessorHost() : null;
+            final RegionCoprocessorHost host = region instanceof HRegion ? ((HRegion) region).getCoprocessorHost() : null;
             if (host != null) {
                 host.preScannerOpen(scan);
             }

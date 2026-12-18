@@ -57,13 +57,13 @@ tripatha:
   # subjects only, in those slices. 0 leaves it to a plain scan.
   # join-merge-single: 10000
   # A batch of lookups whose ranges can't overlap (an entity chain's links) is read on this many
-  # threads. Unset, the store's default: 4 on RocksDB, 16 on Accumulo, 1 on HBase. Each query
+  # threads. Unset, the store's default: 4 on RocksDB and HBase, 16 on Accumulo. Each query
   # takes its own, so a server running many queries at once may want fewer.
   # join-lookup-threads: 4
   # Reduce lookup threads per query as concurrent queries increase (set false to disable).
   adaptive-lookups: true
   # An entity prefetch fetches its next window while the current one is joined. Unset, the
-  # store's default: on for RocksDB and Accumulo, off for HBase.
+  # store's default: on for RocksDB, Accumulo and HBase.
   # join-prefetch-ahead: true
   # A pattern whose object no other part of the query uses (?p :knows ?f, ?f nowhere else) has its
   # lookups counted by the store, not read: each row is repeated that many times.

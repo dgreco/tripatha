@@ -1,5 +1,33 @@
 # Tripatha performance review
 
+## Phase 8.18 HBase 2.6.6 cluster validation, `HBaseCellWriter` / `CounterObserver` fixes, and default tuning
+
+**18 December 2026 · Client `6de7560` + HBase fixes · Eight HBase 2.6.6 region servers (2/node, 2.5 GiB limit, CephFS, `VisibilityController` + Java 11 `CounterObserver`)**
+
+**Running Tripatha's HBase backend on an 8-region-server cluster uncovered and fixed two critical production issues — silent mutation loss in `HBaseCellWriter` from HBase's `BufferedMutator` periodic-flush timer race, and Java 11 / HBase 2.6 compatibility in `CounterObserver` — then validated O22/O23/O36/O41 and raised HBase's conservative defaults from `lookupThreads=1, prefetchAhead=false` to `lookupThreads=4, prefetchAhead=true` (−33% latency on multi-window queries; +34% HTTP QPS and −39% p99 at 8 clients).**
+
+### Fixes uncovered on real HBase 2.6.6
+
+1. **Silent mutation loss in `HBaseCellWriter`:** `BufferedMutatorParams.setWriteBufferPeriodicFlushTimeoutMs(...)` raced with explicit `flush()`/`close()` under backpressure, silently dropping writes after `load` reported success (`verify` caught 618/1,475 missing statements on an initial 10M run). Removed periodic timer flush and attached an explicit `BufferedMutator.ExceptionListener` that surfaces any async `RetriesExhaustedWithDetailsException` on the next `write()`/`flush()`/`close()` (`HBaseCellWriterTest`). Re-verified on `hb1m_` (`1,000,222` triples loaded in `1m 54s` at `8,722` triples/s with `--durability flush`): **`verify --sample 500` passed with 0 missing, 0 unexpected, 0 counter mismatches**, and `mr20` vs `mr0` returned 100% identical row counts.
+2. **`CounterObserver` Java 11 & HBase 2.6/3.0 compatibility:** Compiled `tripatha.hbase.coprocessor` to `<maven.compiler.release>11</maven.compiler.release>` (Stackable HBase 2.6.6 runs OpenJDK 11) and replaced `PrivateCellUtil.getTags(ExtendedCell)` (HBase 3.0-only signature) with the zero-copy byte-array `KeyValue` constructor, working on both HBase 2.6 and 3.0 and removing 4 allocations per folded counter cell. *(Note: optional protobuf endpoints `IntersectionEndpoint`/`RangeCountEndpoint` target HBase 3.0's shaded protobuf 4.x; on HBase 2.6.6 with `hbase.coprocessor.abortonerror=false`, `HBaseStore` falls back cleanly to client-side intersection/counting while `CounterObserver` and `VisibilityController` run server-side.)*
+
+### Default tuning (`lookupThreads` × `prefetchAhead`) and O22/O36/O41 validation
+
+Raw outputs under `tripatha.loader/target/phase8/hbase-10m/` and `tripatha.loader/target/phase8/hbase-verified/`:
+
+- **Multi-window `JoinBench` (`hb10m_`, 8 RS):** `t4pa` (`lookupThreads=4, prefetchAhead=true`) cut `star-optional` from `317.0 → 211.4 ms` (**−33%**), `class-value-mid` from `2,569.1 → 1,727.6 ms` (**−33%**, p90 `2,978 → 1,738 ms`, **−42%**), and `chain` from `221.9 → 200.9 ms` (**−9%**), matching `t8pa` with half the scan fan-out (`68` vs `110` scans).
+- **Merge joins & O41 (`hb1m_`, verified lossless):** `mr20` (default) vs `mr0`: `class-2` **20.1 vs 97.3 ms (4.8× faster)**, `class-3` **49.4 vs 106.6 ms (2.2×)**, `class-attrs` **61.1 vs 106.3 ms (1.7×)**, `class-3-count` **52.0 vs 112.4 ms (2.2×)**; O41 inferred `member-country` ran in **41.3 ms** (`17` ranges).
+- **O36 histograms (`hb10m_` / `hb1m_`):** `class-value-wide` cut cells `330,286 → 287,281` (−13%, `3,442 → 3,114 ms`), `class-value-mid` cut cells `41,303 → 26,616` (−36%), `class-value-int` cut cells `4,247 → 2,562` (−40%).
+- **Concurrent HTTP (`hb1m_`, `adaptive-lookups=true`, `requests=120`, 0 errors):**
+
+| Clients | `t1` (`lookupThreads=1, pa=false`) QPS / p95 / p99 | `t4pa` (`lookupThreads=4, pa=true`) QPS / p95 / p99 | Improvement |
+| ---: | --- | --- | --- |
+| 1 | 11.73 req/s · 228.1 / 281.9 ms | **12.09 req/s** · **219.6** / 302.8 ms | +3% QPS · −4% p95 |
+| 8 | 43.44 req/s · 480.3 / 649.6 ms | **58.39 req/s** · **328.6 / 394.8 ms** | **+34% QPS · −32% p95 · −39% p99** |
+| 16 | 65.39 req/s · 585.1 / 817.6 ms | 64.22 req/s · **536.6 / 599.4 ms** | −8% p95 · **−27% p99** |
+
+Updated `HBaseStore` defaults to `lookupThreads=4, prefetchAhead=true` (keeping `lookupCost=20`). Both temporary stores (`hb10m_`, `hb1m_`) were dropped after measurement.
+
 ## Phase 8.17 Live concurrent reads, writes, and O5 batch index `rebuild` (`rw10m_`)
 
 **18 December 2026 · Client `347a130` + iterator JAR `2056a5bdc50c` · 10M store (`rw10m_`, all 3 indexes) · Eight Accumulo 2.1.6 tablet servers + k3s driver pod**
