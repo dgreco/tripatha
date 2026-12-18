@@ -19,6 +19,7 @@ import java.nio.file.Path;
 import java.util.Properties;
 
 import org.apache.accumulo.core.client.Accumulo;
+import org.apache.accumulo.core.client.ScannerBase;
 
 import org.tripatha.store.spi.Store;
 import org.tripatha.store.spi.StoreProvider;
@@ -39,6 +40,8 @@ public final class AccumuloStoreProvider implements StoreProvider {
     public static final String USER = "accumulo.user";
     /** The password; with a properties file, used only when the file leaves it out. */
     public static final String PASSWORD = "accumulo.password";
+    /** Read scan consistency: {@code immediate} (default, tablet servers) or {@code eventual} (ScanServers). */
+    public static final String SCAN_CONSISTENCY = "accumulo.scan-consistency";
 
     @Override
     public String id() {
@@ -47,14 +50,17 @@ public final class AccumuloStoreProvider implements StoreProvider {
 
     @Override
     public Store open(final Properties settings) {
+        final ScannerBase.ConsistencyLevel consistency = AccumuloStore.parseConsistencyLevel(
+                settings.getProperty(SCAN_CONSISTENCY));
         final String file = settings.getProperty(CLIENT_PROPERTIES);
         if (file != null && !file.isBlank()) {
-            return AccumuloStore.owning(AccumuloClients.fromFile(Path.of(file.trim()), settings.getProperty(PASSWORD)));
+            return AccumuloStore.owning(AccumuloClients.fromFile(Path.of(file.trim()), settings.getProperty(PASSWORD)),
+                    consistency);
         }
         return AccumuloStore.owning(Accumulo.newClient()
                 .to(required(settings, INSTANCE), required(settings, ZOOKEEPERS))
                 .as(required(settings, USER), required(settings, PASSWORD))
-                .build());
+                .build(), consistency);
     }
 
     private static String required(final Properties settings, final String key) {

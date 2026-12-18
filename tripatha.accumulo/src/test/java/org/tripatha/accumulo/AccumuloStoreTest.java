@@ -16,14 +16,25 @@
 package org.tripatha.accumulo;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.reflect.Proxy;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
+import org.apache.accumulo.core.client.AccumuloClient;
+import org.apache.accumulo.core.client.BatchDeleter;
+import org.apache.accumulo.core.client.BatchScanner;
+import org.apache.accumulo.core.client.Scanner;
+import org.apache.accumulo.core.client.ScannerBase;
 import org.junit.jupiter.api.Test;
 
 import org.tripatha.store.spi.Auths;
+import org.tripatha.store.spi.KeyRange;
 import org.tripatha.store.spi.ScanSpec;
+import org.tripatha.store.spi.WriterOptions;
 
 /** What the store asks Accumulo to run on its servers, and how a trace shows it. */
 public class AccumuloStoreTest {
@@ -39,5 +50,69 @@ public class AccumuloStoreTest {
         assertTrue(shown.get(1).startsWith("9 fi (TimestampFilter) "), shown.get(1));
         assertTrue(shown.get(2).startsWith("11 ri (RegExFilter) ") && shown.get(2).endsWith("rowRegex=x⟨00⟩y"), shown.get(2));
         assertEquals(List.of(), AccumuloStore.describe(AccumuloStore.iterators(ScanSpec.of(Auths.NONE))));
+    }
+
+    @Test
+    public void parseConsistencyLevelAcceptsImmediateAndEventual() {
+        assertEquals(ScannerBase.ConsistencyLevel.IMMEDIATE, AccumuloStore.parseConsistencyLevel(null));
+        assertEquals(ScannerBase.ConsistencyLevel.IMMEDIATE, AccumuloStore.parseConsistencyLevel("  "));
+        assertEquals(ScannerBase.ConsistencyLevel.IMMEDIATE, AccumuloStore.parseConsistencyLevel("immediate"));
+        assertEquals(ScannerBase.ConsistencyLevel.EVENTUAL, AccumuloStore.parseConsistencyLevel("EVENTUAL"));
+        assertThrows(IllegalArgumentException.class, () -> AccumuloStore.parseConsistencyLevel("strong"));
+    }
+
+    @Test
+    public void eventualConsistencyAppliesToReadScannersOnly() {
+        final List<String> calls = new ArrayList<>();
+        final Scanner scanner = (Scanner) Proxy.newProxyInstance(
+                Scanner.class.getClassLoader(), new Class<?>[] {Scanner.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "setConsistencyLevel" -> {
+                        calls.add("Scanner:" + args[0]);
+                        yield null;
+                    }
+                    case "iterator" -> Collections.emptyIterator();
+                    default -> null;
+                });
+        final BatchScanner batchScanner = (BatchScanner) Proxy.newProxyInstance(
+                BatchScanner.class.getClassLoader(), new Class<?>[] {BatchScanner.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "setConsistencyLevel" -> {
+                        calls.add("BatchScanner:" + args[0]);
+                        yield null;
+                    }
+                    case "iterator" -> Collections.emptyIterator();
+                    default -> null;
+                });
+        final BatchDeleter batchDeleter = (BatchDeleter) Proxy.newProxyInstance(
+                BatchDeleter.class.getClassLoader(), new Class<?>[] {BatchDeleter.class},
+                (proxy, method, args) -> {
+                    if ("setConsistencyLevel".equals(method.getName())) {
+                        calls.add("BatchDeleter:" + args[0]);
+                    }
+                    return null;
+                });
+        final AccumuloClient client = (AccumuloClient) Proxy.newProxyInstance(
+                AccumuloClient.class.getClassLoader(), new Class<?>[] {AccumuloClient.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "createScanner" -> scanner;
+                    case "createBatchScanner" -> batchScanner;
+                    case "createBatchDeleter" -> batchDeleter;
+                    default -> null;
+                });
+
+        final AccumuloStore immediate = AccumuloStore.wrap(client);
+        assertEquals(ScannerBase.ConsistencyLevel.IMMEDIATE, immediate.consistencyLevel());
+        immediate.scan("t", KeyRange.all(), ScanSpec.of(Auths.NONE)).close();
+        immediate.batchScan("t", List.of(KeyRange.all()), ScanSpec.of(Auths.NONE)).close();
+        assertEquals(List.of(), calls);
+
+        final AccumuloStore eventual = AccumuloStore.wrap(client, ScannerBase.ConsistencyLevel.EVENTUAL);
+        assertEquals(ScannerBase.ConsistencyLevel.EVENTUAL, eventual.consistencyLevel());
+        eventual.scan("t", KeyRange.all(), ScanSpec.of(Auths.NONE)).close();
+        eventual.batchScan("t", List.of(KeyRange.all()), ScanSpec.of(Auths.NONE)).close();
+        eventual.intersect("t", List.of(new byte[] {'0'}), List.of(new byte[] {'a'}), ScanSpec.of(Auths.NONE)).close();
+        eventual.deleteVisible("t", List.of(KeyRange.all()), ScanSpec.of(Auths.NONE), WriterOptions.DEFAULT);
+        assertEquals(List.of("Scanner:EVENTUAL", "BatchScanner:EVENTUAL", "BatchScanner:EVENTUAL"), calls);
     }
 }

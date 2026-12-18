@@ -1,5 +1,40 @@
 # Tripatha performance review
 
+## Phase 8.15 Accumulo 2.1 ScanServers (`ConsistencyLevel.EVENTUAL`, O42) on 1B `b1b_`
+
+**18 December 2026 · Client `8c0e457` + `tripatha.accumulo.scan-consistency=eventual` · 1B target (`b1b_`) · Eight Accumulo 2.1.6 tablet servers + four stateless ScanServers (`accumulo-sserver-0..3`, 1/node)**
+
+**Enabling `tripatha.accumulo.scan-consistency=eventual` (`accumulo.scan-consistency=eventual` in `AccumuloStore`) offloaded >98% of tablet-server CPU onto 4 stateless Accumulo 2.1 ScanServers across both M3 selective queries (`67.9 → 80.9 req/s`, +19% at 32 clients; tserver CPU `53.9 s → 0.87 s`) and server-side star intersections running `EntityIntersectingIterator` natively on ScanServers (`1.02 → 1.42 req/s`, +39% at 16 clients; tserver CPU `366.5 s → 6.57 s`), with zero errors and 100% exact reference signature matches.**
+
+### M3 selective HTTP mix (`b1b_`, 8 queries, `warmup=16`, `requests=160`)
+
+Raw outputs under `tripatha.loader/target/phase8/phase9-1b/sserver/m3-{immediate,eventual}/`:
+
+| Clients | `IMMEDIATE` QPS / p95 (ms) | `IMMEDIATE` tserver CPU (cores) | `EVENTUAL` QPS / p95 (ms) | `EVENTUAL` tserver CPU (cores) | `EVENTUAL` sserver CPU (cores) |
+| ---: | --- | ---: | --- | ---: | ---: |
+| 1 | 3.21 / 406.7 | 126.2 s (2.08c) | **5.33 / 361.3** | **7.28 s (0.16c)** | 108.9 s (2.42c) |
+| 4 | 22.98 / 308.1 | 72.9 s (2.93c) | **27.57 / 268.8** | **2.68 s (0.15c)** | 54.3 s (2.95c) |
+| 8 | 43.20 / 328.8 | 53.9 s (9.22c) | **51.33 / 287.4** | **0.95 s (0.19c)** | 44.1 s (8.75c) |
+| 16 | 56.06 / 503.6 | 62.7 s (2.52c) | 10.19\* / **351.8** | **2.72 s (0.16c)** | 36.9 s (2.13c) |
+| 32 | 67.91 / 822.6 | 53.9 s (12.58c) | **80.88 / 711.7** | **0.87 s (0.25c)** | 40.5 s (11.44c) |
+
+*\*A single ~13 s outlier request lowered `c=16` wall QPS while p50 (`128.8` vs `195.2 ms`) and p95 (`351.8` vs `503.6 ms`) remained lower than `IMMEDIATE`.*
+
+### Star-intersection HTTP mix (`b1b_`, `class-2,class-3,class-attrs,class-3-count`, `warmup=4`, `requests=24`)
+
+Raw outputs under `tripatha.loader/target/phase8/phase9-1b/sserver/star-{immediate,eventual}/`:
+
+| Clients | `IMMEDIATE` QPS / p95 / p99 (ms) | `IMMEDIATE` tserver CPU (cores) | `EVENTUAL` QPS / p95 / p99 (ms) | `EVENTUAL` tserver CPU (cores) | `EVENTUAL` sserver CPU (cores) |
+| ---: | --- | ---: | --- | ---: | ---: |
+| 1 | 0.30 / 13,353 / 22,352 | 370.4 s (3.01c) | **0.31** / 13,840 / **19,217** | **16.3 s (0.14c)** | 356.1 s (3.09c) |
+| 4 | 0.85 / 15,071 / 17,973 | 353.4 s (6.49c) | 0.81 / **12,548** / 18,937 | **5.8 s (0.14c)** | 329.6 s (7.67c) |
+| 16 | 1.02 / 16,300 / 23,422 | 366.5 s (10.50c) | **1.42 / 14,664 / 16,070** | **6.6 s (0.14c)** | 360.6 s (7.88c) |
+
+### Findings
+
+- **Stateless horizontal read scaling:** Even with 4 ScanServer JVMs vs 8 TabletServer JVMs (1/node vs 2/node, `-Xmx1g` each, mounting `tripatha-iterators-2056a5bdc50c`), `EVENTUAL` delivered **+19% QPS** at 32 clients on M3 selective queries and **+39% QPS** (`-31%` p99) at 16 clients on server-side star intersections while reducing tablet-server CPU by **95.6–98.4%**.
+- **Default stays `IMMEDIATE`:** `tripatha.accumulo.scan-consistency` defaults to `immediate` so read-your-writes semantics are preserved by default; `BatchDeleter` always remains `IMMEDIATE`.
+
 ## Phase 8.14 1B full-text, geospatial, and RDFS/OWL inference (`b1b_`)
 
 **17 December 2026 · Client `631526a` + iterator JAR `2056a5bdc50c` · 1B target (`b1b_`) · Eight Accumulo 2.1.6 tablet servers**

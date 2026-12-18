@@ -108,12 +108,15 @@ public final class AccumuloStore implements Store {
 
     private final AccumuloClient client;
     private final boolean ownsClient;
+    private final ScannerBase.ConsistencyLevel consistencyLevel;
     private final TableAdmin tables = new Admin();
     private final StoreAccess access = new Access();
 
-    private AccumuloStore(final AccumuloClient client, final boolean ownsClient) {
+    private AccumuloStore(final AccumuloClient client, final boolean ownsClient,
+            final ScannerBase.ConsistencyLevel consistencyLevel) {
         this.client = client;
         this.ownsClient = ownsClient;
+        this.consistencyLevel = java.util.Objects.requireNonNull(consistencyLevel, "consistencyLevel");
     }
 
     /**
@@ -121,12 +124,40 @@ public final class AccumuloStore implements Store {
      * trace, if any.
      */
     public static AccumuloStore wrap(final AccumuloClient client) {
-        return new AccumuloStore(client, false);
+        return new AccumuloStore(client, false, ScannerBase.ConsistencyLevel.IMMEDIATE);
+    }
+
+    /** A store on a caller-owned client with the given scan consistency level. */
+    public static AccumuloStore wrap(final AccumuloClient client, final ScannerBase.ConsistencyLevel consistencyLevel) {
+        return new AccumuloStore(client, false, consistencyLevel);
     }
 
     /** A store that closes its client when it is closed. */
     public static AccumuloStore owning(final AccumuloClient client) {
-        return new AccumuloStore(client, true);
+        return new AccumuloStore(client, true, ScannerBase.ConsistencyLevel.IMMEDIATE);
+    }
+
+    /** A store that closes its client when it is closed, using the given scan consistency level. */
+    public static AccumuloStore owning(final AccumuloClient client, final ScannerBase.ConsistencyLevel consistencyLevel) {
+        return new AccumuloStore(client, true, consistencyLevel);
+    }
+
+    /** The consistency level applied to read scanners ({@code IMMEDIATE} by default; {@code EVENTUAL} uses ScanServers). */
+    public ScannerBase.ConsistencyLevel consistencyLevel() {
+        return consistencyLevel;
+    }
+
+    /** Parses {@code immediate} (default when null or blank) or {@code eventual}. */
+    public static ScannerBase.ConsistencyLevel parseConsistencyLevel(final String value) {
+        if (value == null || value.isBlank()) {
+            return ScannerBase.ConsistencyLevel.IMMEDIATE;
+        }
+        return switch (value.trim().toLowerCase(java.util.Locale.ROOT)) {
+            case "immediate" -> ScannerBase.ConsistencyLevel.IMMEDIATE;
+            case "eventual" -> ScannerBase.ConsistencyLevel.EVENTUAL;
+            default -> throw new IllegalArgumentException(
+                    "accumulo.scan-consistency must be immediate or eventual, not " + value);
+        };
     }
 
     @Override
@@ -177,6 +208,9 @@ public final class AccumuloStore implements Store {
         try {
             final Scanner scanner = client.createScanner(table, authorizations(spec.auths()));
             try {
+                if (consistencyLevel != ScannerBase.ConsistencyLevel.IMMEDIATE) {
+                    scanner.setConsistencyLevel(consistencyLevel);
+                }
                 scanner.setRange(toRange(range));
                 if (spec.batchSize() != null) {
                     scanner.setBatchSize(spec.batchSize());
@@ -337,6 +371,9 @@ public final class AccumuloStore implements Store {
         try {
             final BatchScanner scanner = client.createBatchScanner(table, authorizations(spec.auths()), spec.threads());
             try {
+                if (consistencyLevel != ScannerBase.ConsistencyLevel.IMMEDIATE) {
+                    scanner.setConsistencyLevel(consistencyLevel);
+                }
                 scanner.setRanges(toRanges(ranges));
                 configure(scanner, spec, iterators);
                 return new Cells(scanner, scanner.iterator());
