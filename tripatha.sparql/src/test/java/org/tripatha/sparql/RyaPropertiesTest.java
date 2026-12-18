@@ -106,7 +106,15 @@ class RyaPropertiesTest {
             assertThrows(BindException.class, () -> bind(Map.of("tripatha.backend", backend)));
         }
         assertThrows(BindException.class, () -> bind(Map.of("tripatha.backend", "hbase", "tripatha.hbase.counters", "bad")));
+        assertThrows(BindException.class, () -> bind(Map.of("tripatha.accumulo.client-properties", "client.properties",
+                "tripatha.accumulo.scan-consistency", "bad")));
         assertEquals("hbase", bind(Map.of("tripatha.backend", " HBase ")).backend());
-        assertEquals("accumulo", bind(Map.of("tripatha.accumulo.client-properties", "client.properties")).backend());
+        final RyaProperties accDefault = bind(Map.of("tripatha.accumulo.client-properties", "client.properties"));
+        assertEquals("accumulo", accDefault.backend());
+        assertEquals("immediate", accDefault.accumulo().scanConsistency());
+        assertEquals("immediate", RyaStoreConfiguration.accumuloSettings(accDefault).getProperty("accumulo.scan-consistency"));
+        final RyaProperties accEventual = bind(Map.of("tripatha.accumulo.client-properties", "client.properties",
+                "tripatha.accumulo.scan-consistency", "eventual"));
+        assertEquals("eventual", RyaStoreConfiguration.accumuloSettings(accEventual).getProperty("accumulo.scan-consistency"));
     }
 }

@@ -3087,6 +3087,7 @@ At 10^12 what must not happen is a client reading billions of cells to keep a fe
   - It applies the caller's labels through the region's own `preScannerOpen`.
 - **Parallel by split:** merges and single large patterns are cut at `spo`'s split points, one thread per slice (20.4.2, 20.4.3).
 - **Counts instead of matches:** a star's `COUNT` (20.4.5), and the lookups of a pattern whose object nothing else uses (20.2.7), counted in Accumulo's tablet servers by `RangeCountingIterator` and in HBase's region servers by `RangeCountEndpoint`: one number per range comes back.
+- **Stateless read scaling on Accumulo 2.1 ScanServers (O42):** setting `accumulo.scan-consistency=eventual` (`tripatha.accumulo.scan-consistency=eventual`, default `immediate`) applies `ScannerBase.ConsistencyLevel.EVENTUAL` to read `Scanner` and `BatchScanner` calls in `AccumuloStore` (leaving `BatchDeleter` `IMMEDIATE`). Measured on 1B `b1b_` with 4 ScanServers (1/node, mounting `tripatha-iterators.jar`) alongside 8 tablet servers: tablet-server CPU dropped by **95.6–98.4%**, M3 selective 32-client throughput rose `67.9 → 80.9 req/s` (+19%), and 16-client server-side star-intersection throughput rose `1.02 → 1.42 req/s` (+39%, p99 `-31%`) with 0 errors.
 
 ### 20.8 Not done, and why
 
