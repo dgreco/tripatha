@@ -50,6 +50,7 @@ import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 import org.tripatha.api.RdfCloudTripleStoreConfiguration;
 import org.tripatha.api.domain.RyaValueRange;
 import org.tripatha.store.DatatypeMarkers;
+import org.tripatha.store.ValueHistograms;
 import org.tripatha.store.trace.StoreTrace;
 
 /**
@@ -197,15 +198,23 @@ public final class ValueRangeOptimizer implements QueryOptimizer {
                         : stats == null ? "no store counters" : "no join to order"));
                 return Optional.of(new Plan(ranges, new RangeEstimate.Uncounted(ceiling)));
             }
-            final double cells = histogram && data.histogram() != null
-                    ? bounds.estimate(data.datatypes(), data.histogram()) : Double.NaN;
-            if (cells > cap) {
-                StoreTrace.planningNote("range", () -> PlannerTrace.pattern(sp) + " histogram " + PlannerTrace.number(cells)
-                        + " above cap " + cap + ", skip range count");
-                return Optional.of(new Plan(ranges, new RangeEstimate.Histogram(cells, cap)));
+            final ValueHistograms.Estimate hist = histogram && data.histogram() != null
+                    ? bounds.estimateBounds(data.datatypes(), data.histogram()) : null;
+            if (hist != null) {
+                if (hist.cells() > cap) {
+                    StoreTrace.planningNote("range", () -> PlannerTrace.pattern(sp) + " histogram "
+                            + PlannerTrace.number(hist.cells()) + " above cap " + cap + ", skip range count");
+                    return Optional.of(new Plan(ranges, new RangeEstimate.Histogram(hist.cells(), cap)));
+                }
+                if (hist.maxCells() < cap) {
+                    StoreTrace.planningNote("range", () -> PlannerTrace.pattern(sp) + " histogram "
+                            + PlannerTrace.number(hist.cells()) + " (max " + hist.maxCells() + ") below cap " + cap
+                            + ", skip range count");
+                    return Optional.of(new Plan(ranges, new RangeEstimate.Histogram(hist.cells(), cap)));
+                }
             }
             final long count = reads.count(predicate, ranges, cap);
-            PlannerTrace.counted(sp, count, cap, enabled, histogram, cells);
+            PlannerTrace.counted(sp, count, cap, enabled, histogram, hist == null ? Double.NaN : hist.cells());
             return Optional.of(new Plan(ranges, new RangeEstimate.Counted(count, cap)));
         });
     }
