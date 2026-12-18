@@ -185,9 +185,11 @@ public final class HBaseStore implements Store {
         } catch (final IOException e) {
             throw new RyaDAOException(e);
         }
-        // A lookup costs about 20 cells read in sequence, measured on the test cluster (ARCH.md 20.4.1, O22).
-        this.capabilities = new Capabilities(labels, options.counters() == CounterMode.COPROCESSOR, true, false,
-                HBaseCodec.MAX_ROW_BYTES, 20, 1);
+        // A lookup costs about 20 cells read in sequence (ARCH.md 20.4.1, O22). Measured on an 8-region-server
+        // cluster (Phase 8.18): lookupThreads=4 with prefetchAhead=true cut multi-window queries by 33% and
+        // raised 8-client HTTP throughput by +34% (-39% p99) alongside adaptive-lookups.
+        this.capabilities = new Capabilities(labels, options.counters() == CounterMode.COPROCESSOR, true, true,
+                HBaseCodec.MAX_ROW_BYTES, 20, 4);
         if (labels) {
             if (options.checkLabels()) {
                 HBaseLabels.probe(this, options.labelsTable());

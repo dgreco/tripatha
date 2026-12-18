@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.apache.hadoop.hbase.HConstants;
 import org.apache.hadoop.hbase.TableName;
@@ -32,6 +33,7 @@ import org.apache.hadoop.hbase.client.Delete;
 import org.apache.hadoop.hbase.client.Increment;
 import org.apache.hadoop.hbase.client.Mutation;
 import org.apache.hadoop.hbase.client.Put;
+import org.apache.hadoop.hbase.client.RetriesExhaustedWithDetailsException;
 import org.apache.hadoop.hbase.security.visibility.CellVisibility;
 
 import org.tripatha.api.persist.RyaDAOException;
@@ -61,10 +63,26 @@ final class HBaseCellWriter implements CellWriter {
     }
 
     static BufferedMutatorParams params(final TableName name, final WriterOptions options) {
-        return new BufferedMutatorParams(name)
+        return params(name, options, null);
+    }
+
+    /**
+     * Builds {@link BufferedMutatorParams} without periodic timer flushes: HBase's periodic flush
+     * timer can race with explicit {@code flush()}/{@code close()} and silently drop mutations.
+     * Explicit {@code flush()} calls and {@code writeBufferSize} govern flushing instead.
+     */
+    static BufferedMutatorParams params(final TableName name, final WriterOptions options,
+            final AtomicReference<RetriesExhaustedWithDetailsException> asyncError) {
+        final BufferedMutatorParams p = new BufferedMutatorParams(name)
                 .writeBufferSize(options.maxMemoryBytes())
-                .setWriteBufferPeriodicFlushTimeoutMs(options.maxLatencyMs())
                 .operationTimeout((int) Math.min(Integer.MAX_VALUE, options.timeoutMs()));
+        if (asyncError != null) {
+            p.listener((exception, mutator) -> {
+                asyncError.compareAndSet(null, exception);
+                throw exception;
+            });
+        }
+        return p;
     }
 
     @Override
@@ -73,8 +91,11 @@ final class HBaseCellWriter implements CellWriter {
     }
 
     private Writer open(final String table) {
+        final AtomicReference<RetriesExhaustedWithDetailsException> asyncError = new AtomicReference<>();
         try {
-            return new Writer(table, store.connection().getBufferedMutator(params(store.name(table), options)));
+            return new Writer(table,
+                    store.connection().getBufferedMutator(params(store.name(table), options, asyncError)),
+                    asyncError);
         } catch (final IOException e) {
             throw new RyaDAOException(e);
         }
@@ -87,12 +108,12 @@ final class HBaseCellWriter implements CellWriter {
         try {
             final List<Writer> writers = new ArrayList<>(tables.values());
             if (writers.size() == 1) {
-                writers.get(0).mutator.flush();
+                writers.get(0).flushAndCheck();
             } else if (!writers.isEmpty()) {
                 final List<Future<?>> flushes = new ArrayList<>(writers.size());
                 for (final Writer w : writers) {
                     flushes.add(HBaseStore.POOL.submit(() -> {
-                        w.mutator.flush();
+                        w.flushAndCheck();
                         return null;
                     }));
                 }
@@ -154,6 +175,7 @@ final class HBaseCellWriter implements CellWriter {
     private final class Writer implements TableWriter {
         private final String table;
         private final BufferedMutator mutator;
+        private final AtomicReference<RetriesExhaustedWithDetailsException> asyncError;
         /** Looked up on the first counter delta, so tables without counters never read their descriptor. */
         private HBaseStore.CounterMode counterMode;
 
@@ -164,13 +186,28 @@ final class HBaseCellWriter implements CellWriter {
             return counterMode;
         }
 
-        Writer(final String table, final BufferedMutator mutator) {
+        Writer(final String table, final BufferedMutator mutator,
+                final AtomicReference<RetriesExhaustedWithDetailsException> asyncError) {
             this.table = table;
             this.mutator = mutator;
+            this.asyncError = asyncError;
+        }
+
+        void flushAndCheck() throws IOException {
+            mutator.flush();
+            checkAsyncError();
+        }
+
+        private void checkAsyncError() {
+            final RetriesExhaustedWithDetailsException err = asyncError.getAndSet(null);
+            if (err != null) {
+                throw new RyaDAOException(err);
+            }
         }
 
         @Override
         public void write(final RowMutation m) {
+            checkAsyncError();
             final List<Mutation> out = toMutations(m);
             final Trace trace = StoreTrace.current();
             if (trace != null) {
