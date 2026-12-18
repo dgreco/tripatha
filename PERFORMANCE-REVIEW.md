@@ -1,5 +1,25 @@
 # Tripatha performance review
 
+## Phase 8.17 Live concurrent reads, writes, and O5 batch index `rebuild` (`rw10m_`)
+
+**18 December 2026 · Client `347a130` + iterator JAR `2056a5bdc50c` · 10M store (`rw10m_`, all 3 indexes) · Eight Accumulo 2.1.6 tablet servers + k3s driver pod**
+
+**Rebuilding the full-text index (`rw10m_text`, redefining `--text-predicates` to `rdfs:label`) over 10,000,084 statements via O5 batch `loader rebuild` completed in 92.0 s (`190.7k` statements/s sort, `3.40M` cells merged and bulk-imported) while 8 concurrent HTTP read clients sustained 819 requests with zero errors and flat tail latency (`p95 2,166 ms` vs `2,048 ms` idle baseline). Simultaneously, `IndexManager`'s background state refresh detected the index redefinition on an endpoint still running the old definition and safely rejected stale-definition writes rather than corrupting the rebuilt index.**
+
+### Measurements (`rw10m_`, 10M triples loaded at `16,920` triples/s in `9m 50s` + compacted)
+
+Raw outputs under `tripatha.loader/target/phase8/phase9-1b/rw10m-rebuild/`:
+
+- **O5 `loader rebuild` (`--threads 4 --spill-memory-mb 512`, redefining `--text-predicates rdfs:label`):**
+  - **Sort:** `10,000,084` statements from `rw10m_spo` in **52.4 s** (**190,717 statements/s**, 64 runs).
+  - **Merge:** 33 RFiles, `3,399,323` cells in **10.9 s** (split `rw10m_text` at 31 rows).
+  - **Bulk import:** 33 files in **10.0 s**.
+  - **Finish:** `0.6 s` (`[TEXT] READY`); total pod wall time **92.0 s**.
+- **Concurrent HTTP reads (8 clients, `lookup,star-optional,star-unused,chain,class-2,class-3,class-3-count`):**
+  - **Idle baseline (30.2 s):** `196` requests, **0 errors**, `6.49 req/s`, `p50 226.5 ms`, `p95 2,047.5 ms`.
+  - **During live O5 `rebuild` (92.8 s):** `819` requests, **0 errors**, `8.82 req/s`, `p50 183.2 ms`, `p95 2,166.0 ms`.
+- **Stale-definition write guard:** Live SPARQL `INSERT`/`DELETE` updates ran cleanly until `IndexManager`'s background state refresh observed the redefined index (`text/1;max=64;preds=rdfs:label`), at which point `IndexManager.checkCurrent()` safely rejected further writes from the old-definition endpoint with `The [text] index(es) of rw10m_spo were redefined by another process: restart with the store's new index settings`. `rw10m_` and the driver pod were deleted after measurement.
+
 ## Phase 8.16 Cell-level visibility label overhead on Accumulo (`u10m_` vs `l10m_`)
 
 **18 December 2026 · Client `46c80f7` + iterator JAR `2056a5bdc50c` · 10M unlabelled (`u10m_`) vs 10M 50%-labelled (`l10m_`, `--labels A,B,C --labelled-fraction 0.5`) · Eight Accumulo 2.1.6 tablet servers**
