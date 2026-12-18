@@ -1,5 +1,42 @@
 # Tripatha performance review
 
+## Phase 8.16 Cell-level visibility label overhead on Accumulo (`u10m_` vs `l10m_`)
+
+**18 December 2026 · Client `46c80f7` + iterator JAR `2056a5bdc50c` · 10M unlabelled (`u10m_`) vs 10M 50%-labelled (`l10m_`, `--labels A,B,C --labelled-fraction 0.5`) · Eight Accumulo 2.1.6 tablet servers**
+
+**Enforcing cell-level visibility labels on 50% of all statements across all 10 tables (`spo`, `po`, `osp`, `eval`, `text`, `textcount`, `geo`, `entity`) added only +6.2% compacted disk footprint (`1,503 → 1,596 MB`) and +0.4–3.4% tablet-server CPU under full access (`auths=A,B,C`, 100% identical row counts and flat HTTP throughput), while partial access (`auths=A`) filtered hidden cells server-side for +46% higher HTTP throughput (`15.7 → 22.9 req/s` at 16 clients) and −26% tserver CPU.**
+
+### Compacted footprint and per-query latency (2 warm-ups + 5 timed HTTP POSTs)
+
+Raw outputs under `tripatha.loader/target/phase8/phase9-1b/visibility/`:
+
+- **Disk footprint (10M triples, all 3 indexes):** `u10m_` **1,503 MB** (150.3 B/triple) vs `l10m_` **1,596 MB** (159.6 B/triple, **+6.2%**: `spo` 206→209, `po` 203→214, `osp` 219→230, `eval` 239→268, `text` 405→425, `textcount` 8→16, `geo` 8→9, `entity` 213→223 MB).
+
+| Query | `u10m_` rows / p50 (ms) | `l10m_` (`A,B,C`) rows / p50 (ms) | Full-access delta | `l10m_` (`A`) rows / p50 (ms) |
+| --- | --- | --- | ---: | --- |
+| `lookup` | 8 / 10.0 | 8 / 10.5 | +5.0% | 8 / 10.7 |
+| `star-optional` | 3,005 / 457.3 | 3,005 / 448.7 | −1.9% | 2,218 / 324.9 |
+| `star-unused` (`RangeCountingIterator`) | 3,495 / 696.9 | 3,495 / 638.4 | −8.4% | 2,588 / 496.7 |
+| `chain` | 2,813 / 769.1 | 2,813 / 785.7 | +2.2% | 1,459 / 652.1 |
+| `chain-unused` | 1,918 / 715.6 | 1,918 / 693.2 | −3.1% | 1,002 / 586.0 |
+| `class-2` (`EntityIntersectingIterator`) | 312 / 38.5 | 312 / 43.3 | +12.5% | 235 / 33.1 |
+| `class-3` (`EntityIntersectingIterator`) | 312 / 64.2 | 312 / 72.9 | +13.6% | 235 / 70.1 |
+| `class-attrs` | 361 / 232.8 | 361 / 226.8 | −2.6% | 273 / 205.9 |
+| `class-3-count` | 1 / 70.2 | 1 / 72.3 | +3.0% | 1 / 73.7 |
+| `class-value` (O36) | 218 / 339.0 | 218 / 397.8 | +17.3% | 155 / 360.9 |
+| `class-value-wide` | 51,116 / 3,885.8 | 51,116 / 4,088.6 | +5.2% | 37,462 / 3,407.8 |
+| `text` (`text:matches`) | 78 / 53.7 | 78 / 52.8 | −1.7% | 57 / 44.6 |
+
+### Concurrent HTTP mix (`lookup,star-optional,star-unused,chain,class-2,class-3,class-3-count`, `requests=120`)
+
+| Clients | `u10m_` QPS / p95 (ms) / tserver CPU | `l10m_` (`A,B,C`) QPS / p95 (ms) / tserver CPU | `l10m_` (`A`) QPS / p95 (ms) / tserver CPU |
+| ---: | --- | --- | --- |
+| 1 | 2.41 / 778 / 159.2 s | 2.41 / 785 / 159.8 s (+0.4% CPU) | **2.77** / 647 / **117.5 s** (−26% CPU) |
+| 8 | 13.60 / 1,354 / 152.4 s | 13.22 / 1,399 / 153.9 s (+1.0% CPU) | **17.48** / 1,007 / **112.2 s** (−26% CPU) |
+| 16 | 15.71 / 2,125 / 160.7 s | 16.22 / 2,287 / 166.1 s (+3.4% CPU) | **22.88** / 1,792 / **118.6 s** (−26% CPU) |
+
+Both `u10m_` and `l10m_` were dropped after measurement.
+
 ## Phase 8.15 Accumulo 2.1 ScanServers (`ConsistencyLevel.EVENTUAL`, O42) on 1B `b1b_`
 
 **18 December 2026 · Client `8c0e457` + `tripatha.accumulo.scan-consistency=eventual` · 1B target (`b1b_`) · Eight Accumulo 2.1.6 tablet servers + four stateless ScanServers (`accumulo-sserver-0..3`, 1/node)**
