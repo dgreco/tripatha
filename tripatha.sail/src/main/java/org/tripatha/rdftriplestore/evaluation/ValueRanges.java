@@ -203,10 +203,22 @@ final class ValueRanges {
          * predicate's value histogram (ARCH.md 20.3.10, O36).
          */
         double estimate(final Collection<String> datatypes, final ValueHistograms.PredicateHistogram histogram) {
+            final ValueHistograms.Estimate est = estimateBounds(datatypes, histogram);
+            return est == null ? Double.NaN : est.cells();
+        }
+
+        /**
+         * Estimates how many statements of {@code datatypes} satisfy these comparisons together
+         * with a strict upper bound ({@link ValueHistograms.Estimate#maxCells()}), or {@code null}
+         * when any datatype is not tracked by the histogram.
+         */
+        ValueHistograms.Estimate estimateBounds(final Collection<String> datatypes,
+                final ValueHistograms.PredicateHistogram histogram) {
             if (!bounded() || (numbers && times) || histogram == null) {
-                return 0.0;
+                return null;
             }
             double total = 0.0;
+            long max = 0L;
             final Double numLow = low == null ? null : low.doubleValue();
             final Double numHigh = high == null ? null : high.doubleValue();
             for (final String datatype : datatypes) {
@@ -220,15 +232,18 @@ final class ValueRanges {
                 if (kind == null || kind.numeric != numbers) {
                     continue;
                 }
-                if (numbers) {
-                    total += histogram.estimateNumeric(datatype, kind.integerType, numLow, lowInclusive,
-                            numHigh, highInclusive);
-                } else {
-                    total += histogram.estimateDateTime(datatype, exactLowMs, timeLowInclusive,
-                            exactHighMs, timeHighInclusive);
+                if (!ValueHistograms.isTrackedDatatype(datatype)) {
+                    return null;
                 }
+                final ValueHistograms.Estimate part = numbers
+                        ? histogram.estimateNumericBounds(datatype, kind.integerType, numLow, lowInclusive,
+                                numHigh, highInclusive)
+                        : histogram.estimateDateTimeBounds(datatype, exactLowMs, timeLowInclusive,
+                                exactHighMs, timeHighInclusive);
+                total += part.cells();
+                max += part.maxCells();
             }
-            return total;
+            return new ValueHistograms.Estimate(total, max);
         }
 
         /** Whether any comparison bounds the variable. */

@@ -264,17 +264,24 @@ public class ValueRangeIT extends RyaSailITBase {
         assertTrue(broad.plan.contains("(histogram)"), broad.plan);
         assertFalse(driver(broad.plan).equals("ValueRangePattern"), broad.plan);
 
-        // Selective range (?v > 58, 2 scores <= cap 8): stage 2 exact count runs.
+        // Selective range (?v > 58, 2 scores; overlapping bucket holds 5 < cap 8): upper bound skips count scan.
         final Read narrow = read(repository(false, true, false, 10, true), String.format(STAR, "?v > 58"));
-        assertTrue(narrow.counted, "below cap: exact count runs\n" + narrow.plan);
+        assertFalse(narrow.counted, "upper bound strictly below cap: histogram skips count scan\n" + narrow.plan);
+        assertTrue(narrow.range.contains("below cap 8, skip range count"), narrow.range);
         assertEquals("ValueRangePattern", driver(narrow.plan), narrow.plan);
+
+        // Straddling bucket (?v > 58, estimate ~2 <= cap 3 <= max 3): stage 2 exact count runs.
+        final Read straddling = read(repository(false, true, false, 3, true), String.format(STAR, "?v > 58"));
+        assertTrue(straddling.counted, "bucket straddles cap: exact count runs\n" + straddling.plan);
+        assertTrue(straddling.plan.contains("at least 3 cells"), straddling.plan);
     }
 
     @Test
     public void aHistogramSeesOnlyWhatTheReaderMaySee() {
         final String selective = String.format(STAR, "?v > 58");
         final Read noLabel = read(repository(false, true, false, 10, true), selective);
-        assertTrue(noLabel.counted, "without label A, histogram sees only 2 scores (<= cap 8)\n" + noLabel.plan);
+        assertFalse(noLabel.counted, "without label A, histogram max (5) < cap 8 skips count\n" + noLabel.plan);
+        assertTrue(noLabel.plan.contains("(histogram)"), noLabel.plan);
         assertEquals("ValueRangePattern", driver(noLabel.plan), noLabel.plan);
 
         final Read withA = read(repository(true, true, false, 10, true), selective);
