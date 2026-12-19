@@ -47,6 +47,31 @@ public final class Prepare {
         final StoreRdfConfiguration conf = o.rdfConf();
         final EntityGenerator generator = new EntityGenerator(o.genConfig());
         final RyaStoreDAO dao = new RyaStoreDAO(store, conf);
+        final int servers = Math.max(1, store.tables().serverCount());
+        final boolean preCreate = !(store instanceof RocksStore)
+                && !store.tables().exists(conf.getTableLayoutStrategy().getSpo());
+        Map<String, Integer> prePlanned = null;
+        if (preCreate) {
+            prePlanned = plannedSplits(store, o, generator, conf, servers, out);
+            final Map<String, SortedSet<byte[]>> initialSplits = new java.util.LinkedHashMap<>();
+            if (prePlanned.values().stream().anyMatch(n -> n > 0)) {
+                for (final Map.Entry<String, SortedSet<Text>> e : SplitPlanner.plan(generator, conf, prePlanned, o.statsOnes()).entrySet()) {
+                    final SortedSet<byte[]> points = new java.util.TreeSet<>(java.util.Arrays::compareUnsigned);
+                    for (final Text t : e.getValue()) {
+                        points.add(java.util.Arrays.copyOf(t.getBytes(), t.getLength()));
+                    }
+                    initialSplits.put(e.getKey(), points);
+                }
+            }
+            if (o.splits() != 0 && conf.isEntityIndex()) {
+                final List<byte[]> rows = new org.tripatha.store.index.EntityIndex(conf.getEntityIndexShards()).shardRows();
+                if (rows.size() > 1) {
+                    out.println("Splitting the entity index at its " + rows.size() + " shards…");
+                    initialSplits.put(conf.getTableLayoutStrategy().getEntity(), SplitPlanner.shardSplits(store, rows));
+                }
+            }
+            dao.setInitialSplits(initialSplits);
+        }
         dao.init();
         try {
             for (final IndexType type : IndexType.values()) {
@@ -60,12 +85,11 @@ public final class Prepare {
                 throw new StoreCheck.Mismatch("store " + o.tablePrefix() + " was prepared for a different dataset");
             }
 
-            final int servers = Math.max(1, store.tables().serverCount());
             if (store instanceof RocksStore) {
                 out.println("No splits: a RocksDB store is one local database.");
             } else {
-                final Map<String, Integer> splits = plannedSplits(store, o, generator, conf, servers, out);
-                if (splits.values().stream().anyMatch(n -> n > 0)) {
+                final Map<String, Integer> splits = prePlanned != null ? prePlanned : plannedSplits(store, o, generator, conf, servers, out);
+                if (!preCreate && splits.values().stream().anyMatch(n -> n > 0)) {
                     final Map<String, SortedSet<Text>> plan = SplitPlanner.plan(generator, conf, splits, o.statsOnes());
                     SplitPlanner.apply(store, plan);
                 }
