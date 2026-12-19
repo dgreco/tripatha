@@ -109,7 +109,7 @@ final class HBaseBulkImport implements BulkImport {
                 fs.delete(path, false);
                 return HFile.getWriterFactory(conf, new CacheConfig(conf)).withPath(fs, path).withFileContext(context).create();
             });
-            return new File(fs, path, writer, counterTimestamp);
+            return new HFileBulkFile(fs, path, writer, counterTimestamp, provider);
         } catch (final IOException e) {
             throw new RyaDAOException("Could not open a bulk file for " + table + " at " + path, e);
         }
@@ -154,22 +154,25 @@ final class HBaseBulkImport implements BulkImport {
         }
     }
 
-    private final class File implements BulkFile {
+    static final class HFileBulkFile implements BulkFile {
         private final FileSystem fs;
         private final Path path;
         private final HFile.Writer writer;
         private final long counterTimestamp;
+        private final VisibilityLabelOrdinalProvider provider;
         private byte[] first;
         private byte[] last;
         private long cells;
         private boolean closed;
         private boolean done;
 
-        File(final FileSystem fs, final Path path, final HFile.Writer writer, final long counterTimestamp) {
+        HFileBulkFile(final FileSystem fs, final Path path, final HFile.Writer writer, final long counterTimestamp,
+                final VisibilityLabelOrdinalProvider provider) {
             this.fs = fs;
             this.path = path;
             this.writer = writer;
             this.counterTimestamp = counterTimestamp;
+            this.provider = provider;
         }
 
         @Override
