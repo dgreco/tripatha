@@ -66,6 +66,13 @@ import org.tripatha.store.spi.BulkImport;
  * </ul>
  */
 final class HBaseBulkImport implements BulkImport {
+    /**
+     * Minimum RPC and operation timeout (10 minutes) used for {@link BulkLoadHFiles}. HBase's
+     * default 60 s RPC timeout can trip when region servers copy multi-GB HFiles across a shared
+     * filesystem (e.g. CephFS / local FS), triggering duplicate bulk-load retries.
+     */
+    static final long MIN_BULK_TIMEOUT_MS = 600_000L;
+
     private final HBaseStore store;
     private final Map<String, Integer> ordinals = new ConcurrentHashMap<>();
     private final VisibilityLabelOrdinalProvider provider = new VisibilityLabelOrdinalProvider() {
@@ -135,11 +142,30 @@ final class HBaseBulkImport implements BulkImport {
                 for (final Path p : paths) {
                     fs.setPermission(p, open);
                 }
-                BulkLoadHFiles.create(store.connection().getConfiguration()).bulkLoad(TableName.valueOf(table), byFamily);
+                BulkLoadHFiles.create(bulkLoadConfiguration(store.connection().getConfiguration()))
+                        .bulkLoad(TableName.valueOf(table), byFamily);
                 return null;
             });
         } catch (final IOException e) {
             throw new RyaDAOException("Could not bulk-load " + files.size() + " files into " + table, e);
+        }
+    }
+
+    /**
+     * Returns a copy of {@code base} whose RPC and operation timeouts are at least
+     * {@link #MIN_BULK_TIMEOUT_MS} so large {@link BulkLoadHFiles} transfers do not time out at
+     * HBase's 60 s default; higher caller-configured values are preserved.
+     */
+    static Configuration bulkLoadConfiguration(final Configuration base) {
+        final Configuration conf = new Configuration(base);
+        raiseAtLeast(conf, "hbase.rpc.timeout", MIN_BULK_TIMEOUT_MS);
+        raiseAtLeast(conf, "hbase.client.operation.timeout", MIN_BULK_TIMEOUT_MS);
+        return conf;
+    }
+
+    private static void raiseAtLeast(final Configuration conf, final String key, final long floor) {
+        if (conf.getLong(key, 0L) < floor) {
+            conf.setLong(key, floor);
         }
     }
 

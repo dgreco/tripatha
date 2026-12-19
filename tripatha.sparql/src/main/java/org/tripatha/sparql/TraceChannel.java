@@ -36,6 +36,8 @@ final class TraceChannel {
     private boolean requested;
     private boolean finished;
     private boolean readerGone;
+    private boolean cancelled;
+    private Runnable cancelHook;
     private long finishedNanos;
     private long dropped;
 
@@ -72,9 +74,50 @@ final class TraceChannel {
         notifyAll();
     }
 
+    /** Registers a hook invoked when a client cancels this running request; runs immediately if already cancelled. */
+    void setCancelHook(final Runnable hook) {
+        final boolean runNow;
+        synchronized (this) {
+            if (finished) {
+                return;
+            }
+            this.cancelHook = hook;
+            runNow = cancelled && hook != null;
+        }
+        if (runNow) {
+            hook.run();
+        }
+    }
+
+    /** Clears the cancellation hook once the request has completed. */
+    synchronized void clearCancelHook() {
+        this.cancelHook = null;
+    }
+
+    /** Cancels this request if still running; returns true if the request was active. */
+    boolean cancel() {
+        final Runnable hook;
+        synchronized (this) {
+            if (finished || !requested) {
+                return false;
+            }
+            cancelled = true;
+            hook = cancelHook;
+        }
+        if (hook != null) {
+            hook.run();
+        }
+        return true;
+    }
+
+    synchronized boolean isCancelled() {
+        return cancelled;
+    }
+
     synchronized void finish(final String status) {
         if (!finished) {
             finished = true;
+            cancelHook = null;
             finishedNanos = System.nanoTime();
             if (!readerGone) {
                 enqueue("end", Map.of("status", status, "dropped", dropped));

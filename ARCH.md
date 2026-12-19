@@ -2132,15 +2132,26 @@ sequenceDiagram
 - **Expiry:** a channel whose other half never shows up is dropped after 2 minutes.
 - **Delivery.** A virtual thread per attached stream sends events in order outside the channel lock. Query threads enqueue at most 5,000 pending data events. A slow reader can lose data events, counted in `end`, while the query continues. Disconnect and shutdown wake waiting readers.
 - **Clean-up:** the request always closes the trace in a `finally`, so a pooled server thread is never left traced. Otherwise it could report another user's next request.
+- **Live cancellation:** `POST /sparql/cancel/{id}` cancels an in-flight traced query by closing its `SailRepositoryConnection` and interrupting its execution thread (`202 Accepted` if active, `404 Not Found` if not found or already finished, `400 Bad Request` on malformed id, `403 Forbidden` when tracing is disabled). The trace stream ends with `status: "cancelled"`.
 - **Turning it off:** `tripatha.sparql.allow-trace=false` refuses both sides with `403`.
 
 **The panel (`ui/tripatha-trace.js`)** is an `aside` to the right of the editor and results, as tall as the window, with its own scroll.
 - **Contents:** the notes (the query and its authorizations), the two plans, one card per scan or flush, and a per-table summary.
-- **While the query runs:** the header shows a running clock, and each running scan's card shows its entries so far, the row it has reached, and any wait for the tablet servers.
+- **While the query runs:** the header shows a running clock and a **Cancel** button (`POST /sparql/cancel/{id}`), and each running scan's card shows its entries so far, the row it has reached, and any wait for the tablet servers.
 - **Resizing:** the divider before it resizes it by dragging or with the arrow keys.
 - **Folding:** the **⟩** button folds it into a vertical tab, which blinks while the selected tab's traced query runs.
 - **One trace per query tab:** the panel shows the selected tab's trace and switches with the tab. A tab keeps its stream open until `end` arrives, its next query starts, or it closes, so a query in a tab that isn't selected keeps being traced. A query run with Trace off clears its tab's trace.
 - **Memory and narrow screens:** the width and the folded state are kept in `localStorage`. Below 900 pixels the panel goes under the results. It writes everything as text, and shows the separator bytes as small badges.
+
+### 17.6 Prometheus metrics (`/metrics`)
+
+`GET /metrics` (`MetricsController` + `MetricsCollector`) exposes Prometheus 0.0.4 text format (`text/plain; version=0.0.4; charset=utf-8`) with zero external dependencies so it works identically in the GraalVM native standalone binary:
+
+- `tripatha_backend_info{backend="..."}`: configured storage backend (`accumulo`, `hbase`, `rocksdb`).
+- `tripatha_active_queries`: currently executing SPARQL queries.
+- `tripatha_queries_total{status="ok|error|timeout|cancelled"}` and `tripatha_updates_total{status="ok|error|timeout|cancelled"}`: monotonic request counters across all traced and untraced requests.
+- `tripatha_query_duration_seconds` (`_bucket`, `_sum`, `_count`): 11-bucket latency histogram (`1 ms` to `30 s`, plus `+Inf`).
+- `tripatha_jvm_memory_used_bytes`, `tripatha_jvm_memory_max_bytes`, `tripatha_process_uptime_seconds`: heap and uptime gauges.
 
 ---
 
@@ -2384,6 +2395,7 @@ Each optimization has a short tag, such as `O26`, by which the code, the commit 
 | 20.3.11 | Broad text and geo search | O43 | [15.4](#154-text-queries-and-their-candidates), [15.7](#157-the-query-side-step-by-step) |
 | 20.3.12 | `EXISTS` subqueries, real `rdf:type` cardinality, and runtime-bound triple terms | O44 | [11.2](#112-how-a-patterns-cardinality-is-estimated), [12.3](#123-the-optimizer-pipeline), [12.7](#127-triple-terms) |
 | 20.3.13 | Scoped-subquery compatible joins, IRI equality folding, and selective filter pushdown | O45 | [12.3](#123-the-optimizer-pipeline), [13.2](#132-batched-joins) |
+| 20.3.14 | Bounded `xsd:date` value ranges and batched correlated `EXISTS` filters | O46 | [12.9](#129-comparisons-as-value-ranges), [13.2](#132-batched-joins) |
 | **20.4** | **Stars: merged, then intersected in the servers** | | |
 | 20.4.1 | Merge joins | O22 | [13.6](#136-merge-joins-a-stars-constant-patterns-intersected) |
 | 20.4.2 | Slices, and subjects only | O24 | [13.6](#136-merge-joins-a-stars-constant-patterns-intersected) |
@@ -2966,6 +2978,23 @@ With `query.join.mergeratio=35` (Accumulo's default `lookupCost`) on 10M RocksDB
 - **BSBM BI (20/24 comparable — `B05` restored to exact parity):** overall geo-mean p50 **`919.6 → 201.7 ms`** (**`4.56×` faster overall**, **`2.65×` faster than Oxigraph `534.0 ms`**); **`B02` dropped `5,800.8 → 14.2 ms` (`10.88M → 7,400` cells, `408×` speedup, `6.46×` faster than QLever `91.8 ms` and `969×` faster than Oxigraph `13,774.6 ms`!)**; **`B05`** went from `0` rows to **`24 / 30 / 21` exact rows in `19.1 ms` (`1.31×` faster than QLever `25.1 ms`)**; `B04` improved `503.2 → 406.5 ms` (`1.53×` vs Oxigraph); `B08` improved `2,424.0 → 1,819.2 ms` (`1.66×` vs Oxigraph).
 
 **Verified:** `CompatibleHashJoinIterationTest`, `IriEqualityOptimizerTest`, `SelectiveFilterOrderOptimizerTest`, and full `tripatha.sail` unit (`108/108`) + RocksDB IT suite (`186/186`).
+
+#### 20.3.14 Bounded `xsd:date` value ranges and batched correlated `EXISTS` filters (O46)
+
+**The problem.** Two analytical bottlenecks remained in BSBM v0.2 BI (`10.1M` triples):
+1. **Unnarrowed `xsd:date` range windows (`B03`):** `xsd:date` is stored via `CustomDatatypeResolver` (marker `8`) as verbatim `YYYY-MM-DD[tz]` text followed by `01 <datatype-iri> 01 08`. Because `ValueRanges` previously rejected `xsd:date` (negative and ≥5-digit years do not sort monotonically in UTF-8), `B03` scanned all `570,000` `bsbm:reviewFor` rows and probed `570,000` `dc:date` values only to discard ~97% outside a 28-day date window (`2,153.6 ms` across 5 instances).
+2. **Unbatched per-row correlated `FILTER [NOT] EXISTS` lookups (`B04`, `B07`):** RDF4J's `FilterIterator` evaluates `EXISTS` / `NOT EXISTS` one outer row at a time. On `B04-01`, `FILTER NOT EXISTS { ?product bsbm:productFeature ?feature }` issued `40,693` individual single-row `spo` scans (each opening/closing its own RocksDB snapshot and iterator, or an RPC round trip on Accumulo/HBase).
+
+**How it works:**
+- **Bounded `xsd:date` value ranges (`ValueRanges` + `RyaStoreQueryEngine.valueRangeScan`):** adds `Family.DATE` / `Kind.DATE` (`CustomDatatypeResolver` for `xsd:date`). Whenever comparisons specify a *two-sided* bounded interval `[low, high]` whose widened bounds `[low − 2 days, high + 3 days]` stay inside four-digit non-negative years `0001-01-01 .. 9999-12-31`, UTF-8 byte order is exact chronological order — no negative year can satisfy `>= low`, no ≥5-digit year can satisfy `<= high`, and the −2/+3 day margin covers opposing ±14:00 timezone offsets plus any timezone suffix on the upper day while the SPARQL `FILTER` stays to decide exact boundaries. Single-sided date bounds remain unnarrowed. `RyaStoreQueryEngine.valueRangeScan` matches the full `01 <datatype-iri> 01 08` suffix for custom datatypes so O25's capped count and the scan exclude unrelated custom-datatype rows.
+- **`BatchedExistsFilterStep` (wired in `RyaEvaluationStrategy.prepare(Filter)`):** when batching is enabled and a `Filter` condition is `Exists` or `Not(Exists)` whose subquery's leftmost plain `StatementPattern` is correlated with the outer rows, buffers outer rows in doubling windows (`64 → query.join.batchsize`), deduplicates anchored `LookupKey`s (`s != null || o != null`), prefetches them in parallel via `StoreTripleSource.prefetch` (`query.join.lookupthreads`), and evaluates the standard RDF4J condition against the held prefetch cache (preserving exact SPARQL semantics and row order, with safe fallback on overflow).
+
+**Measured (RocksDB PGO native executable, 10.1M BSBM v0.2 BI, 12-core macOS, exact row-count parity, [Phase 8.24](PERFORMANCE-REVIEW.md#phase-824-o46-bsbm-bi-date-ranges--batched-exists-lubm-owlrdfs-inference-and-observability)):**
+- **`B03` (all 5 instances):** `2,153.6 ms` → **`56.9 ms`** (**`37.8×` faster**; 3 comparable instances `2,165.1 → 59.8 ms`, **`36.2×` faster** than O45 and **`38.7×` faster than Oxigraph `2,312.9 ms`**).
+- **`B04-01` (`NOT EXISTS` phase):** `40,693` unbatched scans → **`48` batched parallel scans** (`33.3 ms` total scan time, **`848×` fewer scans**); template `B04` (2 comparable) improved `406.5 → 363.2 ms` (**`1.71×` faster than Oxigraph `621.6 ms`**).
+- **Overall BSBM BI (20 comparable queries):** geo-mean p50 dropped **`201.7 → 115.1 ms`** (**`1.75×` faster overall**, now **`4.64×` faster than Oxigraph `534.0 ms`**).
+
+**Verified:** `ValueRangesTest#everyBoundedDateAFilterKeepsIsInItsRange`, `ValueRangeIT#boundedDateRangeNarrowsAndExcludesUnmatchedDates`, `BatchedExistsFilterIT`, `CountedPatternIT`, and full `tripatha.sail` RocksDB suite.
 
 ### 20.4 Stars: merged, then intersected in the servers
 

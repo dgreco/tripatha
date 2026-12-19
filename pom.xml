@@ -38,6 +38,13 @@ under the License.
         <url>https://github.com/dgreco/tripatha</url>
         <connection>scm:git:https://github.com/dgreco/tripatha.git</connection>
     </scm>
+    <distributionManagement>
+        <repository>
+            <id>github</id>
+            <name>GitHub Packages</name>
+            <url>https://maven.pkg.github.com/dgreco/tripatha</url>
+        </repository>
+    </distributionManagement>
 
     <modules>
         <module>tripatha.api</module>

@@ -302,6 +302,22 @@ body.tripatha-resizing {
     color: #991b1b;
 }
 
+.tripatha-trace-cancel {
+    padding: 0 8px;
+    border: 1px solid #fca5a5;
+    border-radius: 4px;
+    background: #fef2f2;
+    color: #991b1b;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 20px;
+    cursor: pointer;
+}
+
+.tripatha-trace-cancel:hover {
+    background: #fee2e2;
+}
+
 .tripatha-trace-fold {
     margin-left: auto;
     padding: 0 6px;
