@@ -80,4 +80,16 @@ public class HBaseRegionSpreadTest {
         assertTrue(HBaseStore.planRegionMoves(balanced, servers).isEmpty());
         assertTrue(HBaseStore.planRegionMoves(balanced, servers.subList(0, 1)).isEmpty());
     }
+
+    @Test
+    public void encodeSplitKeysFiltersEmptyAndSorts() {
+        final java.util.SortedSet<byte[]> splits = new java.util.TreeSet<>(java.util.Arrays::compareUnsigned);
+        splits.add(new byte[0]);
+        splits.add(Bytes.toBytes("b"));
+        splits.add(Bytes.toBytes("a"));
+        final byte[][] encoded = HBaseStore.encodeSplitKeys(splits);
+        assertEquals(2, encoded.length);
+        assertEquals("a", Bytes.toString(encoded[0]));
+        assertEquals("b", Bytes.toString(encoded[1]));
+    }
 }

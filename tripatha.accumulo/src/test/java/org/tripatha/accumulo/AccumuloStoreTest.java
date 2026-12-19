@@ -129,5 +129,10 @@ public class AccumuloStoreTest {
         final var stmtProps = AccumuloStore.newTableConfiguration(TableKind.STATEMENTS).getProperties();
         assertTrue(stmtProps.keySet().stream().noneMatch(k -> k.contains(AccumuloStore.COMBINER_NAME)),
                 stmtProps.toString());
+        final java.util.SortedSet<byte[]> splits = new java.util.TreeSet<>(java.util.Arrays::compareUnsigned);
+        splits.add("a".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        splits.add("m".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        final var withSplits = AccumuloStore.newTableConfiguration(TableKind.STATEMENTS, splits);
+        assertEquals(2, withSplits.getSplits().size());
     }
 }
