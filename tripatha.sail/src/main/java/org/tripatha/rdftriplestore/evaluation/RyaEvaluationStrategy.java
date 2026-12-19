@@ -103,7 +103,8 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
     private QueryEvaluationStep batchedJoin(final Join node, final QueryEvaluationContext context, final boolean staged) {
         final StatementPattern rightPattern = batchableRightPattern(node);
         if (rightPattern == null) {
-            return super.prepare(node, context);
+            final QueryEvaluationStep compat = compatibleHashJoin(node, context);
+            return compat != null ? compat : super.prepare(node, context);
         }
         final StoreTripleSource<?> source = (StoreTripleSource<?>) tripleSource;
         final QueryEvaluationStep left = precompile(node.getLeftArg(), context);
@@ -115,6 +116,44 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
                 + ", up to " + source.getConf().getJoinLookupThreads() + " lookup threads, "
                 + (staged ? "one lookup left after the required check" : noChainReason()));
         return new BatchedJoinStep(left, right, rightPattern, source, window);
+    }
+
+    /**
+     * Guards against RDF4J's {@code HashJoinIteration} dropping rows when a right-hand scoped
+     * subquery projects an unbound variable shared with the left side (for example BSBM BI
+     * {@code B05}).
+     */
+    private QueryEvaluationStep compatibleHashJoin(final Join node, final QueryEvaluationContext context) {
+        if (!(node.getRightArg() instanceof org.eclipse.rdf4j.query.algebra.VariableScopeChange scoped
+                && scoped.isVariableScopeChange())) {
+            return null;
+        }
+        final java.util.Set<String> leftNames = node.getLeftArg().getBindingNames();
+        final java.util.Set<String> rightNames = node.getRightArg().getBindingNames();
+        final java.util.Set<String> leftAssured = node.getLeftArg().getAssuredBindingNames();
+        final java.util.Set<String> rightAssured = node.getRightArg().getAssuredBindingNames();
+        final java.util.List<String> assured = new java.util.ArrayList<>();
+        final java.util.List<String> optional = new java.util.ArrayList<>();
+        for (final String name : leftNames) {
+            if (!rightNames.contains(name)) {
+                continue;
+            }
+            if (leftAssured.contains(name) && rightAssured.contains(name)) {
+                assured.add(name);
+            } else {
+                optional.add(name);
+            }
+        }
+        if (optional.isEmpty()) {
+            return null;
+        }
+        final QueryEvaluationStep left = precompile(node.getLeftArg(), context);
+        final QueryEvaluationStep right = precompile(node.getRightArg(), context);
+        final String[] assuredArr = assured.toArray(String[]::new);
+        final String[] optionalArr = optional.toArray(String[]::new);
+        node.setAlgorithm("CompatibleHashJoinIteration");
+        return bindings -> new CompatibleHashJoinIteration(
+                left.evaluate(bindings), right.evaluate(bindings), assuredArr, optionalArr);
     }
 
     /** Uses an entity chain when this OPTIONAL tops one ({@link EntityChain}); otherwise RDF4J's own. */

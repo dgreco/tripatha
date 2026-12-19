@@ -192,15 +192,15 @@ WatDiv tests pure BGP join shapes; **BSBM** (`tripatha.loader/compare-bsbm.sh`, 
 
 | Suite | Comparable | Tripatha | Oxigraph 0.5.14 | QLever v0.7.0 |
 |---|---:|---:|---:|---:|
-| **BSBM Explore** (3 warm-up + 10 timed runs) | 55 / 60 | **1.5 ms** | 1.6 ms (1.09×) | 13.4 ms (8.97×) |
-| **BSBM BI** (1 warm-up + 3 timed runs, 30 s cap) | 17 / 24 | 919.6 ms (**312 MB** RSS) | 991.0 ms (478 MB RSS) | **42.0 ms** (414 MB RSS) |
+| **BSBM Explore** (3 warm-up + 10 timed runs) | 55 / 60 | **1.2 ms** | 1.6 ms (1.34×) | 13.4 ms (11.09×) |
+| **BSBM BI** (1 warm-up + 3 timed runs, 30 s cap) | 20 / 24 | 201.7 ms (**312 MB** RSS) | 534.0 ms (2.65×, 478 MB) | **38.9 ms** (414 MB RSS) |
 | **HTTP concurrency 1c / 8c / 32c** (BSBM Explore) | 55 queries | **100.9** / 270.3 / **244.7 req/s** (`0` err, 1,807 MB) | 57.8 / **286.2** / 85.3* req/s (`240,942` err at 32c) | 47.6 / 102.9 / 78.3 req/s (`0` err, 2,073 MB) |
 | **RDF 1.2 provenance** (3.9M triples, 8 × 5) | 40 / 40 | **0.6 ms** (**0.32 GB** disk) | 160.1 ms (**271.7×** slower, 0.59 GB) | — (no RDF 1.2) |
 
-- On **BSBM Explore**, Tripatha finishes first overall (`1.5 ms`), fastest or tied on 5 of 11 comparable templates (`E01`, `E03`, `E04`, `E08`, `E11`) and 9.0× ahead of QLever.
-- On **BSBM BI**, QLever's columnar engine leads full-graph aggregations (`42.0 ms`); between the two RocksDB stores, Tripatha beats Oxigraph overall (`919.6` vs `991.0 ms`, `1.08×`) with the lowest memory (`312` vs `478 MB` RSS), winning `B02` (`2.37×`), `B08` (`1.25×`), `B04` (`1.24×`), `B03` (`1.12×`), and `B07` (`398.6 ms` geo-mean vs `>30 s` timeouts on Oxigraph).
+- On **BSBM Explore**, Tripatha finishes first overall (`1.2 ms`), fastest or tied on 7 of 11 comparable templates (`E01`, `E03`, `E04`, `E06` at `20.6 ms` ahead of both QLever `31.3` and Oxigraph `134.8`, `E08`, `E10`, `E11`), `1.34×` ahead of Oxigraph and `11.1×` ahead of QLever.
+- On **BSBM BI**, QLever's columnar engine leads full-graph aggregations (`38.9 ms`); between the two RocksDB stores, Tripatha beats Oxigraph overall by **2.65×** (`201.7` vs `534.0 ms`) with the lowest memory (`312` vs `478 MB` RSS), winning `B02` (`14.2 ms`, **6.46× faster than QLever** and **969× faster than Oxigraph**), `B08` (`1.66×`), `B04` (`1.53×`), `B03` (`1.07×`), and `B07` (`374 ms` geo-mean vs `>30 s` timeouts on Oxigraph), and also beating QLever on `B05` (`19.1` vs `25.1 ms`).
 - Under **32-client HTTP concurrency**, Tripatha sustains `244.7 req/s` (`0` errors, `19.5 ms` p50, `1,807 MB` RSS) — `3.1×` QLever (`78.3 req/s`, `2,073 MB` RSS), while `oxigraph serve-read-only` emitted `240,942` HTTP 500 errors (`os error 35`) on macOS.
-- On **RDF 1.2**, prefix-narrowed `po` scans for both constant and runtime-bound triple terms (`TripleTermRangeSource`, O44) make Tripatha **271.7×** faster overall (`0.6` vs `160.1 ms`) and **33,176×** faster on 2-hop provenance (`R05`: `0.5 ms` vs `15.0 s`). Full per-template tables are in [PERFORMANCE-REVIEW.md](PERFORMANCE-REVIEW.md#phase-822-bsbm-bi-hotspots-o44-multi-client-concurrency-rdf-12-benchmark-and-live-hbase-spark-build).
+- On **RDF 1.2**, prefix-narrowed `po` scans for both constant and runtime-bound triple terms (`TripleTermRangeSource`, O44) make Tripatha **271.7×** faster overall (`0.6` vs `160.1 ms`) and **33,176×** faster on 2-hop provenance (`R05`: `0.5 ms` vs `15.0 s`). Full per-template tables are in [PERFORMANCE-REVIEW.md](PERFORMANCE-REVIEW.md#phase-823-bsbm-o45-fixes--speedups-100m-labelled-hbase-spark-build-and-live-hbase-300-server-side-endpoints).
 
 ### Run it yourself
 
