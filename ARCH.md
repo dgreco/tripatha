@@ -2190,6 +2190,7 @@ Each optimization has a short tag, such as `O26`, by which the code, the commit 
   - 10,867,277 statements, and 100 queries from its 20 templates: linear (L1 to L5), star (S1 to S7), snowflake (F1 to F5) and complex (C1 to C3).
   - Each engine runs alone on the machine and answers over HTTP; the whole result is read.
   - `QueryProfile` runs one of its queries in-process and shows where the time goes.
+- **BSBM v0.2** (`tripatha.loader/compare-bsbm.sh`, `CompareBench`): the Berlin SPARQL Benchmark at `-pc 28500` (10,102,032 statements), adding numeric/date range `FILTER`s, deep `OPTIONAL` chains, `UNION`, `ORDER BY`/`LIMIT`, `CONSTRUCT`, and heavy `GROUP BY` BI analytics against QLever v0.7.0 and Oxigraph 0.5.14 ([Phase 8.21](PERFORMANCE-REVIEW.md#phase-821-bsbm-10m-explore--bi-comparison-and-stale-union-filter-scope-cleanup)).
 - **The user's cluster:** four arm64 nodes (8 cores and 32 GB each) on 1 GbE, Accumulo 2.1.6 with its files on CephFS, holding a 500M-triple store built with the Spark build (20.6.6). It holds 1B triples at most, so 10^10 and 10^12 are reached by extrapolation (20.8).
 
 **Where Tripatha stands on WatDiv** (the README's [Benchmarks](README.md#benchmarks), on one machine, 2026-11-21, commit `c1e1968`). p50, geometric means:
@@ -2255,9 +2256,11 @@ The entries of this section make a join's lookups few and large, then keep the c
 
 **The idea.** The same joins nested to the left, `Join(Join(a, b), c)`, give the same rows in the same order: RDF4J evaluates both shapes as the same nested loops. But now every join has all of its rows on the left and one statement pattern on the right, which is the shape batched joins (20.2.1) and entity chains (20.2.3) need.
 
-**How it works:** `LeftDeepJoinOptimizer`, near the end of the optimizer pipeline ([section 12.3](#123-the-optimizer-pipeline)), rotates right-nested joins, keeping the order of their arguments. It leaves alone what RDF4J doesn't evaluate as a nested loop over the left rows: merge joins, changes of variable scope, subqueries, and the join subclasses inference builds.
+**How it works:** `LeftDeepJoinOptimizer`, near the end of the optimizer pipeline ([section 12.3](#123-the-optimizer-pipeline)), first runs `ScopeCleaner` and then rotates right-nested joins, keeping the order of their arguments. It leaves alone what RDF4J doesn't evaluate as a nested loop over the left rows: merge joins, changes of variable scope, subqueries, and the join subclasses inference builds.
 
-**Gain:** for every query of three patterns or more, it is what makes the other join optimizations possible.
+**Clearing stale `Filter` scope flags (`ScopeCleaner`):** RDF4J's `UnionScopeChangeOptimizer` marks the top of each `UNION` arm (often a `Filter`) as `variableScopeChange=true`, and `FilterOptimizer` preserves that flag when pushing the `Filter` down onto a single `StatementPattern` inside a `Join`. That forced RDF4J's `HashJoinIteration` (and blocked `BatchedJoinStep`), scanning the entire filtered predicate instead of looking up the left rows. When a `Filter` inside a `Join` wraps a non-scope-changing `StatementPattern`, contains no `TupleExpr` (`EXISTS`/`NOT EXISTS`), and references only variables assuredly bound by that `StatementPattern`, bottom-up and top-down evaluation are identical, so `ScopeCleaner` clears `variableScopeChange` before rotating joins.
+
+**Gain:** for every query of three patterns or more, left-deep rotation is what makes the other join optimizations possible. **Measured (10M BSBM Explore `E04`, 19 December 2026, [Phase 8.21](PERFORMANCE-REVIEW.md#phase-821-bsbm-10m-explore--bi-comparison-and-stale-union-filter-scope-cleanup)):** clearing stale `Filter` scope cut `E04-01` storage reads from `44,307` cells (`bsbm_po` range scans via `HashJoinIteration`) to `35` cells (`bsbm_spo` batched lookups, **1,266× fewer cells**) and dropped PGO native `E04` p50 **30.4× (`27.4 → 0.9 ms`)**, bringing overall BSBM Explore geo-mean from `1.8 → 1.5 ms` (ahead of Oxigraph `1.6 ms` and QLever `13.4 ms`). **Verified:** `LeftDeepJoinOptimizerTest` (self-contained `Filter(SP)` cleared, outer-variable and `EXISTS` filters preserved) + full `tripatha.sail` RocksDB suite (`102` unit + `186` ITs).
 
 #### 20.2.3 Entity prefetch: a chain of joins at once
 

@@ -15,10 +15,17 @@
  */
 package org.tripatha.rdftriplestore.evaluation;
 
+import java.util.HashSet;
+import java.util.Set;
+
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
+import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Join;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.ValueExpr;
+import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizer;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
@@ -51,7 +58,62 @@ public final class LeftDeepJoinOptimizer implements QueryOptimizer {
 
     @Override
     public void optimize(final TupleExpr tupleExpr, final Dataset dataset, final BindingSet bindings) {
+        // RDF4J's UnionScopeChangeOptimizer marks the top of each UNION arm (often a Filter) as
+        // variableScopeChange=true, and FilterOptimizer keeps that flag when pushing the Filter
+        // down onto a single StatementPattern inside a Join. That forces RDF4J's HashJoinIteration
+        // (and blocks BatchedJoinStep), scanning the whole filtered predicate instead of looking up
+        // the left rows. When every variable in the Filter's condition is assuredly bound by its
+        // own StatementPattern (with no EXISTS subquery), bottom-up and top-down evaluation are
+        // identical, so the stale scope flag can be cleared before rotating joins.
+        tupleExpr.visit(new ScopeCleaner());
         tupleExpr.visit(new Rotator());
+    }
+
+    private static final class ScopeCleaner extends AbstractQueryModelVisitor<RuntimeException> {
+        @Override
+        public void meet(final Filter node) {
+            if (node.isVariableScopeChange() && node.getParentNode() instanceof Join && isSelfContainedPatternFilter(node)) {
+                node.setVariableScopeChange(false);
+            }
+            super.meet(node);
+        }
+
+        private static boolean isSelfContainedPatternFilter(final Filter top) {
+            final Set<String> conditionVars = new HashSet<>();
+            final boolean[] hasTupleExpr = { false };
+            final AbstractQueryModelVisitor<RuntimeException> collector = new AbstractQueryModelVisitor<>() {
+                @Override
+                public void meet(final Var node) {
+                    if (!node.hasValue()) {
+                        conditionVars.add(node.getName());
+                    }
+                }
+
+                @Override
+                protected void meetNode(final org.eclipse.rdf4j.query.algebra.QueryModelNode node) {
+                    if (node instanceof TupleExpr) {
+                        hasTupleExpr[0] = true;
+                        return;
+                    }
+                    super.meetNode(node);
+                }
+            };
+            TupleExpr cur = top;
+            while (cur instanceof Filter f) {
+                final ValueExpr cond = f.getCondition();
+                if (cond != null) {
+                    cond.visit(collector);
+                }
+                if (hasTupleExpr[0]) {
+                    return false;
+                }
+                cur = f.getArg();
+            }
+            if (!(cur instanceof StatementPattern sp) || sp.isVariableScopeChange()) {
+                return false;
+            }
+            return sp.getAssuredBindingNames().containsAll(conditionVars);
+        }
     }
 
     private static final class Rotator extends AbstractQueryModelVisitor<RuntimeException> {
