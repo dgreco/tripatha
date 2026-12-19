@@ -32,6 +32,22 @@ public interface TableAdmin {
     boolean create(String table, TableKind kind);
 
     /**
+     * Creates a table with initial split points when absent. Backends that support pre-splitting at
+     * creation time (HBase {@code createTable(desc, splitKeys)}, Accumulo
+     * {@code NewTableConfiguration.withSplits}) create all initial regions or tablets in one call
+     * and spread them across servers; others create the table and fall back to {@link #addSplits}.
+     *
+     * @return true if this call created the table
+     */
+    default boolean create(final String table, final TableKind kind, final SortedSet<byte[]> splits) {
+        final boolean created = create(table, kind);
+        if (created && splits != null && !splits.isEmpty()) {
+            addSplits(table, splits);
+        }
+        return created;
+    }
+
+    /**
      * Makes sure an existing table has the settings its kind needs (the counter combiner, for
      * {@link TableKind#COUNTERS}). An account that may not read table settings assumes they are
      * there: whoever created the table set them.

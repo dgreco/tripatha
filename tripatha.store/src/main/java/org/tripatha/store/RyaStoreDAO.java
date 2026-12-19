@@ -111,6 +111,7 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
     private Store store;
     private StoreRdfConfiguration conf = new StoreRdfConfiguration();
     private WriterOptions writerOptions;
+    private Map<String, java.util.SortedSet<byte[]>> initialSplits = Map.of();
     private CellWriter writer;
     private TableWriter bwSpo;
     private TableWriter bwPo;
@@ -171,12 +172,12 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
             flushEachUpdate = conf.flushEachUpdate();
             maintainStats = conf.isMaintainStats();
             final TableAdmin ops = store.tables();
-            final boolean storeCreated = ops.create(tables.getSpo(), TableKind.STATEMENTS);
-            ops.create(tables.getPo(), TableKind.STATEMENTS);
-            ops.create(tables.getOsp(), TableKind.STATEMENTS);
+            final boolean storeCreated = ops.create(tables.getSpo(), TableKind.STATEMENTS, initialSplits.get(tables.getSpo()));
+            ops.create(tables.getPo(), TableKind.STATEMENTS, initialSplits.get(tables.getPo()));
+            ops.create(tables.getOsp(), TableKind.STATEMENTS, initialSplits.get(tables.getOsp()));
             ops.create(tables.getNs(), TableKind.METADATA);
             ops.create(tables.getGraphs(), TableKind.METADATA);
-            ops.create(tables.getEval(), TableKind.COUNTERS);
+            ops.create(tables.getEval(), TableKind.COUNTERS, initialSplits.get(tables.getEval()));
             ops.ensureSettings(tables.getEval(), TableKind.COUNTERS);
 
             writer = store.newWriter(writerOptions);
@@ -205,7 +206,7 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
                 logger.info("The datatype markers of the store {} are incomplete (it was created before them):"
                         + " comparison filters read their predicates' whole ranges", tables.getSpo());
             }
-            indexes = new IndexManager(store, conf, writer, storeCreated);
+            indexes = new IndexManager(store, conf, writer, storeCreated, initialSplits);
             if (writesRefused == null) {
                 if (indexes.isActive(IndexType.ENTITY)) {
                     // Older writers would omit entity postings.
@@ -942,6 +943,11 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
     /** How writes are buffered; set it before {@link #init()}. */
     public void setWriterOptions(final WriterOptions writerOptions) {
         this.writerOptions = writerOptions;
+    }
+
+    /** Optional initial split points per table name, passed to table creation; set before {@link #init()}. */
+    public void setInitialSplits(final Map<String, java.util.SortedSet<byte[]>> initialSplits) {
+        this.initialSplits = initialSplits == null ? Map.of() : Map.copyOf(initialSplits);
     }
 
     @Override
