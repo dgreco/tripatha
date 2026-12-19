@@ -55,6 +55,7 @@ public class RyaQueryOptimizerPipeline implements QueryOptimizerPipeline {
     private final ApproxCountOptimizer graphSizes;
     private final RdfCloudTripleStoreConfiguration conf;
     private final ValueRangeOptimizer valueRanges;
+    private final ValueRangeOptimizer.Store valueRangeStore;
 
     /** Without secondary indexes. */
     public RyaQueryOptimizerPipeline(final EvaluationStrategy strategy, final TripleSource tripleSource,
@@ -92,6 +93,7 @@ public class RyaQueryOptimizerPipeline implements QueryOptimizerPipeline {
             final ValueRangeOptimizer.Store valueRangeStore) {
         this.valueRanges = valueRangeStore == null || conf == null ? null
                 : new ValueRangeOptimizer(conf, valueRangeStore, statistics);
+        this.valueRangeStore = valueRangeStore;
         this.strategy = strategy;
         this.tripleSource = tripleSource;
         this.statistics = statistics;
@@ -117,6 +119,7 @@ public class RyaQueryOptimizerPipeline implements QueryOptimizerPipeline {
                 StandardQueryOptimizerPipeline.COMPARE_OPTIMIZER,
                 StandardQueryOptimizerPipeline.CONJUNCTIVE_CONSTRAINT_SPLITTER,
                 StandardQueryOptimizerPipeline.DISJUNCTIVE_CONSTRAINT_OPTIMIZER,
+                new IriEqualityOptimizer(valueRangeStore),
                 StandardQueryOptimizerPipeline.SAME_TERM_FILTER_OPTIMIZER,
                 StandardQueryOptimizerPipeline.UNION_SCOPE_CHANGE_OPTIMIZER,
                 StandardQueryOptimizerPipeline.QUERY_MODEL_NORMALIZER,
@@ -143,10 +146,12 @@ public class RyaQueryOptimizerPipeline implements QueryOptimizerPipeline {
             optimizers.add(valueRanges);
         }
         optimizers.addAll(List.of(
+                new SelectiveFilterOrderOptimizer(),
                 new QueryJoinOptimizer(statistics, strategy.isTrackResultSize(), tripleSource),
                 new ExistsJoinOptimizer(statistics, strategy.isTrackResultSize(), tripleSource),
                 TripleTermOptimizer.order(),
                 StandardQueryOptimizerPipeline.ITERATIVE_EVALUATION_OPTIMIZER,
+                new LeftDeepJoinOptimizer(),
                 new FilterOptimizer(statistics, false, true),
                 StandardQueryOptimizerPipeline.FILTER_IN_VALUES_OPTIMIZER,
                 new FilterOptimizer(statistics),
