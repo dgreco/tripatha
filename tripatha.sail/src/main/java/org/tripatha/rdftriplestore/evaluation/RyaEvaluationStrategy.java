@@ -43,13 +43,16 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.BinaryTupleOperator;
+import org.eclipse.rdf4j.query.algebra.Exists;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
+import org.eclipse.rdf4j.query.algebra.Not;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TripleRef;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
@@ -154,6 +157,90 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
         node.setAlgorithm("CompatibleHashJoinIteration");
         return bindings -> new CompatibleHashJoinIteration(
                 left.evaluate(bindings), right.evaluate(bindings), assuredArr, optionalArr);
+    }
+
+    /** Batches correlated {@code FILTER [NOT] EXISTS} driver lookups in doubling windows (ARCH.md 20.x, O46). */
+    @Override
+    protected QueryEvaluationStep prepare(final Filter node, final QueryEvaluationContext context)
+            throws QueryEvaluationException {
+        final QueryEvaluationStep batched = batchedExists(node, context);
+        return batched != null ? batched : super.prepare(node, context);
+    }
+
+    private QueryEvaluationStep batchedExists(final Filter node, final QueryEvaluationContext context) {
+        if (!batchingAllowed() || node.isVariableScopeChange()) {
+            return null;
+        }
+        final ValueExpr cond = node.getCondition();
+        final Exists exists;
+        final boolean negated;
+        if (cond instanceof Exists e) {
+            exists = e;
+            negated = false;
+        } else if (cond instanceof Not not && not.getArg() instanceof Exists e) {
+            exists = e;
+            negated = true;
+        } else {
+            return null;
+        }
+        final StatementPattern driver = batchableExistsDriver(exists, node.getArg());
+        if (driver == null) {
+            return null;
+        }
+        final StoreTripleSource<?> source = (StoreTripleSource<?>) tripleSource;
+        final QueryEvaluationStep arg = precompile(node.getArg(), context);
+        final QueryValueEvaluationStep condition = precompile(cond, context);
+        final JoinWindow window = JoinWindow.forJoin(node, source.getConf().getJoinBatchSize());
+        StoreTrace.planningNote("filter", () -> "RyaBatchedExists (" + (negated ? "NOT EXISTS" : "EXISTS")
+                + ") for " + PlannerTrace.pattern(driver) + ", window " + window.first() + " to " + window.maximum()
+                + ", up to " + source.getConf().getJoinLookupThreads() + " lookup threads");
+        return new BatchedExistsFilterStep(arg, condition, driver, source, window);
+    }
+
+    private StatementPattern batchableExistsDriver(final Exists exists, final TupleExpr outer) {
+        TupleExpr cur = exists.getSubQuery();
+        while (cur != null) {
+            if (cur instanceof Filter f && !f.isVariableScopeChange()) {
+                cur = f.getArg();
+            } else if (cur instanceof Join j && !j.isVariableScopeChange() && !j.isMergeJoin()) {
+                cur = j.getLeftArg();
+            } else if (cur instanceof LeftJoin lj && !lj.isVariableScopeChange()) {
+                cur = lj.getLeftArg();
+            } else {
+                break;
+            }
+        }
+        if (cur == null || cur.getClass() != StatementPattern.class) {
+            return null;
+        }
+        final StatementPattern sp = (StatementPattern) cur;
+        if (sp.isVariableScopeChange()) {
+            return null;
+        }
+        if ((TripleTermRangeSource.refFor(sp) != null || objectPrefix(sp) != null)
+                && !(boundBy(outer, sp.getSubjectVar()) || boundBy(outer, sp.getObjectVar()))) {
+            return null;
+        }
+        final Set<String> outerNames = outer.getBindingNames();
+        if (!sharesVariable(sp, outerNames)) {
+            return null;
+        }
+        return sp;
+    }
+
+    private static boolean boundBy(final TupleExpr expr, final Var var) {
+        return var != null && !var.hasValue() && expr.getAssuredBindingNames().contains(var.getName());
+    }
+
+    private static boolean sharesVariable(final StatementPattern sp, final Set<String> names) {
+        return isBoundName(sp.getSubjectVar(), names)
+                || isBoundName(sp.getPredicateVar(), names)
+                || isBoundName(sp.getObjectVar(), names)
+                || isBoundName(sp.getContextVar(), names);
+    }
+
+    private static boolean isBoundName(final Var var, final Set<String> names) {
+        return var != null && !var.hasValue() && names.contains(var.getName());
     }
 
     /** Uses an entity chain when this OPTIONAL tops one ({@link EntityChain}); otherwise RDF4J's own. */

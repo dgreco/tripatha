@@ -73,6 +73,12 @@ public class ValueRangeIT extends RyaSailITBase {
               <urn:d3> <urn:t> "2020-01-01T12:00:00"^^xsd:dateTime . <urn:d4> <urn:t> "2019-12-31T23:59:59.999Z"^^xsd:dateTime .
               <urn:d5> <urn:t> "2020-01-02T00:00:00Z"^^xsd:dateTime . <urn:d6> <urn:t> "1500-06-01T00:00:00Z"^^xsd:dateTime .
 
+              <urn:dt1> <urn:day> "2007-08-15"^^xsd:date . <urn:dt2> <urn:day> "2007-09-21"^^xsd:date .
+              <urn:dt3> <urn:day> "2007-09-22"^^xsd:date . <urn:dt4> <urn:day> "2007-10-05Z"^^xsd:date .
+              <urn:dt5> <urn:day> "2007-10-19-14:00"^^xsd:date . <urn:dt6> <urn:day> "2007-10-20"^^xsd:date .
+              <urn:dt7> <urn:day> "2007-11-01"^^xsd:date . <urn:dt8> <urn:day> "10000-01-01"^^xsd:date .
+              <urn:dt9> <urn:day> "-0001-01-01"^^xsd:date .
+
               <urn:m1> <urn:mix> 61 . <urn:m2> <urn:mix> 61.5 . <urn:m3> <urn:mix> "59"^^xsd:int .
               <urn:s1> <urn:str> 61 . <urn:s2> <urn:str> "61" . <urn:s3> <urn:str> <urn:sixty-one> .
 
@@ -92,7 +98,7 @@ public class ValueRangeIT extends RyaSailITBase {
             "SELECT (COUNT(*) AS ?n) WHERE { ?s <{P}> ?o FILTER({C}) }",
             "SELECT ?s ?o WHERE { ?s a <urn:K> ; <urn:grp> <urn:G> ; <{P}> ?o FILTER({C}) }");
 
-    private static final List<String> PREDICATES = List.of("urn:n", "urn:t", "urn:mix", "urn:str", "urn:only", "urn:big",
+    private static final List<String> PREDICATES = List.of("urn:n", "urn:t", "urn:day", "urn:mix", "urn:str", "urn:only", "urn:big",
             "urn:score");
     private static final String RDF_TYPE = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
     /** The star, {@code %s} being the condition on the score. */
@@ -106,7 +112,9 @@ public class ValueRangeIT extends RyaSailITBase {
             "?o > \"6.0E1\"^^<" + XSD + "float>",
             "?o > \"2020-01-01T00:00:00Z\"^^<" + XSD + "dateTime>",
             "?o >= \"2020-01-01T00:00:00\"^^<" + XSD + "dateTime> && ?o < \"2020-01-02T00:00:00\"^^<" + XSD + "dateTime>",
-            "?o < \"2020-01-01\"^^<" + XSD + "date>", "?o != 61");
+            "?o < \"2020-01-01\"^^<" + XSD + "date>",
+            "?o >= \"2007-09-22\"^^<" + XSD + "date> && ?o < \"2007-10-20\"^^<" + XSD + "date>",
+            "?o != 61");
 
     private final List<SailRepository> repositories = new ArrayList<>();
 
@@ -426,6 +434,24 @@ public class ValueRangeIT extends RyaSailITBase {
         }
         repositories.add(repo);
         return repo;
+    }
+
+    @Test
+    public void boundedDateRangeNarrowsAndExcludesUnmatchedDates() {
+        final SailRepository narrowed = repository(false, true, false);
+        final SailRepository full = repository(false, false, false);
+        final String query = """
+                PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+                SELECT ?s ?d WHERE {
+                  ?s <urn:day> ?d .
+                  FILTER(?d >= "2007-09-22"^^xsd:date && ?d < "2007-10-20"^^xsd:date)
+                }""";
+        final Read rNarrow = read(narrowed, query);
+        final Read rFull = read(full, query);
+        assertTrue(rNarrow.narrowed(), "bounded xsd:date should use value range scan: " + rNarrow.plan());
+        assertEquals(rFull.rows(), rNarrow.rows(), "bounded xsd:date answers must match full scan");
+        assertTrue(rNarrow.cells() < rFull.cells(),
+                "bounded xsd:date should read fewer cells (" + rNarrow.cells() + " vs " + rFull.cells() + ")");
     }
 
     /** The rows as text, sorted, each as often as it was returned. */

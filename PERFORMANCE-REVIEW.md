@@ -1,5 +1,47 @@
 # Tripatha performance review
 
+## Phase 8.24 O46 BSBM BI date ranges & batched EXISTS, LUBM OWL/RDFS inference, and observability
+
+**19 December 2026 · Client `1.1.5-SNAPSHOT` (Oracle GraalVM 25 PGO native executable, RocksDB)**
+
+**O46 cut BSBM BI `B03` by 37.8× (`2,153.6 → 56.9 ms` across all 5 instances; `2,165.0 → 59.8 ms` on the 3 comparable instances, `38.7×` faster than Oxigraph) and cut `B04-01`'s `FILTER NOT EXISTS` scans by 848× (`40,693 → 48` parallel batched scans, `33.3 ms` total), lowering Tripatha's overall BSBM BI geometric mean from `201.7` to `115.1 ms` (`1.75×` faster overall, now `4.64×` faster than Oxigraph's `534.0 ms`). In addition, a new LUBM-style OWL/RDFS inference benchmark (`compare-lubm.sh`, `2.91M` statements, zero load-time materialization) validates query-time `rdfs:subClassOf`, `rdfs:subPropertyOf`, `owl:TransitiveProperty` (`0.7 ms`), `owl:SymmetricProperty` (`0.4 ms`), `owl:inverseOf`, and inferred `COUNT` (`300,000` students in `198.2 ms`), while `tripatha.sparql` adds Prometheus `GET /metrics`, live `POST /sparql/cancel/{id}` + YASGUI Cancel button, and `HBaseBulkImport` enforces a 10-minute RPC timeout floor.**
+
+### BSBM BI after O46 (`compare-20261219-201536.md`, 10.1M triples)
+
+Re-measured on the rebuilt Oracle GraalVM 25 PGO native executable (`10,102,032` statements, 1 warm-up + 3 timed runs, 30 s cap, compared against the saved QLever v0.7.0 and Oxigraph 0.5.14 runs on the same 12-core macOS machine):
+
+| Template | Comparable | Tripatha O45 (ms) | Tripatha O46 (ms) | Oxigraph 0.5.14 (ms) | QLever v0.7.0 (ms) | Oxigraph / Tripatha |
+|---|---:|---:|---:|---:|---:|---:|
+| `B01` | 3/3 | 2,603.3 | **2,177.0** | 1,771.2 | **15.4** | 0.81× |
+| `B02` (shared features) | 3/3 | **14.2** | **14.5** | 13,774.6 | 91.8 | **947.91×** (**6.31×** vs QLever!) |
+| `B03` (bounded `xsd:date`) | 3/3 | 2,165.0 | **59.8** (**36.2×**) | 2,312.9 | **6.4** | **38.70×** |
+| `B04` (batched `NOT EXISTS`) | 2/3 | 406.5 | **363.2** | 621.6 | **220.2** | **1.71×** |
+| `B05` (unbound `GROUP BY`) | 3/3 | **19.1** | **20.1** | **16.1** | 25.1 | 0.80× (**1.24×** vs QLever!) |
+| `B06` | 3/3 | 15.1 | 14.9 | **7.7** | 13.5 | 0.51× |
+| `B07` (`NOT EXISTS`) | 2/3* | 374.0 | 400.6 (`139–1,098`) | timeout (>30 s) | **18.1** | **>27×** |
+| `B08` | 3/3 | 1,819.2 | **1,903.7** | 3,019.2 | **354.2** | **1.59×** |
+| **Geo-mean p50 (20 comparable)** | **20** | 201.7 | **115.1** (**1.75×**) | 534.0 | **38.9** | **4.64×** |
+
+- Across all 5 `B03` instances (`B03-01..05`), bounded `xsd:date` value ranges (O46a) cut p50 from **`2,153.6 ms` to `56.9 ms` (`37.8×` speedup)**: `29.8–103.9 ms` vs `2,059.3–2,308.8 ms`.
+- On `B04-01`, `BatchedExistsFilterStep` (O46b) reduced the `FILTER NOT EXISTS { ?product bsbm:productFeature ?feature }` phase from **`40,693` unbatched scans to `48` parallel batched scans (`33.3 ms` total, `848×` fewer scans)**, cutting `B04-01` from `1,684.5` to `1,487.9 ms` (and avoiding tens of thousands of RPC round trips on Accumulo/HBase).
+
+### LUBM-style OWL/RDFS zero-materialization inference benchmark (`compare-lubm.sh`, 2.91M triples)
+
+Generated with `LubmGen` (`50` universities, `2,909,377` statements, loaded in `15 s`, `2.20 GB` on disk, `304 MB` RSS with `--tripatha.inference=true --tripatha.entity-index=true`, zero materialized closure triples; 8 templates × 5 instances, 3 warm-up + 10 timed runs):
+
+| Template | Reasoning exercised | Rows (base → inferred) | p50 geo-mean (ms) |
+|---|---|---:|---:|
+| `I01` | `rdfs:subClassOf` (`Professor`) + `rdfs:subPropertyOf` (`worksFor`/`headOf`) + star | `0` → **`17`** | **83.5** |
+| `I02` | Multi-level `rdfs:subClassOf` (`Person`, 8 subclasses) + `rdfs:subPropertyOf` (`memberOf`, 4 subprops) | `0` → **`420`** | **1,761.6** |
+| `I03` | `owl:inverseOf` (`hasAlumnus` ↔ `degreeFrom`) + 3 degree subproperties + `Person` | `0` → **`2,105–2,159`** | **1,801.7** |
+| `I04` | `owl:TransitiveProperty` (`subOrganizationOf`: 2-hop ResearchGroup → Dept → University) | `0` → **`45`** | **0.7** |
+| `I05` | `owl:SymmetricProperty` (`collaboratesWith`: incoming + outgoing) | `1` → **`2`** | **0.4** |
+| `I06` | `rdfs:subClassOf` (`Student`) joined with a professor's courses | `0` → **`32–41`** | **1,075.0** |
+| `I07` | Whole-store inferred `COUNT(?x)` (`ub:Student` = `300,000` across 3 subclasses) | `0` → **`300,000`** | **198.2** |
+| `I08` | Combined `owl:inverseOf` (`member` ↔ `memberOf`) + `rdfs:subPropertyOf` + `rdfs:subClassOf` (`Faculty`) | `0` → **`20`** | **94.0** |
+
+*Diagnostic note:* `I02`, `I03`, and `I06` spend most of their time evaluating `FixedStatementPattern(?type rdfs:subClassOf :Person/:Student)` joined with `?x rdf:type ?type` ahead of probing from the smaller anchored pattern — an actionable future planner optimization (keeping `O41` star rewrites and adding probe-side type filtering for expanded `subClassOf` joins).
+
 ## Phase 8.23 BSBM O45 fixes & speedups, 100M labelled HBase Spark build, and live HBase 3.0.0 server-side endpoints
 
 **19 December 2026 · Client `1.1.3-SNAPSHOT` (Oracle GraalVM 25 PGO native executable, RocksDB), 8-RS HBase 2.6.6 + 4-worker Spark 4.2.1 (`hb100m_`, 100M 50%-labelled triples), and live 4-RS Apache HBase 3.0.0 (`hb30_`, 10M triples, Java 25, `VisibilityController`)**

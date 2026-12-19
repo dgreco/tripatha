@@ -18,8 +18,10 @@ package org.tripatha.sparql;
 import java.time.Duration;
 
 import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
@@ -48,6 +50,15 @@ public class TraceController {
         final SseEmitter emitter = new SseEmitter(streamTimeout().toMillis());
         hub.subscribe(id, emitter);
         return emitter;
+    }
+
+    /** {@code POST /sparql/cancel/<id>}: cancels an active traced query or update. */
+    @PostMapping("/sparql/cancel/{id}")
+    public ResponseEntity<Void> cancel(@PathVariable("id") final String id) {
+        if (!settings.allowTrace()) {
+            throw new SparqlRequestException(HttpStatus.FORBIDDEN, "Tracing is turned off (tripatha.sparql.allow-trace)");
+        }
+        return hub.cancel(id) ? ResponseEntity.accepted().build() : ResponseEntity.notFound().build();
     }
 
     /** Long enough for the longest query a request may run, plus the wait for the request. */

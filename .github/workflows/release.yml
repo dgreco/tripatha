@@ -14,8 +14,9 @@
 #
 # Builds and attaches release artifacts when a version tag (v*) is pushed:
 #   - Executable jars (endpoint, loader, Spark job jar, Accumulo iterators, HBase coprocessor)
-#   - GraalVM native standalone binaries (linux-x64 and macos-arm64), each smoke-tested
-#   - RocksDB native container image pushed to ghcr.io/<owner>/tripatha
+#   - Embeddable Maven library artifacts published to GitHub Packages (org.tripatha)
+#   - GraalVM native standalone binaries (linux-x64, linux-arm64, macos-arm64), each smoke-tested
+#   - Multi-arch (linux/amd64 + linux/arm64) RocksDB native container image pushed to ghcr.io/<owner>/tripatha
 name: Release
 
 on:
@@ -81,6 +82,8 @@ jobs:
         include:
           - os: ubuntu-latest
             label: linux-x64
+          - os: ubuntu-24.04-arm
+            label: linux-arm64
           - os: macos-latest
             label: macos-arm64
     runs-on: ${{ matrix.os }}
@@ -127,10 +130,20 @@ jobs:
           path: release-native/*.tar.gz
           retention-days: 7
 
-  docker:
-    name: Publish RocksDB container image
+  docker-build:
+    name: Build RocksDB container (${{ matrix.platform }})
     if: ${{ startsWith(github.ref, 'refs/tags/v') }}
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux/amd64
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            platform: linux/arm64
+            arch: arm64
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     permissions:
       contents: read
@@ -146,6 +159,51 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          push: true
+          outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,name-canonical=true,push=true
+          build-args: |
+            TRIPATHA_BACKEND=rocksdb
+          cache-from: type=gha,scope=docker-${{ matrix.arch }}
+          cache-to: type=gha,scope=docker-${{ matrix.arch }},mode=max
+
+      - name: Export image digest
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: docker-digest-${{ matrix.arch }}
+          path: /tmp/digests/*
+          retention-days: 1
+
+  docker:
+    name: Publish multi-arch RocksDB container manifest
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    needs: [docker-build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: docker-digest-*
+          merge-multiple: true
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
       - id: meta
         uses: docker/metadata-action@v5
         with:
@@ -153,29 +211,69 @@ jobs:
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=latest
 
-      - uses: docker/build-push-action@v6
+      - name: Create and push multi-arch manifest
+        run: |
+          IMAGE="ghcr.io/${{ github.repository }}"
+          IMAGE="${IMAGE,,}"
+          SOURCES=()
+          for f in /tmp/digests/*; do
+            SOURCES+=("${IMAGE}@sha256:$(basename "$f")")
+          done
+          TAG_ARGS=()
+          while IFS= read -r tag; do
+            [ -n "$tag" ] && TAG_ARGS+=(-t "$tag")
+          done <<< "${{ steps.meta.outputs.tags }}"
+          docker buildx imagetools create "${TAG_ARGS[@]}" "${SOURCES[@]}"
+          docker buildx imagetools inspect "${IMAGE}:${GITHUB_REF_NAME#v}"
+
+  publish-maven:
+    name: Publish library modules to GitHub Packages
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-java@v6
         with:
-          context: .
-          push: true
-          build-args: |
-            TRIPATHA_BACKEND=rocksdb
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          distribution: temurin
+          java-version: '25'
+          server-id: github
+          server-username: ${{ github.actor }}
+          server-password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/cache@v6
+        with:
+          path: ~/.m2/repository
+          key: maven-release-jars-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-release-jars-
+
+      - name: Deploy library modules to GitHub Packages
+        run: >-
+          mvn -B -ntp deploy -DskipTests -DskipITs
+          -pl .,tripatha.api,tripatha.store,tripatha.accumulo,tripatha.accumulo.iterators,tripatha.hbase,tripatha.hbase.coprocessor,tripatha.hbase.bulk,tripatha.rocksdb,tripatha.sail
 
   publish-release:
     name: Attach artifacts to GitHub Release
     if: ${{ startsWith(github.ref, 'refs/tags/v') }}
-    needs: [jars, native, docker]
+    needs: [jars, native, docker, publish-maven]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
+          name: release-jars
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
           path: dist
           merge-multiple: true
 
