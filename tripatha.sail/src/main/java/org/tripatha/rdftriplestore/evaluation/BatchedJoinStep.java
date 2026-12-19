@@ -24,6 +24,7 @@ import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.tripatha.rdftriplestore.RdfCloudTripleStoreConnection.StoreTripleSource;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
@@ -115,8 +116,9 @@ final class BatchedJoinStep implements QueryEvaluationStep {
         private final CloseableIteration<BindingSet> leftRows;
         private int window = windows.first();
         private Iterator<BindingSet> chunk;
-        private AutoCloseable prefetch;
-        private CloseableIteration<BindingSet> current;
+        private final AtomicReference<AutoCloseable> prefetch = new AtomicReference<>();
+        private final AtomicReference<CloseableIteration<BindingSet>> current = new AtomicReference<>();
+        private volatile boolean closed;
 
         BatchedJoinIteration(final CloseableIteration<BindingSet> leftRows) {
             this.leftRows = leftRows;
@@ -124,57 +126,81 @@ final class BatchedJoinStep implements QueryEvaluationStep {
 
         @Override
         protected BindingSet getNextElement() {
-            while (true) {
-                if (current != null) {
-                    if (current.hasNext()) {
-                        return current.next();
+            while (!closed) {
+                final CloseableIteration<BindingSet> cur = current.get();
+                if (cur != null) {
+                    if (cur.hasNext()) {
+                        return cur.next();
                     }
-                    current.close();
-                    current = null;
+                    closeCurrent();
+                }
+                if (closed) {
+                    return null;
                 }
                 if (chunk != null && chunk.hasNext()) {
-                    current = right.evaluate(chunk.next());
+                    final CloseableIteration<BindingSet> nextRight = right.evaluate(chunk.next());
+                    current.set(nextRight);
+                    if (closed) {
+                        closeCurrent();
+                        return null;
+                    }
                     continue;
                 }
                 releasePrefetch();
-                if (!leftRows.hasNext()) {
+                if (closed || !leftRows.hasNext()) {
                     return null;
                 }
                 final List<BindingSet> rows = new ArrayList<>(window);
                 final Set<LookupKey> keys = new LinkedHashSet<>();
                 final Set<LookupKey> counted = new LinkedHashSet<>();
-                while (rows.size() < window && leftRows.hasNext()) {
+                while (rows.size() < window && !closed && leftRows.hasNext()) {
                     final BindingSet row = leftRows.next();
                     rows.add(row);
                     addKey(rightPattern, row, keys, counted);
                 }
+                if (closed) {
+                    return null;
+                }
                 if (keys.size() + counted.size() > 0 && rows.size() > 1) {
-                    prefetch = source.prefetch(keys, counted);
+                    prefetch.set(source.prefetch(keys, counted));
+                    if (closed) {
+                        releasePrefetch();
+                        return null;
+                    }
                 }
                 window = windows.grow(window);
                 chunk = rows.iterator();
             }
+            return null;
+        }
+
+        private void closeCurrent() {
+            final CloseableIteration<BindingSet> cur = current.getAndSet(null);
+            if (cur != null) {
+                cur.close();
+            }
         }
 
         private void releasePrefetch() {
-            if (prefetch != null) {
+            final AutoCloseable p = prefetch.getAndSet(null);
+            if (p != null) {
                 try {
-                    prefetch.close();
+                    p.close();
                 } catch (final Exception e) {
                     throw new IllegalStateException(e);
                 }
-                prefetch = null;
             }
         }
 
         @Override
         protected void handleClose() {
+            closed = true;
             try {
-                if (current != null) {
-                    current.close();
-                    current = null;
+                try {
+                    closeCurrent();
+                } finally {
+                    releasePrefetch();
                 }
-                releasePrefetch();
             } finally {
                 leftRows.close();
             }
