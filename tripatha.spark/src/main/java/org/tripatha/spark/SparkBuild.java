@@ -56,10 +56,12 @@ import org.tripatha.accumulo.AccumuloRFiles;
 import org.tripatha.accumulo.AccumuloStore;
 import org.tripatha.api.domain.RyaStatement;
 import org.tripatha.api.layout.TableLayoutStrategy;
-import org.tripatha.loader.ClientFactory;
+import org.tripatha.hbase.HBaseHFiles;
+import org.tripatha.hbase.HBaseStore;
 import org.tripatha.loader.LoaderOptions;
 import org.tripatha.loader.SplitPlanner;
 import org.tripatha.loader.StoreCheck;
+import org.tripatha.loader.StoreFactory;
 import org.tripatha.loader.gen.EntityGenerator;
 import org.tripatha.store.EvalStatsMutations.CounterPolicy;
 import org.tripatha.store.RyaStoreDAO;
@@ -71,6 +73,7 @@ import org.tripatha.store.spi.CellScanner;
 import org.tripatha.store.spi.KeyRange;
 import org.tripatha.store.spi.ScanSpec;
 import org.tripatha.store.spi.Store;
+import org.tripatha.store.visibility.VisibilityExpression;
 
 import scala.Tuple2;
 
@@ -135,7 +138,7 @@ public final class SparkBuild {
         final SparkConf conf = configure(new SparkConf().setAppName("tripatha " + opts.command.name().toLowerCase(Locale.ROOT)
                 + " " + opts.loader.tablePrefix()));
         try (JavaSparkContext sc = new JavaSparkContext(conf);
-                AccumuloStore store = AccumuloStore.owning(ClientFactory.create(opts.loader))) {
+                Store store = StoreFactory.open(opts.loader)) {
             new SparkBuild(sc, store, opts, out).run();
             return 0;
         } catch (final StoreCheck.Mismatch | IllegalArgumentException e) {
@@ -159,11 +162,15 @@ public final class SparkBuild {
     }
 
     void run() throws Exception {
-        if (!o.backend().equals("accumulo")) {
-            throw new IllegalArgumentException("the Spark build writes Accumulo's files: --backend accumulo (got " + o.backend() + ")");
+        if (!o.backend().equals("accumulo") && !o.backend().equals("hbase")) {
+            throw new IllegalArgumentException("the Spark build writes Accumulo or HBase files: --backend accumulo|hbase (got "
+                    + o.backend() + ")");
+        }
+        if (store.bulk().isEmpty()) {
+            throw new IllegalArgumentException("backend " + store.backend() + " has no bulk import");
         }
         if (opts.command == Command.SMOKE) {
-            new Smoke(sc, (AccumuloStore) store, work(), o.tablePrefix(), out).run();
+            new Smoke(sc, store, work(), o.tablePrefix(), out).run();
             return;
         }
         build();
@@ -171,7 +178,7 @@ public final class SparkBuild {
 
     private WorkDir work() {
         if (!o.given("work-dir")) {
-            throw new IllegalArgumentException("give --work-dir: a directory on one of Accumulo's volumes (s3a://bucket/…, hdfs://…)");
+            throw new IllegalArgumentException("give --work-dir: a directory on the store's shared file system (s3a://…, hdfs://…, file://…)");
         }
         return new WorkDir(o.workDir(), sc.hadoopConfiguration());
     }
@@ -189,6 +196,15 @@ public final class SparkBuild {
             StoreCheck.forLoad(store, o);
         }
         final List<String> tables = tables(conf);
+        final BulkImport bulk = store.bulk().orElseThrow();
+        for (final String table : tables) {
+            if (isCounters(table)) {
+                final var refused = bulk.refusesCounters(table);
+                if (refused.isPresent()) {
+                    throw new StoreCheck.Mismatch(refused.get());
+                }
+            }
+        }
         final String fingerprint = files ? filesFingerprint(inputs) : generatorFingerprint();
         final Properties job = work.read("job.properties");
         if (job.getProperty("build") != null && !job.getProperty("build").equals(fingerprint)) {
@@ -370,9 +386,21 @@ public final class SparkBuild {
                     new org.tripatha.loader.gen.EntityGenerator(o.genConfig())));
         }
         spec.existing = existing(conf);
+        spec.backend = store.backend();
         spec.tableProperties = new HashMap<>();
-        for (final String t : tables) {
-            spec.tableProperties.put(t, new HashMap<>(AccumuloRFiles.tableProperties(((AccumuloStore) store).client(), t)));
+        if (store instanceof HBaseStore hs) {
+            for (final String t : tables) {
+                spec.tableProperties.put(t, new HashMap<>(HBaseHFiles.tableProperties(hs, t)));
+            }
+            final java.util.Collection<String> labels = files
+                    ? (opts.visibility == null ? List.of() : VisibilityExpression.parse(opts.visibility).labels())
+                    : o.genConfig().labels();
+            spec.labelOrdinals = new HashMap<>(HBaseHFiles.labelOrdinals(hs, labels));
+        } else {
+            for (final String t : tables) {
+                spec.tableProperties.put(t, new HashMap<>(AccumuloRFiles.tableProperties(((AccumuloStore) store).client(), t)));
+            }
+            spec.labelOrdinals = new HashMap<>();
         }
 
         final Sample sample = files ? sampleFiles(conf, tables, inputs, spec) : sampleGenerator(conf, tables, spec);
@@ -753,8 +781,9 @@ public final class SparkBuild {
                   --tasks N            generate: tasks writing the entities (4 per core by default)
                   --sample-entities N  generate: entities sampled for the plan (20000)
 
-                The loader's options apply as for its build: --table-prefix, --accumulo-properties (password in
-                TRIPATHA_ACCUMULO_PASSWORD), --text-index, --geo-index, --entity-index, --entity-shards,
+                The loader's options apply as for its build: --backend accumulo|hbase, --table-prefix,
+                --accumulo-properties (password in TRIPATHA_ACCUMULO_PASSWORD), --hbase-site / --hbase-properties /
+                --hbase-conf / --hbase-user, --text-index, --geo-index, --entity-index, --entity-shards,
                 --text-predicates, --stats, --tablet-size, --compression, --splits, and the dataset's options for generate.
                 """;
     }
