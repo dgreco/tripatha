@@ -543,7 +543,7 @@ public abstract class RdfCloudTripleStoreConfiguration extends Configuration {
     }
 
     public Boolean isStatsPushEmptyRdftypeDown() {
-        return getBoolean(STATS_PUSH_EMPTY_RDFTYPE_DOWN, true);
+        return getBoolean(STATS_PUSH_EMPTY_RDFTYPE_DOWN, false);
     }
 
     public void setStatsPushEmptyRdftypeDown(final Boolean val) {
