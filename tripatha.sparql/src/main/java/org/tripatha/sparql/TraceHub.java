@@ -83,6 +83,13 @@ public class TraceHub {
         emitter.onError(e -> gone.run());
     }
 
+    /** Cancels an active traced request by id; returns true if a running request was cancelled. */
+    boolean cancel(final String id) {
+        checkId(id);
+        final TraceChannel channel = channels.get(id);
+        return channel != null && channel.cancel();
+    }
+
     void cleanUp() {
         final long now = System.nanoTime();
         channels.entrySet().removeIf(entry -> entry.getValue().expire(now, MAX_WAIT.toNanos()));

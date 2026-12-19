@@ -43,22 +43,44 @@ final class SparqlOperations {
     }
 
     void query(final String text, final SparqlRequest request, final SparqlResults results) throws IOException {
+        query(text, request, results, null);
+    }
+
+    void query(final String text, final SparqlRequest request, final SparqlResults results, final TraceChannel channel)
+            throws IOException {
         try (SailRepositoryConnection conn = repository.getConnection()) {
-            final var conf = configureConnection(conn, request, false);
-            final Query query = conn.prepareQuery(QueryLanguage.SPARQL, text);
-            configureOperation(query, request);
-            if (!adaptiveLookups) {
-                results.write(query);
-                return;
+            final Thread owner = Thread.currentThread();
+            if (channel != null) {
+                channel.setCancelHook(() -> {
+                    try {
+                        conn.close();
+                    } catch (final RuntimeException ignored) {
+                    }
+                    owner.interrupt();
+                });
             }
-            final int active = activeQueries.incrementAndGet();
             try {
-                final int processors = Runtime.getRuntime().availableProcessors();
-                conf.setJoinLookupThreads(lookupThreads(conf.getJoinLookupThreads(), processors, active));
-                conf.setJoinMergeSlices(lookupThreads(conf.getJoinMergeSlices(), processors, active));
-                results.write(query);
+                final var conf = configureConnection(conn, request, false);
+                final Query query = conn.prepareQuery(QueryLanguage.SPARQL, text);
+                configureOperation(query, request);
+                if (!adaptiveLookups) {
+                    results.write(query);
+                    return;
+                }
+                final int active = activeQueries.incrementAndGet();
+                try {
+                    final int processors = Runtime.getRuntime().availableProcessors();
+                    conf.setJoinLookupThreads(lookupThreads(conf.getJoinLookupThreads(), processors, active));
+                    conf.setJoinMergeSlices(lookupThreads(conf.getJoinMergeSlices(), processors, active));
+                    results.write(query);
+                } finally {
+                    activeQueries.decrementAndGet();
+                }
             } finally {
-                activeQueries.decrementAndGet();
+                if (channel != null) {
+                    channel.clearCancelHook();
+                    Thread.interrupted();
+                }
             }
         }
     }
@@ -69,11 +91,32 @@ final class SparqlOperations {
     }
 
     void update(final String text, final SparqlRequest request) {
+        update(text, request, null);
+    }
+
+    void update(final String text, final SparqlRequest request, final TraceChannel channel) {
         try (SailRepositoryConnection conn = repository.getConnection()) {
-            configureConnection(conn, request, true);
-            final Update update = conn.prepareUpdate(QueryLanguage.SPARQL, text);
-            configureOperation(update, request);
-            update.execute();
+            final Thread owner = Thread.currentThread();
+            if (channel != null) {
+                channel.setCancelHook(() -> {
+                    try {
+                        conn.close();
+                    } catch (final RuntimeException ignored) {
+                    }
+                    owner.interrupt();
+                });
+            }
+            try {
+                configureConnection(conn, request, true);
+                final Update update = conn.prepareUpdate(QueryLanguage.SPARQL, text);
+                configureOperation(update, request);
+                update.execute();
+            } finally {
+                if (channel != null) {
+                    channel.clearCancelHook();
+                    Thread.interrupted();
+                }
+            }
         }
     }
 

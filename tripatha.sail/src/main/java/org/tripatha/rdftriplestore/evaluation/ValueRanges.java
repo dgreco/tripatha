@@ -19,6 +19,8 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
+import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Date;
@@ -33,11 +35,13 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.tripatha.api.domain.RyaValueRange;
 import org.tripatha.api.resolver.RyaContext;
 import org.tripatha.api.resolver.RyaTypeResolver;
 import org.tripatha.api.resolver.impl.ByteRyaTypeResolver;
+import org.tripatha.api.resolver.impl.CustomDatatypeResolver;
 import org.tripatha.api.resolver.impl.DateTimeRyaTypeResolver;
 import org.tripatha.api.resolver.impl.DoubleRyaTypeResolver;
 import org.tripatha.api.resolver.impl.FloatRyaTypeResolver;
@@ -67,14 +71,21 @@ import org.tripatha.store.ValueHistograms;
  *       without only beyond 14 hours, on the side that reading gives, and the comparisons in
  *       between are errors, which a filter rejects. The bounds are widened by a second, for
  *       fractions below a millisecond. A constant outside the years 1 to 9999 bounds nothing.</li>
+ *   <li><b>Dates</b> ({@code xsd:date}, O46) are stored verbatim as {@code YYYY-MM-DD[tz]} via
+ *       {@link CustomDatatypeResolver}. Four-digit non-negative years sort in exact chronological
+ *       order in UTF-8, while negative years and 5+ digit years do not. Therefore only a
+ *       <em>two-sided</em> bounded interval within years 1..9999 is narrowed, widened by
+ *       −2 / +3 days so any opposing ±14:00 timezone offset and timezone suffix on the upper day
+ *       stays inside the scan range; single-sided date bounds are left unnarrowed.</li>
  * </ul>
  *
  * <p>Only datatypes whose stored data sorts like their values are narrowed: {@code xsd:int},
  * {@code xsd:short}, {@code xsd:long}, {@code xsd:integer}, {@code xsd:double},
- * {@code xsd:float} (numbers) and {@code xsd:dateTime}. {@code xsd:byte} is stored as the
+ * {@code xsd:float} (numbers), {@code xsd:dateTime}, and two-sided bounded {@code xsd:date}.
+ * {@code xsd:byte} is stored as the
  * two hex digits of its unsigned byte, so its negative values sort after the others: its range
  * is all of it. Any other type of the predicate's objects ({@code xsd:decimal},
- * {@code xsd:date}, strings, IRIs, ...), or a type the constants can't be compared with, means
+ * strings, IRIs, ...), or a type the constants can't be compared with, means
  * no ranges at all.
  *
  * <p>Each range is a scan of its own, and the types share the predicate's rows: a range also
@@ -85,31 +96,43 @@ final class ValueRanges {
     private static final BigDecimal RELATIVE = new BigDecimal(Math.scalb(1.0, -20));
     private static final BigDecimal ABSOLUTE = new BigDecimal(Math.scalb(1.0, -120));
     private static final long TIME_MARGIN_MS = 1000;
+    private static final long DATE_LOW_MARGIN_DAYS = 2;
+    private static final long DATE_HIGH_MARGIN_DAYS = 3;
+
+    enum Family {
+        NUMERIC,
+        DATETIME,
+        DATE
+    }
 
     /** The datatypes whose data sorts like their values, and how each one's bounds are encoded. */
     enum Kind {
-        INT(IntRyaTypeResolver.class, true, true),
-        SHORT(ShortRyaTypeResolver.class, true, true),
-        LONG(LongRyaTypeResolver.class, true, true),
-        INTEGER(IntegerRyaTypeResolver.class, true, true),
-        BYTE(ByteRyaTypeResolver.class, true, true),
-        DOUBLE(DoubleRyaTypeResolver.class, true, false),
-        FLOAT(FloatRyaTypeResolver.class, true, false),
-        DATETIME(DateTimeRyaTypeResolver.class, false, false);
+        INT(IntRyaTypeResolver.class, Family.NUMERIC, true),
+        SHORT(ShortRyaTypeResolver.class, Family.NUMERIC, true),
+        LONG(LongRyaTypeResolver.class, Family.NUMERIC, true),
+        INTEGER(IntegerRyaTypeResolver.class, Family.NUMERIC, true),
+        BYTE(ByteRyaTypeResolver.class, Family.NUMERIC, true),
+        DOUBLE(DoubleRyaTypeResolver.class, Family.NUMERIC, false),
+        FLOAT(FloatRyaTypeResolver.class, Family.NUMERIC, false),
+        DATETIME(DateTimeRyaTypeResolver.class, Family.DATETIME, false),
+        DATE(CustomDatatypeResolver.class, Family.DATE, false);
 
         private final Class<? extends RyaTypeResolver> resolver;
-        private final boolean numeric;
+        private final Family family;
         private final boolean integerType;
 
-        Kind(final Class<? extends RyaTypeResolver> resolver, final boolean numeric, final boolean integerType) {
+        Kind(final Class<? extends RyaTypeResolver> resolver, final Family family, final boolean integerType) {
             this.resolver = resolver;
-            this.numeric = numeric;
+            this.family = family;
             this.integerType = integerType;
         }
 
         /** The kind of a datatype whose values the stock resolver stores, or null. */
         static Kind of(final IRI datatype) {
             final RyaTypeResolver r = RyaContext.getInstance().retrieveResolver(datatype);
+            if (XSD.DATE.equals(datatype) && r.getClass() == CustomDatatypeResolver.class) {
+                return DATE;
+            }
             for (final Kind kind : values()) {
                 if (r.getClass() == kind.resolver && datatype.equals(r.getRyaDataType())) {
                     return kind;
@@ -131,8 +154,11 @@ final class ValueRanges {
         private boolean timeLowInclusive = true;
         private Long exactHighMs;
         private boolean timeHighInclusive = true;
+        private LocalDate lowDate;
+        private LocalDate highDate;
         private boolean numbers;
         private boolean times;
+        private boolean dates;
 
         /**
          * Adds the comparison {@code ?v op constant}, the variable on the left. One that bounds
@@ -195,7 +221,29 @@ final class ValueRanges {
                         }
                     }
                 }
+            } else if (type == CoreDatatype.XSD.DATE) {
+                final LocalDate d = date(literal);
+                if (d != null) {
+                    dates = true;
+                    if (lower && (lowDate == null || d.isAfter(lowDate))) {
+                        lowDate = d;
+                    }
+                    if (upper && (highDate == null || d.isBefore(highDate))) {
+                        highDate = d;
+                    }
+                }
             }
+        }
+
+        private Family singleFamily() {
+            final int count = (numbers ? 1 : 0) + (times ? 1 : 0) + (dates ? 1 : 0);
+            if (count != 1) {
+                return null;
+            }
+            if (numbers) {
+                return Family.NUMERIC;
+            }
+            return times ? Family.DATETIME : Family.DATE;
         }
 
         /**
@@ -214,7 +262,8 @@ final class ValueRanges {
          */
         ValueHistograms.Estimate estimateBounds(final Collection<String> datatypes,
                 final ValueHistograms.PredicateHistogram histogram) {
-            if (!bounded() || (numbers && times) || histogram == null) {
+            final Family family = singleFamily();
+            if (!bounded() || family == null || family == Family.DATE || histogram == null) {
                 return null;
             }
             double total = 0.0;
@@ -229,13 +278,13 @@ final class ValueRanges {
                     continue;
                 }
                 final Kind kind = Kind.of(iri);
-                if (kind == null || kind.numeric != numbers) {
+                if (kind == null || kind.family != family) {
                     continue;
                 }
                 if (!ValueHistograms.isTrackedDatatype(datatype)) {
                     return null;
                 }
-                final ValueHistograms.Estimate part = numbers
+                final ValueHistograms.Estimate part = family == Family.NUMERIC
                         ? histogram.estimateNumericBounds(datatype, kind.integerType, numLow, lowInclusive,
                                 numHigh, highInclusive)
                         : histogram.estimateDateTimeBounds(datatype, exactLowMs, timeLowInclusive,
@@ -248,7 +297,7 @@ final class ValueRanges {
 
         /** Whether any comparison bounds the variable. */
         boolean bounded() {
-            return numbers || times;
+            return numbers || times || (dates && lowDate != null && highDate != null);
         }
 
         /**
@@ -259,7 +308,8 @@ final class ValueRanges {
          *         read everything
          */
         List<RyaValueRange> ranges(final Collection<String> datatypes) {
-            if (!bounded() || (numbers && times)) {
+            final Family family = singleFamily();
+            if (!bounded() || family == null) {
                 return null;
             }
             final List<RyaValueRange> ranges = new ArrayList<>();
@@ -271,7 +321,7 @@ final class ValueRanges {
                     return null;
                 }
                 final Kind kind = Kind.of(iri);
-                if (kind == null || kind.numeric != numbers) {
+                if (kind == null || kind.family != family) {
                     return null;
                 }
                 final byte marker = RyaContext.getInstance().retrieveResolver(iri).getMarkerByte();
@@ -290,6 +340,7 @@ final class ValueRanges {
                     case DOUBLE -> doubles(iri, marker);
                     case FLOAT -> floats(iri, marker);
                     case DATETIME -> dateTimes(iri, marker);
+                    case DATE -> dates(iri, marker);
                 };
                 if (range != null) {
                     if (range.getStartData() == null && range.getStopData() == null) {
@@ -370,6 +421,24 @@ final class ValueRanges {
                     (lowMs == null ? "" : DateTimeRyaTypeResolver.UTC_XMLDATETIME_FORMATTER.print(lowMs)) + " … "
                             + (highMs == null ? "" : DateTimeRyaTypeResolver.UTC_XMLDATETIME_FORMATTER.print(highMs)));
         }
+
+        private RyaValueRange dates(final IRI type, final byte marker) {
+            if (lowDate == null || highDate == null) {
+                return new RyaValueRange(type, marker, null, null, "all");
+            }
+            // Even with opposing ±14:00 timezones, a date more than 1 day apart cannot satisfy both bounds.
+            if (lowDate.isAfter(highDate.plusDays(1))) {
+                return null;
+            }
+            final LocalDate from = lowDate.minusDays(DATE_LOW_MARGIN_DAYS);
+            final LocalDate to = highDate.plusDays(DATE_HIGH_MARGIN_DAYS);
+            if (from.getYear() < 1 || to.getYear() > 9999) {
+                return new RyaValueRange(type, marker, null, null, "all");
+            }
+            final String fromText = DateTimeFormatter.ISO_LOCAL_DATE.format(from);
+            final String toText = DateTimeFormatter.ISO_LOCAL_DATE.format(to);
+            return new RyaValueRange(type, marker, utf8(fromText), utf8(toText), fromText + " … " + toText);
+        }
     }
 
     private ValueRanges() {
@@ -404,6 +473,22 @@ final class ValueRanges {
             }
             final long ms = cal.toGregorianCalendar().getTimeInMillis();
             return new long[] { ms - TIME_MARGIN_MS, ms + TIME_MARGIN_MS, ms };
+        } catch (final RuntimeException e) {
+            return null;
+        }
+    }
+
+    /** The calendar date of an {@code xsd:date} constant in years 1..9999, or null. */
+    private static LocalDate date(final Literal literal) {
+        try {
+            final XMLGregorianCalendar cal = literal.calendarValue();
+            if (cal.getYear() == DatatypeConstants.FIELD_UNDEFINED || cal.getEonAndYear() == null
+                    || cal.getYear() < 1 || cal.getYear() > 9999
+                    || cal.getMonth() == DatatypeConstants.FIELD_UNDEFINED
+                    || cal.getDay() == DatatypeConstants.FIELD_UNDEFINED) {
+                return null;
+            }
+            return LocalDate.of(cal.getYear(), cal.getMonth(), cal.getDay());
         } catch (final RuntimeException e) {
             return null;
         }
