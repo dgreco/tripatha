@@ -67,6 +67,18 @@ final class HBaseCellWriter implements CellWriter {
     }
 
     /**
+     * Share of {@link WriterOptions#maxMemoryBytes()} given to each table's {@link BufferedMutator}.
+     * Accumulo and RocksDB share one buffer across all tables; HBase allocates one mutator per table
+     * (up to ~8 active tables with indexes enabled), so dividing keeps the writer's total memory
+     * within {@code maxMemoryBytes} and prevents OOMs under multi-threaded loads.
+     */
+    static final int PER_TABLE_BUFFER_DIVISOR = 8;
+
+    static long perTableWriteBufferSize(final WriterOptions options) {
+        return Math.max(1L, options.maxMemoryBytes() / PER_TABLE_BUFFER_DIVISOR);
+    }
+
+    /**
      * Builds {@link BufferedMutatorParams} without periodic timer flushes: HBase's periodic flush
      * timer can race with explicit {@code flush()}/{@code close()} and silently drop mutations.
      * Explicit {@code flush()} calls and {@code writeBufferSize} govern flushing instead.
@@ -74,7 +86,7 @@ final class HBaseCellWriter implements CellWriter {
     static BufferedMutatorParams params(final TableName name, final WriterOptions options,
             final AtomicReference<RetriesExhaustedWithDetailsException> asyncError) {
         final BufferedMutatorParams p = new BufferedMutatorParams(name)
-                .writeBufferSize(options.maxMemoryBytes())
+                .writeBufferSize(perTableWriteBufferSize(options))
                 .operationTimeout((int) Math.min(Integer.MAX_VALUE, options.timeoutMs()));
         if (asyncError != null) {
             p.listener((exception, mutator) -> {

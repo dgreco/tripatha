@@ -36,7 +36,8 @@ public class HBaseCellWriterTest {
         final BufferedMutatorParams p = HBaseCellWriter.params(TableName.valueOf("t"), WriterOptions.DEFAULT, err);
         assertTrue(p.getWriteBufferPeriodicFlushTimeoutMs() <= 0,
                 "periodic flush must be disabled, was " + p.getWriteBufferPeriodicFlushTimeoutMs());
-        assertEquals(WriterOptions.DEFAULT.maxMemoryBytes(), p.getWriteBufferSize());
+        assertEquals(HBaseCellWriter.perTableWriteBufferSize(WriterOptions.DEFAULT), p.getWriteBufferSize());
+        assertEquals(WriterOptions.DEFAULT.maxMemoryBytes() / HBaseCellWriter.PER_TABLE_BUFFER_DIVISOR, p.getWriteBufferSize());
         assertNotNull(p.getListener());
     }
 }
