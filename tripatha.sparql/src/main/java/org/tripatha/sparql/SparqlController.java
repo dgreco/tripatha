@@ -64,11 +64,14 @@ public class SparqlController {
     private final SparqlOperations operations;
     private final RyaProperties.Sparql settings;
     private final TraceHub traces;
+    private final MetricsCollector metrics;
 
-    public SparqlController(final SparqlOperations operations, final RyaProperties props, final TraceHub traces) {
+    public SparqlController(final SparqlOperations operations, final RyaProperties props, final TraceHub traces,
+            final MetricsCollector metrics) {
         this.operations = operations;
         this.settings = props.sparql();
         this.traces = traces;
+        this.metrics = metrics;
     }
 
     @GetMapping
@@ -114,29 +117,47 @@ public class SparqlController {
 
     private void query(final String queryString, final MultiValueMap<String, String> params, final String accept,
             final HttpServletResponse response) throws IOException {
-        traced(params, "query", queryString, () -> operations.query(queryString,
-                SparqlRequest.parse(params, settings, false), new SparqlResults(accept, response)));
+        final long t0 = System.nanoTime();
+        metrics.queryStarted();
+        final String[] status = {"error"};
+        try {
+            traced(params, "query", queryString, status, channel -> operations.query(queryString,
+                    SparqlRequest.parse(params, settings, false), new SparqlResults(accept, response), channel));
+        } finally {
+            metrics.queryFinished(status[0], System.nanoTime() - t0);
+        }
     }
 
     private void update(final String updateString, final MultiValueMap<String, String> params) throws IOException {
-        traced(params, "update", updateString, () -> operations.update(updateString,
-                SparqlRequest.parse(params, settings, true)));
+        final String[] status = {"error"};
+        try {
+            traced(params, "update", updateString, status, channel -> operations.update(updateString,
+                    SparqlRequest.parse(params, settings, true), channel));
+        } finally {
+            metrics.updateFinished(status[0]);
+        }
     }
 
     private interface Work {
-        void run() throws IOException;
+        void run(TraceChannel channel) throws IOException;
     }
 
     /**
      * Runs the work, traced into the request's {@code trace} channel when it names one. The trace
-     * always ends, with status ok, error or timeout, and never outlives the request's thread.
+     * always ends, with status ok, error, timeout or cancelled, and never outlives the request's thread.
      */
-    private void traced(final MultiValueMap<String, String> params, final String kind, final String text, final Work work)
-            throws IOException {
+    private void traced(final MultiValueMap<String, String> params, final String kind, final String text,
+            final String[] outcome, final Work work) throws IOException {
         final String id = SparqlRequest.optional(params, "trace");
         if (id == null) {
-            work.run();
-            return;
+            try {
+                work.run(null);
+                outcome[0] = "ok";
+                return;
+            } catch (final RuntimeException | IOException e) {
+                outcome[0] = SparqlFailure.classify(e).traceStatus();
+                throw e;
+            }
         }
         if (!settings.allowTrace()) {
             throw new SparqlRequestException(HttpStatus.FORBIDDEN, "Tracing is turned off (tripatha.sparql.allow-trace)");
@@ -146,13 +167,14 @@ public class SparqlController {
         try {
             try (StoreTrace.Scope scope = StoreTrace.start(event -> channel.publish(event.type(), event))) {
                 StoreTrace.note(kind, () -> text);
-                work.run();
-                status = "ok";
+                work.run(channel);
+                status = channel.isCancelled() ? "cancelled" : "ok";
             }
         } catch (final RuntimeException | IOException e) {
-            status = SparqlFailure.classify(e).traceStatus();
+            status = channel.isCancelled() ? "cancelled" : SparqlFailure.classify(e).traceStatus();
             throw e;
         } finally {
+            outcome[0] = status;
             channel.finish(status);
         }
     }
