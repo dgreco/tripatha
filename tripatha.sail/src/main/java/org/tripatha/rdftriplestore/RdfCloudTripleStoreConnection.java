@@ -32,8 +32,8 @@ import org.tripatha.api.domain.RyaSchema;
 import org.tripatha.api.domain.RyaTripleTerm;
 import org.tripatha.api.resolver.impl.TripleTermResolver;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Deque;
@@ -44,6 +44,8 @@ import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentLinkedDeque;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
@@ -118,6 +120,9 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
     private final InferenceEngine inferenceEngine;
     private final NamespaceManager namespaceManager;
     private final C conf;
+    /** Guards {@link #closingIterations} while cross-thread iteration closes (query timeouts) finish. */
+    private final Object iterationCloseLock = new Object();
+    private int closingIterations;
 
     @SuppressWarnings("unchecked")
     public RdfCloudTripleStoreConnection(final RdfCloudTripleStore<C> store, final C conf) throws SailException {
@@ -461,7 +466,84 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
     }
 
     @Override
+    protected <T, E extends Exception> CloseableIteration<T> registerIteration(final CloseableIteration<T> iter) {
+        final CloseableIteration<T> registered = super.registerIteration(iter);
+        if (registered == iter) {
+            return registered;
+        }
+        return new SafeCloseIteration<>(registered);
+    }
+
+    @Override
     protected void closeInternal() throws SailException {
+        if (!isActiveOperation()) {
+            return;
+        }
+        // RDF4J's TimeLimitIteration closes a timed-out query from its timer thread and marks its
+        // own non-volatile closed flag before SailBaseIteration.handleClose() finishes closing the
+        // underlying scanners and calling iterationClosed(). Wait for any in-flight close (and a
+        // brief grace window if the timer thread has not yet entered close()) so AbstractSailConnection
+        // does not report "Connection closed before all iterations were closed." on a timed-out query.
+        synchronized (iterationCloseLock) {
+            final long graceDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(250);
+            while (closingIterations > 0 || (isActiveOperation() && System.nanoTime() < graceDeadline)) {
+                final long waitMs = closingIterations > 0 ? 50L : 5L;
+                try {
+                    iterationCloseLock.wait(waitMs);
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+        }
+    }
+
+    /**
+     * Serializes {@link #close()} around RDF4J's {@code SailBaseIteration}, whose inherited
+     * {@code AbstractCloseableIteration.closed} flag is neither volatile nor atomic: without this,
+     * a concurrent timer-thread timeout close and query-thread close can double-increment
+     * {@code iterationsClosed} (making {@code isActiveOperation()} permanently true) or let
+     * {@code conn.close()} overtake an in-flight {@code handleClose()}.
+     */
+    private final class SafeCloseIteration<T> implements CloseableIteration<T> {
+        private final CloseableIteration<T> delegate;
+        private final Object closeLock = new Object();
+        private volatile boolean closed;
+
+        SafeCloseIteration(final CloseableIteration<T> delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public boolean hasNext() {
+            return !closed && delegate.hasNext();
+        }
+
+        @Override
+        public T next() {
+            return delegate.next();
+        }
+
+        @Override
+        public void close() {
+            synchronized (closeLock) {
+                if (closed) {
+                    return;
+                }
+                closed = true;
+                synchronized (iterationCloseLock) {
+                    closingIterations++;
+                }
+                try {
+                    delegate.close();
+                } finally {
+                    synchronized (iterationCloseLock) {
+                        closingIterations--;
+                        iterationCloseLock.notifyAll();
+                    }
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------------ helpers
@@ -491,7 +573,7 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
         private final C conf;
         private final RyaDAO<C> ryaDAO;
         /** Statements and counts fetched ahead of time by batched joins; consulted before the store. */
-        private final Deque<Batch> prefetched = new ArrayDeque<>();
+        private final Deque<Batch> prefetched = new ConcurrentLinkedDeque<>();
         private long prefetches;
         private long overflows;
         private long cacheHits;
