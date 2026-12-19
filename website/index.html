@@ -397,12 +397,12 @@ footer a:hover { color: var(--fg); }
           <p class="sub">M3 32c QPS rose 67.9 → 80.9 req/s (+19%) and 16c star intersections rose 1.02 → 1.42 req/s (+39%, −31% p99) with 0 errors.</p>
         </article>
         <article class="race-card">
-          <div><h3>Labels, rebuild &amp; HBase</h3><p class="sub">cell visibility · live O5 rebuild · 8-RS HBase cluster</p></div>
-          <p class="verdict"><em class="num">+0.4–3.4%</em> label CPU</p>
-          <p class="sub">50% labelled cells add 6.2% disk (+46% QPS on partial auths). Live 10M O5 rebuild ran with 0 read errors; HBase tuning lifted 8c QPS +34%.</p>
+          <div><h3>Labels, rebuild &amp; HBase 10M</h3><p class="sub">cell visibility · live O5 rebuild · 8-RS HBase cluster</p></div>
+          <p class="verdict"><em class="num">21.5–28.3 req/s</em> HBase 16c</p>
+          <p class="sub">50% labels add 6.2% disk on Accumulo (+0.4–3.4% CPU) and reach 21.5/28.3 req/s (full/partial) on balanced HBase. Live O5 rebuild ran with 0 read errors on both backends.</p>
         </article>
       </div>
-      <p class="score-note" style="margin-top: 22px; max-width: 78ch">Measured on 2026-12-16–18 on a 4-node k3s cluster (8 × Accumulo 2.1.6 tablet servers + 4 ScanServers, 4 × Spark 4.2.1 workers, and 8 × HBase 2.6.6 region servers). <a href="https://github.com/dgreco/tripatha/blob/main/PERFORMANCE-REVIEW.md">Full 1B reports, 10¹² scaling model, ScanServer, visibility, and HBase tables</a>.</p>
+      <p class="score-note" style="margin-top: 22px; max-width: 78ch">Measured on 2026-12-16–19 on a 4-node k3s cluster (8 × Accumulo 2.1.6 tablet servers + 4 ScanServers, 4 × Spark 4.2.1 workers, and 8 × HBase 2.6.6 region servers). <a href="https://github.com/dgreco/tripatha/blob/main/PERFORMANCE-REVIEW.md">Full 1B reports, 10¹² scaling model, ScanServer, visibility, and HBase tables</a>.</p>
     </div>
   </section>
 
