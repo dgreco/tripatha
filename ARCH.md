@@ -79,19 +79,20 @@ flowchart TB
         eval["RyaEvaluationStrategy<br/>(batched joins, inference nodes)"]
         inf["InferenceEngine<br/>(ontology held in memory)"]
     end
-    subgraph acc["tripatha.accumulo: storage"]
+    subgraph store["tripatha.store: backend-agnostic storage"]
         dao["RyaStoreDAO<br/>(writes, deletes)"]
         qe["RyaStoreQueryEngine<br/>(range scans)"]
-        idx["IndexManager / IndexSearcher<br/>(text and geo indexes)"]
+        idx["IndexManager / IndexSearcher<br/>(text, geo, entity indexes)"]
         stats["RyaStoreEvalStatsDAO<br/>(cardinality counters)"]
+        spi["Store SPI<br/>(Accumulo, HBase, RocksDB)"]
     end
     api["tripatha.api<br/>RyaStatement, row and value encoding"]
     loader["tripatha.loader<br/>(parallel synthetic-data loader)"]
-    subgraph cluster["Accumulo cluster"]
+    subgraph cluster["Storage backend tables"]
         t1[("prefix_spo<br/>prefix_po<br/>prefix_osp")]
         t2[("prefix_eval")]
         t3[("prefix_graphs<br/>prefix_ns")]
-        t4[("prefix_text<br/>prefix_geo")]
+        t4[("prefix_text / prefix_geo<br/>prefix_entity / prefix_textcount")]
     end
     client -- "HTTP" --> ctrl --> conn
     embed --> conn
@@ -102,14 +103,15 @@ flowchart TB
     eval --> idx
     conn --> dao
     loader --> dao
-    dao --> t1
-    dao --> t2
-    dao --> t3
-    dao --> t4
-    qe --> t1
-    idx --> t4
+    dao --> spi
+    qe --> spi
+    idx --> spi
+    stats --> spi
+    spi --> t1
+    spi --> t2
+    spi --> t3
+    spi --> t4
     idx -- "resolve hits" --> qe
-    stats --> t2
     inf -. "reads ontology" .-> qe
     dao -. "encodes with" .-> api
     qe -. "decodes with" .-> api
@@ -201,9 +203,9 @@ A table is cut by row ranges into **tablets**. Each tablet is served by one **ta
 flowchart LR
     subgraph table["table tripatha_spo, sorted by row"]
         direction TB
-        a["tablet 1<br/>rows from the start up to 'http://ex.org/m'"]
-        b["tablet 2<br/>rows from 'http://ex.org/m' up to 'urn:'"]
-        c["tablet 3<br/>rows from 'urn:' to the end"]
+        a["tablet 1<br/>rows from the start up to ex:m"]
+        b["tablet 2<br/>rows from ex:m up to urn:"]
+        c["tablet 3<br/>rows from urn: to the end"]
     end
     a --> ts1["tablet server A"]
     b --> ts2["tablet server B"]
@@ -375,6 +377,210 @@ An arrow `A → B` means *B depends on A*. `tripatha.coverage` only exists under
 `tripatha.loader` writes through `tripatha.store` only. It uses `tripatha.sail` in its tests.
 
 This document describes Tripatha on Accumulo, the backend it was built for. [BACKENDS-STUDY.md](BACKENDS-STUDY.md) describes how the same cells, ranges, labels and counters map onto HBase, and onto an embedded RocksDB database (its section 10).
+
+### 5.1 From Sail to storage backends (UML class diagram)
+
+Everything above `org.tripatha.store.spi` is written once and has zero backend imports. Backends register through Java `ServiceLoader` (`StoreProvider` opened by `Stores.open`), and `RyaSailFactory` wires `RdfCloudTripleStore` directly onto a backend-agnostic `RyaStoreDAO`, `RyaStoreQueryEngine`, `RyaStoreEvalStatsDAO`, and `IndexManager` / `IndexSearcher`:
+
+```mermaid
+classDiagram
+    direction TB
+
+    namespace tripatha_sail {
+        class RyaSailFactory {
+            +createRepository(Store, conf)
+        }
+        class RdfCloudTripleStore {
+            +getConnection()
+        }
+        class RdfCloudTripleStoreConnection {
+            +evaluateInternal()
+            +addStatementInternal()
+            +removeStatementsInternal()
+        }
+        class RyaEvaluationStrategy {
+            +prepare(Join)
+            +prepare(SubjectMergeJoin)
+            +prepare(CountedPattern)
+        }
+        class StoreTripleSource {
+            +getStatements()
+            +getStatementsInValueRanges()
+            +intersect()
+        }
+        class BatchLookup {
+            +fetch()
+            +count()
+        }
+    }
+
+    namespace tripatha_store {
+        class RyaStoreDAO {
+            +add()
+            +delete()
+            +dropGraph()
+            +getQueryEngine()
+        }
+        class RyaStoreQueryEngine {
+            +query()
+            +batchQuery()
+            +countRanges()
+            +intersect()
+        }
+        class RyaStoreEvalStatsDAO {
+            +getCardinality()
+            +getCardinalities()
+        }
+        class IndexSearcher {
+            +searchText()
+            +searchGeo()
+        }
+        class Stores {
+            +open(backend, settings)
+        }
+        class Store {
+            <<interface>>
+            +scan()
+            +batchScan()
+            +newWriter()
+            +countRanges()
+            +intersect()
+            +countIntersection()
+            +counterValue()
+            +tables()
+            +bulk()
+        }
+        class StoreProvider {
+            <<interface>>
+            +backend()
+            +open()
+        }
+        class CellWriter {
+            <<interface>>
+            +table()
+            +flush()
+        }
+        class TableAdmin {
+            <<interface>>
+            +create()
+            +addSplits()
+            +compact()
+        }
+        class BulkImport {
+            <<interface>>
+            +newFile()
+            +importFiles()
+        }
+    }
+
+    namespace tripatha_accumulo {
+        class AccumuloStoreProvider
+        class AccumuloStore {
+            -AccumuloClient client
+        }
+        class AccumuloCellWriter
+        class AccumuloBulkImport
+        class AccumuloIterators {
+            <<tablet servers>>
+            EntityIntersectingIterator
+            RangeCountingIterator
+        }
+    }
+
+    namespace tripatha_hbase {
+        class HBaseStoreProvider
+        class HBaseStore {
+            -Connection connection
+            -HBaseCodec codec
+            -HBaseBatchScan batchScan
+            -HBaseIntersection intersection
+            -HBaseRangeCount rangeCount
+        }
+        class HBaseCellWriter
+        class HBaseBulkImport {
+            <<tripatha.hbase.bulk>>
+        }
+        class HBaseCoprocessors {
+            <<region servers>>
+            CounterObserver
+            IntersectionEndpoint
+            RangeCountEndpoint
+        }
+    }
+
+    namespace tripatha_rocksdb {
+        class RocksStoreProvider
+        class RocksStore {
+            -RocksDatabase db
+            -RocksCodec codec
+            -RocksScan scan
+            -RocksIntersection intersection
+            -RocksCount count
+        }
+        class RocksCellWriter
+        class RocksBulkImport
+    }
+
+    RyaSailFactory --> RdfCloudTripleStore : creates
+    RyaSailFactory --> RyaStoreDAO : wires
+    RdfCloudTripleStore --> RdfCloudTripleStoreConnection : opens
+    RdfCloudTripleStoreConnection --> RyaEvaluationStrategy : evaluates
+    RdfCloudTripleStoreConnection --> StoreTripleSource : reads
+    RdfCloudTripleStoreConnection --> RyaStoreDAO : writes
+    RyaEvaluationStrategy --> StoreTripleSource : scans & merges
+    RyaEvaluationStrategy --> BatchLookup : batches
+    StoreTripleSource --> RyaStoreQueryEngine : scans
+    StoreTripleSource --> IndexSearcher : text & geo
+    BatchLookup --> RyaStoreQueryEngine : batch / count
+
+    RyaStoreDAO --> Store : writes & admin
+    RyaStoreQueryEngine --> Store : scan / intersect
+    RyaStoreEvalStatsDAO --> Store : counters
+    IndexSearcher --> Store : index & spo
+    Stores ..> StoreProvider : ServiceLoader
+    Store --> CellWriter : newWriter()
+    Store --> TableAdmin : tables()
+    Store --> BulkImport : bulk()
+
+    StoreProvider <|.. AccumuloStoreProvider
+    Store <|.. AccumuloStore
+    CellWriter <|.. AccumuloCellWriter
+    BulkImport <|.. AccumuloBulkImport
+    AccumuloStoreProvider ..> AccumuloStore : opens
+    AccumuloStore --> AccumuloCellWriter
+    AccumuloStore --> AccumuloBulkImport
+    AccumuloStore ..> AccumuloIterators : scan iterators
+
+    StoreProvider <|.. HBaseStoreProvider
+    Store <|.. HBaseStore
+    CellWriter <|.. HBaseCellWriter
+    BulkImport <|.. HBaseBulkImport
+    HBaseStoreProvider ..> HBaseStore : opens
+    HBaseStore --> HBaseCellWriter
+    HBaseStore ..> HBaseBulkImport : ServiceLoader
+    HBaseStore ..> HBaseCoprocessors : RPC & observer
+
+    StoreProvider <|.. RocksStoreProvider
+    Store <|.. RocksStore
+    CellWriter <|.. RocksCellWriter
+    BulkImport <|.. RocksBulkImport
+    RocksStoreProvider ..> RocksStore : opens
+    RocksStore --> RocksCellWriter
+    RocksStore --> RocksBulkImport
+```
+
+**Code navigation quick reference (generic Sail/Store operation → backend implementation):**
+
+| Sail / Store entry point | `tripatha.store` (`spi`) | `tripatha.accumulo` | `tripatha.hbase` | `tripatha.rocksdb` |
+|---|---|---|---|---|
+| Open store (`RyaStoreConfiguration`, `StoreFactory`) | `Stores.open` → `StoreProvider` | `AccumuloStoreProvider` → `AccumuloStore` | `HBaseStoreProvider` → `HBaseStore` | `RocksStoreProvider` → `RocksStore` → `RocksDatabase` |
+| Single-range scan (`StoreTripleSource.getStatements`) | `RyaStoreQueryEngine` → `Store.scan` | `AccumuloStore.scan` (`Scanner`) | `HBaseStore.scan` (`Get` / `Scan` + `HBaseCodec`) | `RocksStore.scan` → `RocksScan` + `RocksCodec` |
+| Batched join & index lookup (`BatchLookup`, `EntityPrefetchStep`) | `RyaStoreQueryEngine.batchQuery` → `Store.batchScan` | `AccumuloStore.batchScan` (`BatchScanner`) | `HBaseStore.batchScan` → `HBaseBatchScan` (`MultiRowRangeFilter`) | `RocksStore.batchScan` → `RocksScan` |
+| Writes, deletes & counters (`RdfCloudTripleStoreConnection.add/remove`) | `RyaStoreDAO` + `EvalStatsMutations` → `Store.newWriter` | `AccumuloCellWriter` (`MultiTableBatchWriter` + `SummingCombiner`) | `HBaseCellWriter` (`BufferedMutator` + `CounterObserver`) | `RocksCellWriter` (`WriteBatch` + `uint64add`) |
+| Star intersection & counts (`SubjectMergeStep`, `SubjectMergeCountStep`) | `Store.intersect` / `countIntersection` | `AccumuloStore` + `EntityIntersectingIterator` | `HBaseIntersection` + `IntersectionEndpoint` | `RocksIntersection` (native leapfrog) |
+| Counted unused patterns (`CountedPatternStep`, O26) | `Store.countRanges` | `AccumuloStore` + `RangeCountingIterator` | `HBaseRangeCount` + `RangeCountEndpoint` | `RocksCount` (native key-end parser) |
+| Native bulk files (`BulkBuild`, `SparkBuild`) | `Store.bulk` → `BulkImport` | `AccumuloBulkImport` (`AccumuloRFiles`) | `HBaseBulkImport` (`tripatha.hbase.bulk`, `HBaseHFiles`) | `RocksBulkImport` (`SstFileWriter`) |
+| Table lifecycle & splits (`Prepare`, `LoaderMain`) | `Store.tables` → `TableAdmin` | `AccumuloStore.Admin` | `HBaseStore.Admin_` | `RocksStore.Tables` (column families) |
 
 ---
 
@@ -846,8 +1052,8 @@ SELECT ?graph ?statements WHERE { ?graph stats:approxSize ?statements }
 
 ```mermaid
 flowchart TD
-    g["1. graphs table: the graphs with a visible marker"] --> p["2. po table: the distinct predicates,<br/>one seek each (skip scan), reused for 5 minutes"]
-    p --> e["3. eval table: one exact row per predicate, family p,<br/>summed per qualifier (graph)"]
+    g["Step 1: graphs table — graphs with a visible marker"] --> p["Step 2: po table — distinct predicates,<br/>one seek each (skip scan), reused for 5 minutes"]
+    p --> e["Step 3: eval table — one exact row per predicate, family p,<br/>summed per qualifier (graph)"]
     e --> out["graph IRI to approximate size,<br/>graphs without a marker or with a total of 0 left out"]
 ```
 
@@ -953,16 +1159,17 @@ Results are lazy: Accumulo is scanned as the result writer asks for rows, so `LI
 ```mermaid
 flowchart TD
     o1["BindingAssigner<br/>BindingSetAssignmentInliner"] --> o2["★ TextQueryValidator<br/>rejects malformed constant text:matches queries"]
-    o2 --> o3["ConstantOptimizer, RegexAsStringFunctionOptimizer,<br/>CompareOptimizer, ConjunctiveConstraintSplitter,<br/>DisjunctiveConstraintOptimizer, SameTermFilterOptimizer,<br/>UnionScopeChangeOptimizer, QueryModelNormalizer,<br/>ProjectionRemovalOptimizer"]
+    o2 --> o3["ConstantOptimizer, RegexAsStringFunctionOptimizer,<br/>CompareOptimizer, ConjunctiveConstraintSplitter,<br/>DisjunctiveConstraintOptimizer, ★ IriEqualityOptimizer,<br/>SameTermFilterOptimizer, UnionScopeChangeOptimizer,<br/>QueryModelNormalizer, ProjectionRemovalOptimizer"]
     o3 --> o3a["★ TripleTermOptimizer.fold<br/>constant triple terms become values (section 12.7)"]
     o3a --> o3b["★ ApproxCountOptimizer<br/>stats: patterns from the counters (sections 11.4, 11.5)"]
     o3b --> o4["★ InferenceOptimizer<br/>15 OWL/RDFS rewrites (section 14)"]
     o4 --> o5["★ IndexSearchOptimizer<br/>text and geo patterns (section 15)<br/>only when the store has indexes"]
     o5 --> o5b["★ ValueRangeOptimizer<br/>comparisons narrow patterns to value ranges (section 12.9)"]
-    o5b --> o6["QueryJoinOptimizer<br/>join order from Tripatha statistics (section 11)"]
+    o5b --> o5c["★ SelectiveFilterOrderOptimizer<br/>attaches selective string filters before join ordering (section 20.3.13)"]
+    o5c --> o6["QueryJoinOptimizer<br/>join order from Tripatha statistics (section 11)"]
     o6 --> o6a["★ ExistsJoinOptimizer<br/>reorders EXISTS/NOT EXISTS with outer Filter bindings (section 20.3.12)"]
     o6a --> o6b["★ TripleTermOptimizer.order<br/>each triple-term pattern right after what binds its term (section 12.7)"]
-    o6b --> o7["IterativeEvaluationOptimizer, FilterOptimizer,<br/>FilterInValuesOptimizer, FilterOptimizer,<br/>OrderLimitOptimizer"]
+    o6b --> o7["IterativeEvaluationOptimizer, ★ LeftDeepJoinOptimizer,<br/>FilterOptimizer, FilterInValuesOptimizer,<br/>FilterOptimizer, OrderLimitOptimizer"]
     o7 --> o8["★ LeftDeepJoinOptimizer<br/>right-nested joins become left-deep (section 13)<br/>and cleans stale UNION Filter scope flags"]
     o8 --> o9["★ SubjectMergeOptimizer<br/>a star's constant patterns become one merge join (section 13.6)"]
     o9 --> o10["★ SubjectMergeCountOptimizer<br/>a star's COUNT asked of the store (section 13.7)<br/>only when the store intersects"]
