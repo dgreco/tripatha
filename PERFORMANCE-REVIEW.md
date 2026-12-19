@@ -1,5 +1,33 @@
 # Tripatha performance review
 
+## Phase 8.25 O47 inferred join ordering (40.7× LUBM speedup), streaming HTTP bulk ingest, and parallel HBase CI
+
+**19 December 2026 · Client `1.1.8-SNAPSHOT` (Oracle GraalVM 25 PGO native executable, RocksDB)**
+
+**O47 (`RdfCloudTripleStoreEvaluationStatistics`: composite `PO`/`SP`/`SO` inference cardinality + single-batch planning prefetch + `0.9×` paired cardinality on inference `FixedStatementPattern`s) cut the 40-query LUBM 50-university OWL/RDFS benchmark (`2,909,377` statements, zero load-time materialization) by `40.7×` overall (`77.89 → 1.91 ms` geometric mean p50), with template speedups up to `2,168×` (`I06`: `1,075.1 → 0.5 ms`, `I02`: `1,761.6 → 1.5 ms`, `I03`: `1,801.7 → 5.6 ms`, `I01`: `83.4 → 0.8 ms`, `I08`: `94.0 → 1.2 ms`). Alongside O47, `POST /sparql/data` adds streaming gzipped RDF bulk ingest directly through `RyaDAO.add` (`CounterBatch` O35) at `120.8k statements/s` (`2,909,377` gzipped N-Triples in `24.1 s` on the native binary), and `.github/workflows/ci.yml` splits HBase ITs into a 3-way parallel matrix.**
+
+### LUBM 50-university OWL/RDFS before vs after O47 (`compare-20261219-221702.md`, 2.91M triples)
+
+Same loaded store (`2,909,377` statements, zero materialized closure triples, `--tripatha.inference=true --tripatha.entity-index=true`, 8 templates × 5 instances, 3 warm-up + 10 timed runs, 100% identical inferred row counts):
+
+| Template | Reasoning exercised | Rows (base → inferred) | Before O47 (ms) | After O47 (ms) | Speedup |
+|---|---|---:|---:|---:|---:|
+| `I01` | `rdfs:subClassOf` (`Professor`) + `rdfs:subPropertyOf` (`worksFor`/`headOf`) + star | `0` → `17` | 83.4 | **0.8** | **101.9×** |
+| `I02` | Multi-level `rdfs:subClassOf` (`Person`, 8 subclasses) + `rdfs:subPropertyOf` (`memberOf`, 4 subprops) | `0` → `420` | 1,761.6 | **1.5** | **1,159.3×** |
+| `I03` | `owl:inverseOf` (`hasAlumnus` ↔ `degreeFrom`) + 3 degree subproperties + `Person` | `0` → `2,105–2,159` | 1,801.7 | **5.6** | **320.1×** |
+| `I04` | `owl:TransitiveProperty` (`subOrganizationOf`: 2-hop ResearchGroup → Dept → University) | `0` → `45` | 0.7 | **0.7** | 1.0× |
+| `I05` | `owl:SymmetricProperty` (`collaboratesWith`: incoming + outgoing) | `1` → `2` | 0.4 | **0.4** | 0.9× |
+| `I06` | `rdfs:subClassOf` (`Student`) joined with a professor's courses | `0` → `32–41` | 1,075.1 | **0.5** | **2,167.9×** |
+| `I07` | Whole-store inferred `COUNT(?x)` (`ub:Student` = `300,000` across 3 subclasses) | `0` → `300,000` | 198.2 | **152.8** | **1.30×** |
+| `I08` | Combined `owl:inverseOf` (`member` ↔ `memberOf`) + `rdfs:subPropertyOf` + `rdfs:subClassOf` (`Faculty`) | `0` → `20` | 94.0 | **1.2** | **76.0×** |
+| **All-40 geo-mean p50** | | | 77.89 | **1.91** | **40.7×** |
+
+### Streaming HTTP bulk ingest (`POST /sparql/data`)
+
+Measured on the rebuilt Oracle GraalVM 25 PGO native binary (`-Xmx4g -Xms4g`, embedded RocksDB):
+- `curl -X POST -H 'Content-Type: application/n-triples' -H 'Content-Encoding: gzip' --data-binary @lubm-50/data.nt.gz http://127.0.0.1:7196/sparql/data`
+- Result: **`2,909,377` statements in `24,087 ms` (`120,786 statements/s`)**, writing `spo`, `po`, `osp`, `eval` counters, and datatype markers online in 50,000-statement `CounterBatch` (O35) batches with bounded heap.
+
 ## Phase 8.24 O46 BSBM BI date ranges & batched EXISTS, LUBM OWL/RDFS inference, and observability
 
 **19 December 2026 · Client `1.1.5-SNAPSHOT` (Oracle GraalVM 25 PGO native executable, RocksDB)**

@@ -40,6 +40,8 @@ import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.vocabulary.OWL;
+import org.eclipse.rdf4j.model.vocabulary.RDFS;
 import org.eclipse.rdf4j.query.algebra.BinaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Join;
@@ -65,8 +67,14 @@ public class RdfCloudTripleStoreEvaluationStatistics<C extends RdfCloudTripleSto
     protected boolean pushEmptyRdfTypeDown = false;
     protected boolean useCompositeCardinalities = true;
     private static final double TRIPLE_REF_CARDINALITY = 1_000_000_000d;
+    /** Discount factor for an inference {@link FixedStatementPattern} relative to its paired {@link DoNotExpandSP}. */
+    private static final double INFERRED_FSP_FACTOR = 0.9d;
     /** The counters this query has read, by read: filled by {@link #prefetch}, and read first by every estimate. */
     private final Map<CounterRead, Double> counters = new HashMap<>();
+    /** Synthetic variable name → statements of its inference {@link FixedStatementPattern} (O47). */
+    private final Map<String, Collection<Statement>> inferredBindings = new HashMap<>();
+    /** Synthetic variable name → paired {@link DoNotExpandSP} consuming that inference expansion (O47). */
+    private final Map<String, DoNotExpandSP> inferredOwners = new HashMap<>();
 
     public RdfCloudTripleStoreEvaluationStatistics(final C conf, final RdfEvalStatsDAO<C> rdfEvalStatsDAO) {
         this.conf = checkNotNull(conf);
@@ -97,6 +105,7 @@ public class RdfCloudTripleStoreEvaluationStatistics<C extends RdfCloudTripleSto
      * is asked for; {@code query.stats.prefetch=false} turns this off.
      */
     public void prefetch(final TupleExpr expr) {
+        indexInferredPairs(expr);
         if (!conf.isStatsPrefetch()) {
             return;
         }
@@ -104,6 +113,17 @@ public class RdfCloudTripleStoreEvaluationStatistics<C extends RdfCloudTripleSto
         expr.visit(new AbstractSimpleQueryModelVisitor<RuntimeException>() {
             @Override
             public void meet(final StatementPattern sp) {
+                if (sp instanceof DoNotExpandSP dne) {
+                    final List<CounterRead> inferred = inferredCounterReads(dne, contextOf(dne));
+                    if (inferred != null) {
+                        for (final CounterRead r : inferred) {
+                            if (!counters.containsKey(r)) {
+                                reads.add(r);
+                            }
+                        }
+                        return;
+                    }
+                }
                 final CounterRead read = counterRead(sp);
                 if (read != null && !counters.containsKey(read)) {
                     reads.add(read);
@@ -113,6 +133,118 @@ public class RdfCloudTripleStoreEvaluationStatistics<C extends RdfCloudTripleSto
         if (reads.size() >= 2) {
             counters.putAll(rdfEvalStatsDAO.getCardinalities(conf, reads));
         }
+    }
+
+    /** Records inference {@link FixedStatementPattern} ↔ {@link DoNotExpandSP} pairs across the query (O47). */
+    private void indexInferredPairs(final TupleExpr expr) {
+        inferredBindings.clear();
+        inferredOwners.clear();
+        expr.visit(new AbstractSimpleQueryModelVisitor<RuntimeException>() {
+            @Override
+            public void meet(final StatementPattern sp) {
+                if (sp instanceof FixedStatementPattern fixed && isInferenceExpansion(fixed)) {
+                    final Var subject = fixed.getSubjectVar();
+                    if (subject != null && !subject.hasValue()) {
+                        inferredBindings.put(subject.getName(), fixed.statements);
+                    }
+                }
+            }
+        });
+        if (inferredBindings.isEmpty()) {
+            return;
+        }
+        expr.visit(new AbstractSimpleQueryModelVisitor<RuntimeException>() {
+            @Override
+            public void meet(final StatementPattern sp) {
+                if (sp instanceof DoNotExpandSP dne) {
+                    for (final Var v : new Var[] { dne.getObjectVar(), dne.getPredicateVar(), dne.getSubjectVar() }) {
+                        if (v != null && !v.hasValue() && inferredBindings.containsKey(v.getName())) {
+                            inferredOwners.putIfAbsent(v.getName(), dne);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    private static boolean isInferenceExpansion(final FixedStatementPattern fixed) {
+        final Value pred = value(fixed.getPredicateVar());
+        return RDFS.SUBCLASSOF.equals(pred) || RDFS.SUBPROPERTYOF.equals(pred) || OWL.SAMEAS.equals(pred);
+    }
+
+    private static Resource contextOf(final StatementPattern sp) {
+        final Value ctx = value(sp.getContextVar());
+        return ctx instanceof Resource r ? r : null;
+    }
+
+    /**
+     * Exact counter reads for an inference-expanded {@link DoNotExpandSP}, using composite
+     * {@code PO}/{@code SP}/{@code SO} counters whenever the other positions are bound constants
+     * (ARCH.md 20.3.15, O47).
+     */
+    private List<CounterRead> inferredCounterReads(final StatementPattern sp, final Resource context) {
+        final Collection<Statement> objects = inferredValues(sp.getObjectVar());
+        if (objects != null) {
+            final Value subj = value(sp.getSubjectVar());
+            final Value pred = value(sp.getPredicateVar());
+            if (useCompositeCardinalities && subj != null && pred != null) {
+                return List.of(new CounterRead(CARDINALITY_OF.SUBJECTPREDICATE, List.of(subj, pred), context));
+            }
+            final List<CounterRead> out = new java.util.ArrayList<>(objects.size());
+            for (final Statement st : objects) {
+                final Value o = st.getSubject();
+                if (useCompositeCardinalities && pred != null) {
+                    out.add(new CounterRead(CARDINALITY_OF.PREDICATEOBJECT, List.of(pred, o), context));
+                } else if (useCompositeCardinalities && subj != null) {
+                    out.add(new CounterRead(CARDINALITY_OF.SUBJECTOBJECT, List.of(subj, o), context));
+                } else {
+                    out.add(new CounterRead(CARDINALITY_OF.OBJECT, List.of(o), context));
+                }
+            }
+            return out;
+        }
+        final Collection<Statement> predicates = inferredValues(sp.getPredicateVar());
+        if (predicates != null) {
+            final Value subj = value(sp.getSubjectVar());
+            final Value obj = value(sp.getObjectVar());
+            if (useCompositeCardinalities && subj != null && obj != null) {
+                return List.of(new CounterRead(CARDINALITY_OF.SUBJECTOBJECT, List.of(subj, obj), context));
+            }
+            final List<CounterRead> out = new java.util.ArrayList<>(predicates.size());
+            for (final Statement st : predicates) {
+                final Value p = st.getSubject();
+                if (useCompositeCardinalities && obj != null) {
+                    out.add(new CounterRead(CARDINALITY_OF.PREDICATEOBJECT, List.of(p, obj), context));
+                } else if (useCompositeCardinalities && subj != null) {
+                    out.add(new CounterRead(CARDINALITY_OF.SUBJECTPREDICATE, List.of(subj, p), context));
+                } else {
+                    out.add(new CounterRead(CARDINALITY_OF.PREDICATE, List.of(p), context));
+                }
+            }
+            return out;
+        }
+        final Collection<Statement> subjects = inferredValues(sp.getSubjectVar());
+        if (subjects != null) {
+            final Value pred = value(sp.getPredicateVar());
+            final Value obj = value(sp.getObjectVar());
+            final List<CounterRead> out = new java.util.ArrayList<>(subjects.size());
+            for (final Statement st : subjects) {
+                final Value s = st.getSubject();
+                if (useCompositeCardinalities && pred != null) {
+                    out.add(new CounterRead(CARDINALITY_OF.SUBJECTPREDICATE, List.of(s, pred), context));
+                } else if (useCompositeCardinalities && obj != null) {
+                    out.add(new CounterRead(CARDINALITY_OF.SUBJECTOBJECT, List.of(s, obj), context));
+                } else {
+                    out.add(new CounterRead(CARDINALITY_OF.SUBJECT, List.of(s), context));
+                }
+            }
+            return out;
+        }
+        return null;
+    }
+
+    private Collection<Statement> inferredValues(final Var var) {
+        return var == null || var.hasValue() ? null : inferredBindings.get(var.getName());
     }
 
     /** The counter a pattern's estimate reads, or null when it reads none. */
@@ -212,10 +344,21 @@ public class RdfCloudTripleStoreEvaluationStatistics<C extends RdfCloudTripleSto
                         fspMap = new HashMap<>();
                     }
                     fspMap.put(subject, fixed.statements);
+                    if (isInferenceExpansion(fixed)) {
+                        statistics.inferredBindings.putIfAbsent(subject.getName(), fixed.statements);
+                        final DoNotExpandSP owner = pairedOwner(fixed, subject.getName());
+                        if (owner != null) {
+                            final Double paired = inferredCardinality(owner, contextOf(owner));
+                            if (paired != null) {
+                                final double cost = Math.max(fixed.statements.size(), paired * INFERRED_FSP_FACTOR);
+                                return estimated(sp, cost, "inferred fixed statements");
+                            }
+                        }
+                    }
                 }
                 return estimated(sp, fixed.statements.size(), "fixed statements");
             }
-            if (fspMap != null && sp instanceof DoNotExpandSP) {
+            if (sp instanceof DoNotExpandSP) {
                 final Double inferred = inferredCardinality(sp, constants.context());
                 if (inferred != null) {
                     return estimated(sp, inferred, "sum of inference counters");
@@ -232,6 +375,17 @@ public class RdfCloudTripleStoreEvaluationStatistics<C extends RdfCloudTripleSto
 
         /** Inference can bind a variable to the subjects of a preceding fixed pattern. */
         private Double inferredCardinality(final StatementPattern sp, final Resource context) {
+            final List<CounterRead> reads = statistics.inferredCounterReads(sp, context);
+            if (reads != null) {
+                double total = 0;
+                for (final CounterRead r : reads) {
+                    total += estimate(statistics.cardinality(r));
+                }
+                return total;
+            }
+            if (fspMap == null) {
+                return null;
+            }
             final var objects = fixedValues(sp.getObjectVar());
             if (objects != null) {
                 return sum(objects, CARDINALITY_OF.OBJECT, context);
@@ -242,6 +396,10 @@ public class RdfCloudTripleStoreEvaluationStatistics<C extends RdfCloudTripleSto
             }
             final var subjects = fixedValues(sp.getSubjectVar());
             return subjects == null ? null : sum(subjects, CARDINALITY_OF.SUBJECT, context);
+        }
+
+        private DoNotExpandSP pairedOwner(final FixedStatementPattern fixed, final String varName) {
+            return statistics.inferredOwners.get(varName);
         }
 
         private Collection<Statement> fixedValues(final Var var) {
