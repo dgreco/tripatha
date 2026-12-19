@@ -548,6 +548,15 @@ public final class AccumuloStore implements Store {
         return config;
     }
 
+    /** Initial table configuration: counter tables attach the summing combiner atomically on creation. */
+    static org.apache.accumulo.core.client.admin.NewTableConfiguration newTableConfiguration(final TableKind kind) {
+        final org.apache.accumulo.core.client.admin.NewTableConfiguration ntc = new org.apache.accumulo.core.client.admin.NewTableConfiguration();
+        if (kind == TableKind.COUNTERS) {
+            ntc.attachIterator(combinerSetting(), EnumSet.allOf(IteratorScope.class));
+        }
+        return ntc;
+    }
+
     /** The combiner that adds up the counter table's decimal deltas, on every scope. */
     public static IteratorSetting combinerSetting() {
         final IteratorSetting setting = new IteratorSetting(COMBINER_PRIORITY, COMBINER_NAME, SummingCombiner.class);
@@ -627,14 +636,11 @@ public final class AccumuloStore implements Store {
             }
             log.debug("Creating accumulo table: {}", table);
             try {
-                ops.create(table);
+                ops.create(table, newTableConfiguration(kind));
             } catch (final TableExistsException e) {
                 return false;
             } catch (final AccumuloException | AccumuloSecurityException e) {
                 throw new RyaDAOException(e);
-            }
-            if (kind == TableKind.COUNTERS) {
-                ensureSettings(table, kind);
             }
             return true;
         }
