@@ -172,9 +172,16 @@ final class EntityPrefetchStep implements QueryEvaluationStep {
             ahead.set(created);
             if (closed) {
                 ahead.compareAndSet(created, null);
+                task.cancel(false);
                 return;
             }
-            AHEAD_THREADS.execute(task);
+            try {
+                AHEAD_THREADS.execute(task);
+            } catch (final RuntimeException e) {
+                ahead.compareAndSet(created, null);
+                task.cancel(false);
+                throw e;
+            }
         }
 
         /** Hands on the next window fetched ahead: its statements held, or its rows fetched here if they were too many to hold. */
