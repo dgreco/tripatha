@@ -244,8 +244,8 @@ jobs:
           distribution: temurin
           java-version: '25'
           server-id: github
-          server-username: ${{ github.actor }}
-          server-password: ${{ secrets.GITHUB_TOKEN }}
+          server-username: GITHUB_ACTOR
+          server-password: GITHUB_TOKEN
 
       - uses: actions/cache@v6
         with:
@@ -254,6 +254,9 @@ jobs:
           restore-keys: maven-release-jars-
 
       - name: Deploy library modules to GitHub Packages
+        env:
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: >-
           mvn -B -ntp deploy -DskipTests -DskipITs
           -pl .,tripatha.api,tripatha.store,tripatha.accumulo,tripatha.accumulo.iterators,tripatha.hbase,tripatha.hbase.coprocessor,tripatha.hbase.bulk,tripatha.rocksdb,tripatha.sail
@@ -261,7 +264,7 @@ jobs:
   publish-release:
     name: Attach artifacts to GitHub Release
     if: ${{ startsWith(github.ref, 'refs/tags/v') }}
-    needs: [jars, native, docker, publish-maven]
+    needs: [jars, native, docker]
     runs-on: ubuntu-latest
     permissions:
       contents: write
