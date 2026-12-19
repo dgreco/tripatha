@@ -148,7 +148,7 @@ public final class IndexSearcher {
         private volatile boolean closed;
         private int resolveChunkSize = FIRST_RESOLVE_CHUNK;
         private boolean exhausted;
-        private FutureTask<List<RyaStatement>> ahead;
+        private final AtomicReference<FutureTask<List<RyaStatement>>> ahead = new AtomicReference<>();
         private Iterator<RyaStatement> resolved = Collections.emptyIterator();
 
         Search(final IndexQuery query, final String predicate, final Collection<String> graphs,
@@ -183,8 +183,9 @@ public final class IndexSearcher {
                     return null;
                 }
                 final List<RyaStatement> batch;
-                if (ahead != null) {
-                    batch = awaitAhead();
+                final FutureTask<List<RyaStatement>> nextTask = ahead.getAndSet(null);
+                if (nextTask != null) {
+                    batch = awaitAhead(nextTask);
                 } else {
                     if (exhausted || !candidates.hasNext()) {
                         exhausted = true;
@@ -214,18 +215,20 @@ public final class IndexSearcher {
                     return resolveNextChunk();
                 }
             });
-            ahead = task;
+            ahead.set(task);
+            if (closed) {
+                ahead.compareAndSet(task, null);
+                return;
+            }
             try {
                 AHEAD_THREADS.execute(task);
             } catch (final RuntimeException e) {
-                ahead = null;
+                ahead.compareAndSet(task, null);
                 throw e;
             }
         }
 
-        private List<RyaStatement> awaitAhead() {
-            final FutureTask<List<RyaStatement>> task = ahead;
-            ahead = null;
+        private List<RyaStatement> awaitAhead(final FutureTask<List<RyaStatement>> task) {
             boolean interrupted = false;
             try {
                 while (true) {
@@ -255,8 +258,7 @@ public final class IndexSearcher {
         protected void handleClose() {
             closed = true;
             closeTracked();
-            final FutureTask<List<RyaStatement>> task = ahead;
-            ahead = null;
+            final FutureTask<List<RyaStatement>> task = ahead.getAndSet(null);
             if (task != null) {
                 boolean interrupted = false;
                 try {
