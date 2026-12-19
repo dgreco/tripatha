@@ -85,4 +85,21 @@ class TextQueryTest {
         assertTrue(TextQuery.parse("e-mail").matches("send an E-Mail"));
         assertFalse(TextQuery.parse("e-mail").matches("e and mail"));
     }
+
+    @Test
+    void asciiFastMatcherAgreesWithTokenMatcher() {
+        final String longWord = "A".repeat(70);
+        final List<String> queries = List.of("fox", "quick fox", "QUICK AND dog AND lazy", "cat OR dog",
+                "missing OR absent", "cafe", longWord, "fox " + longWord, "fox NOT cat", "\"brown fox\"", "qui*");
+        final List<String> texts = List.of("", "   ", "The quick brown fox jumps over the lazy dog",
+                "QUICK FOX", "quick\u0301 fox", "quick fox Café", longWord + " and fox",
+                "a".repeat(64) + " tail", "Foxes only");
+        for (final String q : queries) {
+            final TextQuery parsed = TextQuery.parse(q);
+            for (final String text : texts) {
+                assertEquals(parsed.matches(TextAnalyzer.tokens(text)), parsed.matches(text),
+                        () -> "query=" + q + " text=" + text);
+            }
+        }
+    }
 }
