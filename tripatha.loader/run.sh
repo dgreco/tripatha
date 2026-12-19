@@ -35,7 +35,7 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
-JAR="$HERE/target/tripatha.loader-1.1.0-SNAPSHOT.jar"
+JAR="$HERE/target/tripatha.loader-1.1.0.jar"
 
 build=false
 if [ "${1:-}" = "--build" ]; then
