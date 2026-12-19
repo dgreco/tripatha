@@ -70,8 +70,8 @@ public final class CompareBench {
     private static final Pattern INTEGER = Pattern.compile("^\"(-?\\d+)\"\\^\\^<http://www\\.w3\\.org/2001/XMLSchema#integer>$");
     /** A WatDiv query file's name: the template's shape and number, then the instance. */
     private static final Pattern TEMPLATE = Pattern.compile("^([LSFC])(\\d+)-(\\d+)$");
-    /** A BSBM query file's name: E (explore) or B (BI), template number, then instance. */
-    private static final Pattern BSBM_TEMPLATE = Pattern.compile("^([EB])(\\d+)-(\\d+)$");
+    /** A BSBM or RDF 1.2 query file's name: E (explore), B (BI), or R (RDF 1.2), template number, then instance. */
+    private static final Pattern BSBM_TEMPLATE = Pattern.compile("^([EBR])(\\d+)-(\\d+)$");
     /** A SPARQL graph query ({@code CONSTRUCT} or {@code DESCRIBE}) after leading comments, {@code BASE}, and {@code PREFIX} lines. */
     private static final Pattern GRAPH_QUERY = Pattern.compile(
             "(?is)^(?:\\s*(?:#[^\\n]*\\n|BASE\\s*<[^>]*>|PREFIX\\s+[^:\\s]*:\\s*<[^>]*>))*\\s*(?:CONSTRUCT|DESCRIBE)\\b");
@@ -311,7 +311,7 @@ public final class CompareBench {
         final Matcher bx = BSBM_TEMPLATE.matcher(a.name());
         final Matcher by = BSBM_TEMPLATE.matcher(b.name());
         if (bx.matches() && by.matches()) {
-            int c = Integer.compare("EB".indexOf(bx.group(1)), "EB".indexOf(by.group(1)));
+            int c = Integer.compare("EBR".indexOf(bx.group(1)), "EBR".indexOf(by.group(1)));
             c = c != 0 ? c : Integer.compare(Integer.parseInt(bx.group(2)), Integer.parseInt(by.group(2)));
             return c != 0 ? c : Integer.compare(Integer.parseInt(bx.group(3)), Integer.parseInt(by.group(3)));
         }

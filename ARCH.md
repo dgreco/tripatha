@@ -778,7 +778,7 @@ Accumulo sums the cells when they are read and when files are compacted, so the 
 
 ```mermaid
 flowchart TD
-    sp["StatementPattern"] --> type{"rdf:type with<br/>subject and object unbound?"}
+    sp["StatementPattern"] --> type{"rdf:type with<br/>subject and object unbound<br/>and conf.stats.rdftype.down?"}
     type -- "yes" --> max["Double.MAX_VALUE<br/>(run it last)"]
     type -- "no" --> fixed{"FixedStatementPattern?<br/>(from inference)"}
     fixed -- "yes" --> nf["number of ontology statements it holds"]
@@ -796,10 +796,11 @@ flowchart TD
     miss -- "yes" --> val["the visible total"]
 ```
 
-The two-value counters (`sp`, `po`, `so`) are used because `query.usecompositecard` is on by default; with it off, only the single-value counters are read. The `rdf:type` rule is `conf.stats.rdftype.down`, also on by default.
+The two-value counters (`sp`, `po`, `so`) are used because `query.usecompositecard` is on by default; with it off, only the single-value counters are read. The `rdf:type` push-down rule (`conf.stats.rdftype.down`) is **off by default**: using the real `p` counter for `?s rdf:type ?t` lets `QueryJoinOptimizer` keep small-class type lookups ahead of large Cartesian joins (such as BSBM BI `B01`, [section 20.3.12](#20312-exists-subqueries-real-rdftype-cardinality-and-runtime-bound-triple-terms-o44)).
 
 More rules:
 - **Indexed patterns:** an `IndexedStatementPattern` ([section 15](#15-text-and-geo-search)) gets its plain estimate times 0.001 (`SELECTIVITY`), but at least 1.
+- **Subject-anchored triple terms:** a `StatementPattern` whose object variable is bound by a sibling `TripleRef` with a constant subject (narrowed by `TripleTermRangeSource`, [section 12.7](#127-triple-terms)) is estimated at `min(plain, max(10, cbrt(plain)))` instead of the full predicate count, so large stores anchor on the narrowed `po`/`osp` prefix rather than scanning another predicate first.
 - **Value ranges**. A `ValueRangePattern` ([section 12.9](#129-comparisons-as-value-ranges)) in a join uses the shortest other pattern's estimate, capped at `query.valueranges.count` (1,000,000), as its counting budget. An available histogram estimate above that cap replaces the count. Otherwise the planner counts cells up to the cap. A count that reaches the cap gives only a lower bound, so the estimate becomes the larger of the cap and the plain estimate. With no join to order or counting disabled the estimate is a tenth of the plain estimate, with a minimum of one. Empty ranges also get one.
 - **Filters:** a `Filter` node is estimated at a tenth of its argument.
 - **Joins:** a `Join` is estimated at the larger of its two sides.
@@ -947,7 +948,7 @@ Results are lazy: Accumulo is scanned as the result writer asks for rows, so `LI
 
 ### 12.3 The optimizer pipeline
 
-`RyaQueryOptimizerPipeline` is RDF4J 6.1's standard pipeline with eleven Tripatha steps added (marked ★):
+`RyaQueryOptimizerPipeline` is RDF4J 6.1's standard pipeline with twelve Tripatha steps added (marked ★):
 
 ```mermaid
 flowchart TD
@@ -959,9 +960,10 @@ flowchart TD
     o4 --> o5["★ IndexSearchOptimizer<br/>text and geo patterns (section 15)<br/>only when the store has indexes"]
     o5 --> o5b["★ ValueRangeOptimizer<br/>comparisons narrow patterns to value ranges (section 12.9)"]
     o5b --> o6["QueryJoinOptimizer<br/>join order from Tripatha statistics (section 11)"]
-    o6 --> o6b["★ TripleTermOptimizer.order<br/>each triple-term pattern right after what binds its term (section 12.7)"]
+    o6 --> o6a["★ ExistsJoinOptimizer<br/>reorders EXISTS/NOT EXISTS with outer Filter bindings (section 20.3.12)"]
+    o6a --> o6b["★ TripleTermOptimizer.order<br/>each triple-term pattern right after what binds its term (section 12.7)"]
     o6b --> o7["IterativeEvaluationOptimizer, FilterOptimizer,<br/>FilterInValuesOptimizer, FilterOptimizer,<br/>OrderLimitOptimizer"]
-    o7 --> o8["★ LeftDeepJoinOptimizer<br/>right-nested joins become left-deep (section 13)"]
+    o7 --> o8["★ LeftDeepJoinOptimizer<br/>right-nested joins become left-deep (section 13)<br/>and cleans stale UNION Filter scope flags"]
     o8 --> o9["★ SubjectMergeOptimizer<br/>a star's constant patterns become one merge join (section 13.6)"]
     o9 --> o10["★ SubjectMergeCountOptimizer<br/>a star's COUNT asked of the store (section 13.7)<br/>only when the store intersects"]
     o10 --> o11["★ CountedPatternOptimizer<br/>lookups of unused objects counted (section 13.8)"]
@@ -987,7 +989,7 @@ flowchart TD
 | `IndexedStatementPattern` | RDF4J's `StatementPatternQueryEvaluationStep`, reading through an `IndexTripleSource` ([section 15](#15-text-and-geo-search)) |
 | `FixedStatementPattern` | matched against its in-memory list of ontology statements ([section 14](#14-inference)) |
 | `TripleRef` (a triple-term pattern) | `TripleRefStep` ([section 12.7](#127-triple-terms)) |
-| a `StatementPattern` whose object is a triple term with a constant subject | RDF4J's `StatementPatternQueryEvaluationStep`, reading through a `TripleTermRangeSource` ([section 12.7](#127-triple-terms)) |
+| a `StatementPattern` whose object is a triple term with a constant or runtime-bound subject | RDF4J's `StatementPatternQueryEvaluationStep`, reading through a `TripleTermRangeSource` ([section 12.7](#127-triple-terms)) |
 | a `StatementPattern` whose object a `STRSTARTS` filter constrains | RDF4J's `StatementPatternQueryEvaluationStep`, reading through an `ObjectPrefixSource` ([section 12.8](#128-strstarts-as-a-prefix-range)) |
 | `ValueRangePattern` (a pattern whose object comparisons bound) | RDF4J's `StatementPatternQueryEvaluationStep`, reading through a `ValueRangeSource` ([section 12.9](#129-comparisons-as-value-ranges)) |
 | `TransitivePropertySP` | the closure computed by `InferenceEngine.findTransitiveProperty` when one end is bound; otherwise a plain lookup |
@@ -1033,7 +1035,7 @@ RDF4J's own step for `TripleRef` lists every triple term in the store. Tripatha 
 1. **Constant terms are folded** (`TripleTermOptimizer.fold`). A `TripleRef` whose parts are all constants becomes a one-row binding of `?t` to that term, which the statement pattern then looks up like any other object. Nested terms fold from the inside out. The term is bound through a row, not written into the pattern: RDF4J reuses a pattern's constant `Var` in a way that breaks its one-parent rule for triple terms.
 2. **The others are ordered** (`TripleTermOptimizer.order`, right after join ordering). Each `TripleRef` is moved to just after the first pattern that binds its `?t`. A `TripleRef` nothing else binds stays first.
 3. **A bound term is matched in memory** (`TripleRefStep`). With `?t` bound, the step unifies the term's parts with the pattern's, without reading anything.
-4. **A range replaces the full read** (`TripleTermRangeSource`). When the `TripleRef` has a constant subject and its statement pattern has no subject or object bound, that pattern reads only the objects that start with the term's encoded prefix: `02 esc(subject) 02`, plus `esc(predicate) 02` when the predicate is constant too. This is a range of `po`, or of `osp` when the pattern's predicate is unbound. The `TripleRef` after it still checks every result, so the range can only save reads. In a batched join such a pattern is batched only once its subject or object is bound, like an indexed pattern.
+4. **A range replaces the full read** (`TripleTermRangeSource`). When the `TripleRef` has a constant subject — or a variable subject (and optional predicate) bound at evaluation time from an outer join, as in 2-hop provenance queries — and its statement pattern has no subject or object bound, that pattern reads only the objects that start with the term's encoded prefix: `02 esc(subject) 02`, plus `esc(predicate) 02` when the predicate is constant or runtime-bound too. This is a range of `po`, or of `osp` when the pattern's predicate is unbound. The `TripleRef` after it still checks every result, so the range can only save reads. In a batched join such a pattern is batched only once its subject or object is bound, like an indexed pattern.
 5. **Otherwise the store is asked** (`StoreTripleSource.tripleTerms`): the terms that are objects of some statement, read as the range of all triple terms, deduplicated, and descended into for nested patterns.
 
 The statistics count a triple term like any other object, and estimate a `TripleRef` high, so join ordering starts from the other patterns. Inference ignores triple terms.
@@ -2115,6 +2117,7 @@ Each optimization has a short tag, such as `O26`, by which the code, the commit 
 | 20.3.9 | Approximate counts from the counters | O8 | [11.4](#114-graph-sizes-from-the-counters), [11.5](#115-class-and-predicate-sizes) |
 | 20.3.10 | Value-range histograms | O36 | [12.9](#129-comparisons-as-value-ranges) |
 | 20.3.11 | Broad text and geo search | O43 | [15.4](#154-text-queries-and-their-candidates), [15.7](#157-the-query-side-step-by-step) |
+| 20.3.12 | `EXISTS` subqueries, real `rdf:type` cardinality, and runtime-bound triple terms | O44 | [11.2](#112-how-a-patterns-cardinality-is-estimated), [12.3](#123-the-optimizer-pipeline), [12.7](#127-triple-terms) |
 | **20.4** | **Stars: merged, then intersected in the servers** | | |
 | 20.4.1 | Merge joins | O22 | [13.6](#136-merge-joins-a-stars-constant-patterns-intersected) |
 | 20.4.2 | Slices, and subjects only | O24 | [13.6](#136-merge-joins-a-stars-constant-patterns-intersected) |
@@ -2190,7 +2193,8 @@ Each optimization has a short tag, such as `O26`, by which the code, the commit 
   - 10,867,277 statements, and 100 queries from its 20 templates: linear (L1 to L5), star (S1 to S7), snowflake (F1 to F5) and complex (C1 to C3).
   - Each engine runs alone on the machine and answers over HTTP; the whole result is read.
   - `QueryProfile` runs one of its queries in-process and shows where the time goes.
-- **BSBM v0.2** (`tripatha.loader/compare-bsbm.sh`, `CompareBench`): the Berlin SPARQL Benchmark at `-pc 28500` (10,102,032 statements), adding numeric/date range `FILTER`s, deep `OPTIONAL` chains, `UNION`, `ORDER BY`/`LIMIT`, `CONSTRUCT`, and heavy `GROUP BY` BI analytics against QLever v0.7.0 and Oxigraph 0.5.14 ([Phase 8.21](PERFORMANCE-REVIEW.md#phase-821-bsbm-10m-explore--bi-comparison-and-stale-union-filter-scope-cleanup)).
+- **BSBM v0.2** (`tripatha.loader/compare-bsbm.sh`, `CompareBench`): the Berlin SPARQL Benchmark at `-pc 28500` (10,102,032 statements), adding numeric/date range `FILTER`s, deep `OPTIONAL` chains, `UNION`, `ORDER BY`/`LIMIT`, `CONSTRUCT`, and heavy `GROUP BY` BI analytics against QLever v0.7.0 and Oxigraph 0.5.14 ([Phase 8.21](PERFORMANCE-REVIEW.md#phase-821-bsbm-10m-explore--bi-comparison-and-stale-union-filter-scope-cleanup), [Phase 8.22](PERFORMANCE-REVIEW.md#phase-822-bsbm-bi-hotspots-o44-multi-client-concurrency-rdf-12-benchmark-and-live-hbase-spark-build)). Multi-client HTTP concurrency (`1 / 8 / 32` clients) and peak RSS are measured with `tripatha.loader/compare-concurrent.sh` (`ConcurrentCompareBench`).
+- **RDF 1.2 / SPARQL 1.2** (`tripatha.loader/compare-rdf12.sh`, `Rdf12Gen` + `CompareBench`): 3,900,000 statements (`150,000` entities, `900,000` reified `<<( s p o )>>` triple terms + directional language strings `@ar--rtl`/`@en--ltr`, 8 templates × 5 instances) comparing Tripatha and Oxigraph 0.5.14 ([Phase 8.22](PERFORMANCE-REVIEW.md#phase-822-bsbm-bi-hotspots-o44-multi-client-concurrency-rdf-12-benchmark-and-live-hbase-spark-build)).
 - **The user's cluster:** four arm64 nodes (8 cores and 32 GB each) on 1 GbE, Accumulo 2.1.6 with its files on CephFS, holding a 500M-triple store built with the Spark build (20.6.6). It holds 1B triples at most, so 10^10 and 10^12 are reached by extrapolation (20.8).
 
 **Where Tripatha stands on WatDiv** (the README's [Benchmarks](README.md#benchmarks), on one machine, 2026-11-21, commit `c1e1968`). p50, geometric means:
@@ -2657,6 +2661,27 @@ With `query.join.mergeratio=35` (Accumulo's default `lookupCost`) on 10M RocksDB
 
 **Verified:** `TextAnalyzerTest` (exhaustive `U+0000..U+2FFF` script guard + ASCII/Unicode parity), `TextQueryTest`, `IndexKeysTest`, `IndexSearcherTest`, `PreparedGeoFunctionTest` (exact parity with stock RDF4J across relations, argument orders, dateline, invalid WKT), and `TextPlanningIT`, `TextSearchIT`, `GeoSearchIT` across RocksDB, Accumulo, and HBase.
 
+#### 20.3.12 `EXISTS` subqueries, real `rdf:type` cardinality, and runtime-bound triple terms (O44)
+
+**The problem.** Three planner and execution gaps surfaced on BSBM v0.2 and the RDF 1.2 provenance benchmark:
+1. **Stale `Filter` scope flags inside `UNION` arms (`LeftDeepJoinOptimizer.ScopeCleaner`):** RDF4J's `FilterOptimizer` leaves `variableScopeChange=true` on pushed filters inside `UNION` branches, blocking `LeftDeepJoinOptimizer` and `SubjectMergeOptimizer` from batching or merging star joins underneath them (BSBM Explore `E04` read 44,307 cells in 27.4 ms).
+2. **`stats.pushEmptyRdfTypeDown` default and unanchored `EXISTS` subqueries:** forcing `?s rdf:type ?t` to `Double.MAX_VALUE` pushed a 37,500-row type lookup behind an unrelated 877,500-row review pattern in BSBM BI `B01`, causing a Cartesian explosion (`14.6 s` / `>30 s` timeout). Meanwhile, RDF4J's `QueryJoinOptimizer` optimizes `EXISTS` / `NOT EXISTS` subqueries in isolation without knowing which variables the outer `Filter` already binds, so BSBM BI `B07` scanned all `1,425,000` `bsbm:offer` rows for every product and timed out (`>30 s`).
+3. **Runtime-bound triple-term joins (`TripleTermRangeSource`):** `TripleTermRangeSource` previously narrowed `po`/`osp` only when the `TripleRef`'s inner subject was a compile-time constant. In a 2-hop provenance query (`?r1 rdf:reifies <<( :e0 :cites ?target )>> . ?r2 rdf:reifies <<( ?target ?p ?o )>>`), `?target` is a variable bound by hop 1, so hop 2 scanned all `900,000` `rdf:reifies` rows for every `?target` (`8,398.9 ms` on 3.9M triples).
+
+**How it works:**
+- **`LeftDeepJoinOptimizer.ScopeCleaner`:** resets redundant `variableScopeChange` flags on `Filter` nodes whose subtrees contain no sub-projection or scoping operator, restoring batched joins and merge joins inside `UNION` arms.
+- **Real `rdf:type` cardinality:** `conf.stats.rdftype.down` (`stats.pushEmptyRdfTypeDown`) defaults to `false`, so `?s rdf:type ?t` uses its real `eval` predicate counter (still configurable to `true`).
+- **`ExistsJoinOptimizer`** (wired right after `QueryJoinOptimizer` in `RyaQueryOptimizerPipeline`): visits every `Exists` inside a `Filter`, collects the outer argument's assured binding names, wraps a synthetic `BindingSetAssignment` of those names in a `LeftJoin` with the `EXISTS` subquery, runs RDF4J's `QueryJoinOptimizer` so outer-bound patterns anchor the subquery first, and unwraps the reordered subquery back into `Exists`.
+- **Runtime-bound `TripleTermRangeSource` + cardinality estimate:** `TripleTermRangeSource` captures the sibling `TripleRef` even when its inner subject is a variable (`refFor`), builds the `02 esc(subject) 02 [esc(predicate) 02]` prefix per evaluation-time binding in `RyaEvaluationStrategy` (`prefixForValues`), and `RdfCloudTripleStoreEvaluationStatistics` estimates constant-subject triple-term patterns at `min(plain, max(10, cbrt(plain)))` so large stores anchor on the narrowed prefix scan.
+
+**Measured (RocksDB PGO native executable, single 12-core macOS host, exact row-count parity, [Phase 8.21](PERFORMANCE-REVIEW.md#phase-821-bsbm-10m-explore--bi-comparison-and-stale-union-filter-scope-cleanup), [Phase 8.22](PERFORMANCE-REVIEW.md#phase-822-bsbm-bi-hotspots-o44-multi-client-concurrency-rdf-12-benchmark-and-live-hbase-spark-build)):**
+- **BSBM Explore `E04` (10.1M):** `27.4 ms` (`44,307` cells) → **`0.9 ms`** (`35` cells, **30.4× faster**), lifting overall BSBM Explore to **`1.5 ms`** (#1 vs Oxigraph `1.6 ms` and QLever `13.4 ms`).
+- **BSBM BI `B01` (10.1M):** `14,612 ms / timeout (>30 s)` → **`1,309.5 / 2,900.0 / 2,809.8 ms`** (`2,201.6 ms` geo-mean).
+- **BSBM BI `B07` (10.1M):** `timeout (>30 s)` on all 3 instances → **`1,072.6 / 405.7 / 145.5 ms`** (`398.6 ms` geo-mean, up to **>200× faster**; Oxigraph timed out `>30 s` on all 3). Overall BI geo-mean (17/24 comparable) improved to **`919.6 ms`** (**`312 MB` RSS**), beating Oxigraph (`991.0 ms`, `478 MB` RSS).
+- **RDF 1.2 2-hop `R05` (3.9M, 900k reified claims):** `8,398.9 ms` → **`0.5 ms`** (**~16,800× faster**, and **33,176× faster** than Oxigraph 0.5.14's `15,002.9 ms`), bringing the 40-query RDF 1.2 geo-mean to **`0.6 ms`** vs Oxigraph's `160.1 ms` (**271.7× faster**).
+
+**Verified:** `LeftDeepJoinOptimizerTest`, `ExistsJoinOptimizerTest`, `TripleTermIT#runtimeBoundTripleTermSubjectNarrowsSecondHopScan`, and full `tripatha.sail` unit + RocksDB IT suite (`103/103` unit, `186/186` ITs).
+
 ### 20.4 Stars: merged, then intersected in the servers
 
 The workload chosen as the target at 10^12 (on 2026-11-16) is "all entities matching X": entities of large classes selected by several properties and values, such as the people of one nationality who work for one company:
@@ -3024,7 +3049,7 @@ At 10^12 the gain is in the structure, not these ratios: one client thread makin
 - **The DAO's cells:** each task writes its statements through a DAO over a capturing, empty store with the real store's tables, which connects nowhere. So every cell is the one `load` writes, and the executors need no Accumulo access.
 - **Files fixed first:** the driver samples the input. Each table's file boundaries are its tablets' split rows, plus sample quantiles within each tablet, for files of about `--file-size`, and never more files per tablet than Accumulo compacts at.
 - **The shuffle only moves:** each task adds up its counters across write calls, the shuffle sends each cell to its file's partition, each reduce task sorts its partition in Accumulo's key order (20.6.8), and each file's writer adds up the cells of one key.
-- **The files** go to the store's shared file system (an Accumulo volume, or HBase's root FS such as HDFS/CephFS), and the driver imports them natively (`AccumuloBulkImport` load plans, or `HBaseBulkImport` via `BulkLoadHFiles`). On HBase (`--backend hbase`, coprocessor counter mode only), the driver captures each table's column-family settings and the visibility-label ordinals from `tripatha_labels` once (`HBaseHFiles`), so executors write tagged HFiles without connecting to HBase (`SparkBuildHBaseIT`). The write phase can run again and writes the same cells; once an import starts, nothing is written again.
+- **The files** go to the store's shared file system (an Accumulo volume, or HBase's root FS such as HDFS/CephFS), and the driver imports them natively (`AccumuloBulkImport` load plans, or `HBaseBulkImport` via `BulkLoadHFiles`). On HBase (`--backend hbase`, coprocessor counter mode only), the driver captures each table's column-family settings and the visibility-label ordinals from `tripatha_labels` once (`HBaseHFiles`), so executors write tagged HFiles without connecting to HBase (`SparkBuildHBaseIT`). In the shaded job jar, `NoOpHBaseMetricsFactory` replaces `hbase-hadoop2-compat`'s `MetricsRegionServerSourceFactory` service entry so Spark's child `MutableURLClassLoader` does not hit an `IllegalAccessError` when `DynamicMetricsRegistry` references Hadoop's package-private `MetricsInfoImpl` in the parent classloader (`NoOpHBaseMetricsFactoryTest`). The write phase can run again and writes the same cells; once an import starts, nothing is written again.
 - **Input:** the generator, or N-Triples and N-Quads files read by line in parallel. A blank node's label is prefixed with its file's identity, so every split of a file agrees on it, and bad lines are counted and left out up to a limit.
 
 **Two changes made it fast:**
@@ -3033,7 +3058,8 @@ At 10^12 the gain is in the structure, not these ratios: one client thread makin
 
 **Measured:**
 - **One machine, 10M:** 63.5 s against the loader's `build` 50.8 s (1.25 times), and WatDiv's 10.95M triples from N-Triples in 52.3 s.
-- **The user's cluster:** 500M triples as five parts of 100M, 499,864,147 statements, `verify` clean. 25 min 31 s per part with 20.6.7's settings, 35 min 37 s before.
+- **The user's cluster (Accumulo):** 500M triples as five parts of 100M, 499,864,147 statements, `verify` clean. 25 min 31 s per part with 20.6.7's settings, 35 min 37 s before.
+- **The user's cluster (HBase 2.6.6, 8 RS, 4 Spark 4.2.1 workers × 2 cores / 2.5 GiB, CephFS, 10M triples `hbspark_` with text, geo, entity indexes and `gz` HFiles, [Phase 8.22](PERFORMANCE-REVIEW.md#phase-822-bsbm-bi-hotspots-o44-multi-client-concurrency-rdf-12-benchmark-and-live-hbase-spark-build)):** `9,998,249` statements / `66,685,305` cells in `193` HFiles completed end-to-end in **`6m 04s`** (plan `7.9 s`, Stage 0 map `82.6 s`, Stage 1 sort+HFile write `79.8 s`, total write `2m 51s`, native `BulkLoadHFiles` import `3m 02s`) — **2.2× faster** than single-node `HBaseBulkImport` (`13m 20s`) and **4.4× faster** than 16-thread online load (`26m 38s`). Disk footprint across all 10 tables was **`1,428.6 MB` (`149.8 B/triple`)**; `verify --sample 1000` (`7,429` statements) passed with **0 missing, 0 unexpected, 0 counter mismatches**.
 
 #### 20.6.7 Spark beside a small cluster: CPU limits and held compactions (O29, O33)
 

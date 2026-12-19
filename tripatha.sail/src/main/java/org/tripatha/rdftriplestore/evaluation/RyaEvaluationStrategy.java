@@ -236,7 +236,7 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
         // An indexed pattern, or one read as a range of triple terms, object prefixes or values,
         // is a plain store lookup only once its subject or object is bound.
         if ((sp instanceof IndexedStatementPattern || sp instanceof ValueRangePattern
-                || TripleTermRangeSource.prefixFor(sp) != null || objectPrefix(sp) != null)
+                || TripleTermRangeSource.refFor(sp) != null || objectPrefix(sp) != null)
                 && !(boundByLeft(node, sp.getSubjectVar()) || boundByLeft(node, sp.getObjectVar()))) {
             return unbatched("range or index lookup lacks a driver binding");
         }
@@ -299,9 +299,23 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
             return new StatementPatternQueryEvaluationStep(node, context, new ValueRangeSource(source, ranged));
         }
         if (tripleSource instanceof StoreTripleSource<?> source) {
-            final String termPrefix = TripleTermRangeSource.prefixFor(node);
-            if (termPrefix != null) {
-                return new StatementPatternQueryEvaluationStep(node, context, new TripleTermRangeSource(source, termPrefix));
+            final TripleRef termRef = TripleTermRangeSource.refFor(node);
+            if (termRef != null) {
+                final String constantPrefix = TripleTermRangeSource.prefixFor(node);
+                if (constantPrefix != null) {
+                    return new StatementPatternQueryEvaluationStep(node, context, new TripleTermRangeSource(source, constantPrefix));
+                }
+                final QueryEvaluationStep plain = super.prepare(node, context);
+                return bindings -> {
+                    final Value subj = getVarValue(termRef.getSubjectVar(), bindings);
+                    if (subj instanceof Resource resource) {
+                        final Value pred = getVarValue(termRef.getPredicateVar(), bindings);
+                        final String prefix = TripleTermRangeSource.prefixForValues(resource, pred);
+                        return new StatementPatternQueryEvaluationStep(node, context,
+                                new TripleTermRangeSource(source, prefix)).evaluate(bindings);
+                    }
+                    return plain.evaluate(bindings);
+                };
             }
             final String objectPrefix = objectPrefix(node);
             if (objectPrefix != null) {

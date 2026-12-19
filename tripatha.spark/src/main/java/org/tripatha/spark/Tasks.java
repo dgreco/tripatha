@@ -449,6 +449,7 @@ final class Tasks {
         // The group holds a counter's keys until it decides, so each key is decoded into arrays of its own.
         final BulkBuild.CounterGroup<Tuple2<CellKey, Long>> group = spec.leftOut()
                 .group(kv -> open.get().counter(kv._1().row(), kv._1().family(), kv._1().qualifier(), kv._1().visibility(), kv._2()));
+        Throwable primary = null;
         try {
             // Sorted, so the cells of one key are next to each other: added up, or the newest put kept.
             byte[] k = null;
@@ -485,9 +486,20 @@ final class Tasks {
                 out.add(new FileWritten(table, w));
             }
             return out.iterator();
+        } catch (final Throwable t) {
+            primary = t;
+            throw t;
         } finally {
             if (file[0] != null) {
-                file[0].close();
+                try {
+                    file[0].close();
+                } catch (final Throwable closeEx) {
+                    if (primary != null) {
+                        primary.addSuppressed(closeEx);
+                    } else {
+                        throw closeEx;
+                    }
+                }
             }
         }
     }

@@ -22,6 +22,7 @@ import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TripleRef;
@@ -58,25 +59,45 @@ final class TripleTermRangeSource implements TripleSource {
      *         {@code null} if its object is not a triple term with a constant subject.
      */
     static String prefixFor(final StatementPattern pattern) {
+        final TripleRef ref = refFor(pattern);
+        if (ref == null || !(ref.getSubjectVar().getValue() instanceof Resource subject)) {
+            return null;
+        }
+        final RyaIRI predicate = ref.getPredicateVar().getValue() instanceof IRI iri
+                ? RdfToRyaConversions.convertIRI(iri) : null;
+        return TripleTermResolver.prefix(RdfToRyaConversions.convertResource(subject), predicate);
+    }
+
+    /**
+     * @return the {@link TripleRef} joined with {@code pattern} whose expression variable is
+     *         {@code pattern}'s unbound object variable, or {@code null} when none exists.
+     */
+    static TripleRef refFor(final StatementPattern pattern) {
         final Var object = pattern.getObjectVar();
         if (object == null || object.hasValue()) {
             return null;
         }
-        QueryModelNode root = pattern;
-        while (root.getParentNode() != null) {
-            root = root.getParentNode();
+        // Walk up enclosing plain Joins so we only match a TripleRef in the same conjunctive group.
+        QueryModelNode top = pattern;
+        while (top.getParentNode() instanceof Join) {
+            top = top.getParentNode();
         }
-        final String[] prefix = new String[1];
-        root.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+        final TripleRef[] found = new TripleRef[1];
+        top.visit(new AbstractQueryModelVisitor<RuntimeException>() {
             @Override
             public void meet(final TripleRef ref) {
-                if (object.getName().equals(ref.getExprVar().getName()) && ref.getSubjectVar().getValue() instanceof Resource subject) {
-                    final RyaIRI predicate = ref.getPredicateVar().getValue() instanceof IRI iri ? RdfToRyaConversions.convertIRI(iri) : null;
-                    prefix[0] = TripleTermResolver.prefix(RdfToRyaConversions.convertResource(subject), predicate);
+                if (found[0] == null && object.getName().equals(ref.getExprVar().getName())) {
+                    found[0] = ref;
                 }
             }
         });
-        return prefix[0];
+        return found[0];
+    }
+
+    /** Computes the stored triple-term prefix for a resolved subject (and optional predicate). */
+    static String prefixForValues(final Resource subject, final Value predicate) {
+        final RyaIRI pred = predicate instanceof IRI iri ? RdfToRyaConversions.convertIRI(iri) : null;
+        return TripleTermResolver.prefix(RdfToRyaConversions.convertResource(subject), pred);
     }
 
     @Override
