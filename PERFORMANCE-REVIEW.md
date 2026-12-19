@@ -1,5 +1,77 @@
 # Tripatha performance review
 
+## Phase 8.22 BSBM BI hotspots (O44), multi-client concurrency, RDF 1.2 benchmark, and live HBase Spark build
+
+**19 December 2026 · Client `1.1.2-SNAPSHOT` (Oracle GraalVM 25 PGO native executable, RocksDB) and 8-RS HBase 2.6.6 + 4-worker Spark 4.2.1 cluster (`hbspark_`, 10M triples)**
+
+**Four tracks landed for `v1.1.2`: (1) O44 planner fixes (`stats.pushEmptyRdfTypeDown=false` default + `ExistsJoinOptimizer`) eliminated BSBM BI `B01` and `B07` timeouts, lifting Tripatha ahead of Oxigraph overall on BSBM BI (`919.6` vs `991.0 ms`, `1.08×`) with the lowest RSS of all three engines (`312 MB`); (2) added `compare-concurrent.sh` (`ConcurrentCompareBench`) showing Tripatha sustaining `244.7 req/s` with `0` errors under 32 concurrent HTTP clients (`3.1×` QLever, while Oxigraph returned `240,942` HTTP 500s on macOS); (3) added `compare-rdf12.sh` (`Rdf12Gen`) and runtime-bound `TripleTermRangeSource` prefix narrowing (O44), cutting 2-hop provenance `R05` from `8,399 ms` to `0.5 ms` (**33,176× faster** than Oxigraph's `15.0 s`) and reaching **`0.6 ms` vs `160.1 ms` (271.7× faster)** across all 40 RDF 1.2 queries; and (4) validated distributed `tripatha.spark --backend hbase` on the live 8-RS HBase cluster (`6m 04s` for 10M triples, `149.8 B/triple`, `0` verification mismatches) while catching and fixing a Spark child-classloader `IllegalAccessError` in HBase HFile metrics (`NoOpHBaseMetricsFactory`).**
+
+### BSBM BI after O44 fixes (`compare-20261219-145813.md`, 1 warm-up + 3 timed runs, 30 s cap, 17/24 comparable)
+
+Changing `conf.stats.rdftype.down` (`stats.pushEmptyRdfTypeDown`) to `false` lets `?s rdf:type ?t` use its real `eval` predicate counter instead of `Double.MAX_VALUE` (eliminating the 877,500-row Cartesian product on `B01`), and `ExistsJoinOptimizer` propagates outer `Filter` assured bindings into `EXISTS`/`NOT EXISTS` subqueries via a `LeftJoin` wrapper around `QueryJoinOptimizer` (eliminating the `1.425M`-row `bsbm:offer` scan per product on `B07`). Re-measured on the rebuilt PGO native executable (`312 MB` post-run RSS vs QLever `414 MB`, Oxigraph `478 MB`):
+
+| Template | Comparable | Tripatha before (ms) | Tripatha after (ms) | QLever v0.7.0 (ms) | Oxigraph 0.5.14 (ms) | Oxigraph / Tripatha |
+|---|---:|---:|---:|---:|---:|---:|
+| `B01` (top product types by country reviews) | 3/3 (was 1/3) | 14,612 / timeout | **2,201.6** | **15.4** | 1,771.2 | 0.80× |
+| `B02` (products sharing most features) | 3/3 | 5,925.3 | **5,800.8** | **91.8** | 13,774.6 | **2.37×** |
+| `B03` (month-over-month review ratio) | 3/3 | 2,143.4 | **2,066.2** | **6.4** | 2,312.9 | **1.12×** |
+| `B04` (feature price-premium ratio, `NOT EXISTS`) | 2/3 | 581.3 | **503.2** | **220.2** | 621.6 | **1.24×** |
+| `B06` (reviewers >1.5× avg, 4-way `UNION`) | 3/3 | 14.9 | 15.4 | 13.5 | **7.7** | 0.50× |
+| `B07` (unreviewed products with offers, `NOT EXISTS`) | 2/3* | timeout (>30 s) | **398.6** (`145–1,073`) | **18.1** | timeout (>30 s) | **>30×** |
+| `B08` (vendor cheap/expensive offer ratio) | 3/3 | 1,852.4 | **2,424.0** | **354.2** | 3,019.2 | **1.25×** |
+| **Geo-mean p50 (17 comparable, all 3 engines)** | **17** | 901.8 (15/24) | **919.6** | **42.0 (0.05×)** | 991.0 (**1.08×**) | **1.08×** |
+
+- `B01-01/02/03` all completed cleanly (`1,309.5 / 2,900.0 / 2,809.8 ms`, with `B01-02` and `B01-03` beating Oxigraph's `2,917.5 / 2,816.0 ms`).
+- `*B07` is excluded from the 3-engine geo-mean because Oxigraph timed out (`>30 s`) on all 3 instances; Tripatha dropped from `>30 s` timeout to `1,072.6 / 405.7 / 145.5 ms` (`398.6 ms` geo-mean, up to >200× faster).
+
+### Multi-client HTTP concurrency & peak RSS (`compare-concurrent.sh`, 10.1M BSBM Explore)
+
+Measured with `ConcurrentCompareBench` (`tripatha.loader/target/compare/bsbm-28500/reports-concurrent/20261219-145914/`) over the 55 comparable BSBM Explore queries, 3 s warm-up + 12 s timed per concurrency level, one engine at a time (QLever configured with `-j 32 -c 0B -k 0`):
+
+| Clients | Engine | Requests | Errors | Throughput (req/s) | p50 (ms) | p95 (ms) | p99 (ms) | Peak RSS (MB) |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| **1** | **Tripatha (RocksDB native, PGO)** | 1,211 | 0 | **100.9** | 1.0 | **69.3** | **73.4** | 1,679 |
+| 1 | Oxigraph 0.5.14 | 694 | 0 | 57.8 | **0.9** | 126.3 | 131.3 | 153 |
+| 1 | QLever v0.7.0 | 571 | 0 | 47.6 | 9.6 | 75.1 | 82.1 | **150** |
+| **8** | **Tripatha (RocksDB native, PGO)** | 3,243 | 0 | 270.3 | **1.5** | 213.9 | 240.6 | 2,036 |
+| 8 | Oxigraph 0.5.14 | 3,434 | 0 | **286.2** | **1.5** | **206.1** | **215.9** | 636 |
+| 8 | QLever v0.7.0 | 1,235 | 0 | 102.9 | 31.1 | 419.4 | 458.0 | **473** |
+| **32** | **Tripatha (RocksDB native, PGO)** | 2,936 | **0** | **244.7** | **19.5** | **759.7** | **1,007.5** | **1,807** |
+| 32 | QLever v0.7.0 | 940 | **0** | 78.3 | 126.8 | 2,090.1 | 2,269.8 | 2,073 |
+| 32 | Oxigraph 0.5.14 | 1,024 | **240,942** | 85.3* | 3.5* | 317.1* | 688.9* | 759 |
+
+- `*` Under 32 concurrent HTTP clients on macOS, `oxigraph serve-read-only` emitted `240,942` HTTP 500 responses (`Internal server error: Resource temporarily unavailable (os error 35)`). Tripatha sustained **244.7 req/s with 0 errors** (**3.12×** QLever's `78.3 req/s` with lower peak RSS: `1,807` vs `2,073 MB`).
+
+### RDF 1.2 / SPARQL 1.2 provenance benchmark (`compare-rdf12.sh`, 3.9M triples, 40/40 parity)
+
+Generated with `Rdf12Gen` (`150,000` entities, `3,900,000` statements, `900,000` reified `<<( s p o )>>` claims, directional language strings `@ar--rtl` / `@en--ltr`, 8 templates × 5 instances; raw report `tripatha.loader/target/compare/rdf12-150000/reports/compare-20261219-160944.md`). Added runtime-bound triple-term prefix narrowing in `TripleTermRangeSource` (`refFor`, `prefixForValues`) + `RyaEvaluationStrategy` and subject-anchored triple-term cardinality estimation (`min(plain, max(10, cbrt(plain)))`) in `RdfCloudTripleStoreEvaluationStatistics`, verified by `TripleTermIT#runtimeBoundTripleTermSubjectNarrowsSecondHopScan`. QLever v0.7.0 does not support RDF 1.2 triple terms.
+
+- **Load & footprint:** Tripatha loaded in `27 s` (**`0.32 GB` on disk**, `1,608 MB` RSS); Oxigraph 0.5.14 loaded in `6 s` (`0.59 GB` on disk, `124 MB` RSS).
+
+| Template | Queries | Rows/q | Tripatha (ms) | Oxigraph 0.5.14 (ms) | Oxigraph / Tripatha |
+|---|---:|---:|---:|---:|---:|
+| `R01` (claims reifying `<<( :e ?p ?o )>>` + confidence) | 5 | 6 | **0.6** | 2,454.8 | **4,371×** |
+| `R02` (claims reifying `<<( :e :cites ?o )>>` + source) | 5 | 5 | **0.5** | 2,457.9 | **4,766×** |
+| `R03` (constant `<<( :e :cites :t )>>` point lookup) | 5 | 1 | 0.5 | **0.3** | 0.75× |
+| `R04` (provenance source → triple-term unpack, `LIMIT 100`) | 5 | 100 | 1.6 | **1.5** | 0.93× |
+| `R05` (2-hop `<<( :e :cites ?t )>>` → `<<( ?t ?p ?o )>>`; was `8,399 ms`) | 5 | 5 | **0.5** | 15,002.9 | **33,176×** |
+| `R06` (filtered `<<( :e :cites ?o )>>` + `?conf >= 0.8`) | 5 | 1–3 | **0.4** | 2,507.7 | **6,160×** |
+| `R07` (directional language string `LANGDIR(?title) = "rtl"`) | 5 | 0–300 | **1.1** | 1.4 | **1.24×** |
+| `R08` (`COUNT(*)` + `AVG(?conf)` over `<<( :e ?p ?o )>>`) | 5 | 1 | **0.3** | 2,634.2 | **8,052×** |
+| **Geo-mean p50 (40/40 exact parity)** | **40** | | **0.6** | **160.1** | **271.7×** |
+
+### Live 8-RS HBase Spark 4.2.1 HFile bulk build (`hbspark_`, 10M triples)
+
+Deployed a 4-worker Spark 4.2.1 standalone cluster (1 worker/node, `2` cores & `2.5 GiB` executor heap each, running as `uid=1000` to match HBase's `stackable` CephFS owner) alongside the 8 HBase 2.6.6 RegionServers:
+
+- **Real-cluster classloader bug caught & fixed:** Under `spark-submit`, Spark loads `tripatha.spark-job.jar` in a child `MutableURLClassLoader` while Hadoop's package-private `org.apache.hadoop.metrics2.lib.MetricsInfoImpl` lives in Spark's parent classloader. On the first HFile block write, `hbase-hadoop2-compat`'s `org.apache.hadoop.metrics2.lib.DynamicMetricsRegistry` threw `IllegalAccessError`, and `Tasks.write`'s `finally { file[0].close(); }` re-entered `MetricsIO.getInstance()`, masking it with `MetricsException: Metrics source RegionServer,sub=IO already exists!`. Fixed by registering `NoOpHBaseMetricsFactory` via `IncludeResourceTransformer` only in the shaded job jar (`tripatha.spark/pom.xml`, `NoOpHBaseMetricsFactoryTest`) and preserving primary exceptions via `addSuppressed` in `Tasks.write`.
+- **End-to-end 10M build (`hbspark_`, `9,998,249` statements + text, geo, entity indexes + `gz` HFiles):**
+  - `prepare` (atomic pre-splits + `gz` compression + `1,834` reference statements): `190 s`.
+  - **Spark Write phase:** **`2m 51s`** (plan `7.9 s`, Stage 0 map `82.6 s` across 32 tasks, Stage 1 sort + HFile write `79.8 s` across 194 partitions → `193` HFiles, `66,685,305` cells).
+  - **HBase Import phase (`BulkLoadHFiles`):** **`3m 02s`** (`193` HFiles natively bulk-loaded across 8 RS).
+  - **Total Spark HBase build:** **`6m 04s` (`364 s`)** — **2.2× faster** than single-node `HBaseBulkImport` (`13m 20s`) and **4.4× faster** than 16-thread online load (`26m 38s`).
+- **Verification & disk footprint:** `LoaderMain verify --sample 1000` (`7,429` visible statements) passed with **0 missing, 0 unexpected, 0 counter mismatches**. Total disk across all 10 tables was **`1,428.6 MB` (`149.8 B/triple`)**: `spo` `279 MB`, `po` `216 MB`, `osp` `231 MB`, `entity` `231 MB`, `text` `425 MB`, `eval` `34 MB`, `geo` `8.7 MB`, `textcount` `6.2 MB`, `graphs` `6 KB`, `ns` `1 KB`. All `hbspark_*` tables, CephFS scratch directories, and Spark pods were dropped afterward, leaving only `tripatha_labels`.
+
 ## Phase 8.21 BSBM 10M Explore + BI comparison and stale `UNION` `Filter` scope cleanup
 
 **19 December 2026 · Client `1.1.2-SNAPSHOT` / `1.2.0-SNAPSHOT` (Oracle GraalVM 25 PGO native executable, RocksDB) · BSBM v0.2 (`-pc 28500`, `10,102,032` statements, seed `808080`) vs QLever v0.7.0 and Oxigraph 0.5.14**
