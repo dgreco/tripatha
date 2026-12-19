@@ -27,6 +27,7 @@ import java.util.Set;
 import org.tripatha.rdftriplestore.RdfCloudTripleStoreConnection.StoreTripleSource;
 import org.tripatha.rdftriplestore.evaluation.index.IndexTripleSource;
 import org.tripatha.rdftriplestore.evaluation.index.IndexedStatementPattern;
+import org.tripatha.rdftriplestore.evaluation.index.PreparedGeoFunction;
 import org.tripatha.rdftriplestore.inference.InferenceEngine;
 import org.tripatha.rdftriplestore.inference.InferenceEngineException;
 import org.tripatha.rdftriplestore.utils.FixedStatementPattern;
@@ -43,6 +44,7 @@ import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.BinaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.Filter;
+import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
@@ -351,6 +353,15 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
     protected QueryEvaluationStep prepare(final TripleRef node, final QueryEvaluationContext context) {
         return tripleSource instanceof StoreTripleSource<?> source ? new TripleRefStep(node, source, context)
                 : super.prepare(node, context);
+    }
+
+    /** Constant-shape GeoSPARQL relations reuse one prepared JTS geometry per query (O43). */
+    @Override
+    public QueryValueEvaluationStep prepare(final FunctionCall node, final QueryEvaluationContext context)
+            throws QueryEvaluationException {
+        final QueryValueEvaluationStep geo = PreparedGeoFunction.prepare(node, tripleSource.getValueFactory(),
+                arg -> precompile(arg, context));
+        return geo != null ? geo : super.prepare(node, context);
     }
 
     /**

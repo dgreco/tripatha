@@ -72,12 +72,18 @@ public sealed interface TextQuery {
 
     /** Whether {@code text} satisfies the query. */
     default boolean matches(final String text) {
+        final Boolean fast = Matcher.matchesAsciiFast(this, text);
+        if (fast != null) {
+            return fast;
+        }
         return matches(TextAnalyzer.tokens(text));
     }
 
     /** Whether a text with these words (from {@link TextAnalyzer#tokens}) satisfies the query. */
     default boolean matches(final List<String> tokens) {
-        return Matcher.matches(this, tokens, new HashSet<>(tokens));
+        final Set<String> words = HashSet.newHashSet(tokens.size());
+        words.addAll(tokens);
+        return Matcher.matches(this, tokens, words);
     }
 
     /** Evaluates a query against one text. */
@@ -85,13 +91,189 @@ public sealed interface TextQuery {
         private Matcher() {
         }
 
+        /**
+         * Allocation-free ASCII fast path for single {@link Term} and flat {@link And}/{@link Or}
+         * of {@link Term}s (ARCH.md 20.3.11, O43). Returns {@code null} when {@code text} contains
+         * any non-ASCII character or the query contains phrases, prefixes, negations or nesting.
+         */
+        static Boolean matchesAsciiFast(final TextQuery q, final String text) {
+            if (q instanceof Term t) {
+                return containsAsciiTerm(text, t.word());
+            }
+            if (q instanceof And a) {
+                final List<TextQuery> ops = a.operands();
+                if (ops.size() > 64) {
+                    return null;
+                }
+                final String[] words = new String[ops.size()];
+                for (int i = 0; i < ops.size(); i++) {
+                    if (!(ops.get(i) instanceof Term t)) {
+                        return null;
+                    }
+                    words[i] = t.word();
+                }
+                return containsAllAsciiTerms(text, words);
+            }
+            if (q instanceof Or o) {
+                final List<TextQuery> ops = o.operands();
+                final String[] words = new String[ops.size()];
+                for (int i = 0; i < ops.size(); i++) {
+                    if (!(ops.get(i) instanceof Term t)) {
+                        return null;
+                    }
+                    words[i] = t.word();
+                }
+                return containsAnyAsciiTerm(text, words);
+            }
+            return null;
+        }
+
+        private static Boolean containsAsciiTerm(final String text, final String word) {
+            final int len = text.length();
+            final int wlen = word.length();
+            boolean found = false;
+            int start = -1;
+            for (int i = 0; i < len; i++) {
+                final char c = text.charAt(i);
+                if (c >= 0x80) {
+                    return null;
+                }
+                if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z')) {
+                    if (start < 0) {
+                        start = i;
+                    }
+                } else if (start >= 0) {
+                    if (!found && Math.min(i - start, TextAnalyzer.MAX_TERM) == wlen && equalsAsciiLower(text, start, word)) {
+                        found = true;
+                    }
+                    start = -1;
+                }
+            }
+            if (!found && start >= 0 && Math.min(len - start, TextAnalyzer.MAX_TERM) == wlen
+                    && equalsAsciiLower(text, start, word)) {
+                found = true;
+            }
+            return found;
+        }
+
+        private static Boolean containsAllAsciiTerms(final String text, final String[] words) {
+            final int len = text.length();
+            final long allMask = words.length == 64 ? -1L : (1L << words.length) - 1L;
+            long seen = 0L;
+            int start = -1;
+            for (int i = 0; i < len; i++) {
+                final char c = text.charAt(i);
+                if (c >= 0x80) {
+                    return null;
+                }
+                if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z')) {
+                    if (start < 0) {
+                        start = i;
+                    }
+                } else if (start >= 0) {
+                    if (seen != allMask) {
+                        final int tlen = Math.min(i - start, TextAnalyzer.MAX_TERM);
+                        for (int k = 0; k < words.length; k++) {
+                            if ((seen & (1L << k)) == 0 && words[k].length() == tlen
+                                    && equalsAsciiLower(text, start, words[k])) {
+                                seen |= 1L << k;
+                            }
+                        }
+                    }
+                    start = -1;
+                }
+            }
+            if (seen != allMask && start >= 0) {
+                final int tlen = Math.min(len - start, TextAnalyzer.MAX_TERM);
+                for (int k = 0; k < words.length; k++) {
+                    if ((seen & (1L << k)) == 0 && words[k].length() == tlen
+                            && equalsAsciiLower(text, start, words[k])) {
+                        seen |= 1L << k;
+                    }
+                }
+            }
+            return seen == allMask;
+        }
+
+        private static Boolean containsAnyAsciiTerm(final String text, final String[] words) {
+            final int len = text.length();
+            boolean found = false;
+            int start = -1;
+            for (int i = 0; i < len; i++) {
+                final char c = text.charAt(i);
+                if (c >= 0x80) {
+                    return null;
+                }
+                if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z')) {
+                    if (start < 0) {
+                        start = i;
+                    }
+                } else if (start >= 0) {
+                    if (!found) {
+                        final int tlen = Math.min(i - start, TextAnalyzer.MAX_TERM);
+                        for (final String w : words) {
+                            if (w.length() == tlen && equalsAsciiLower(text, start, w)) {
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                    start = -1;
+                }
+            }
+            if (!found && start >= 0) {
+                final int tlen = Math.min(len - start, TextAnalyzer.MAX_TERM);
+                for (final String w : words) {
+                    if (w.length() == tlen && equalsAsciiLower(text, start, w)) {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            return found;
+        }
+
+        private static boolean equalsAsciiLower(final String text, final int start, final String lowerWord) {
+            for (int j = 0; j < lowerWord.length(); j++) {
+                char c = text.charAt(start + j);
+                if (c >= 'A' && c <= 'Z') {
+                    c = (char) (c + 32);
+                }
+                if (c != lowerWord.charAt(j)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
         static boolean matches(final TextQuery q, final List<String> tokens, final Set<String> words) {
             return switch (q) {
                 case Term t -> words.contains(t.word());
-                case Prefix p -> words.stream().anyMatch(w -> w.startsWith(p.prefix()));
+                case Prefix p -> {
+                    for (final String w : words) {
+                        if (w.startsWith(p.prefix())) {
+                            yield true;
+                        }
+                    }
+                    yield false;
+                }
                 case Phrase ph -> containsSequence(tokens, ph.words());
-                case And a -> a.operands().stream().allMatch(o -> matches(o, tokens, words));
-                case Or o -> o.operands().stream().anyMatch(x -> matches(x, tokens, words));
+                case And a -> {
+                    for (final TextQuery o : a.operands()) {
+                        if (!matches(o, tokens, words)) {
+                            yield false;
+                        }
+                    }
+                    yield true;
+                }
+                case Or o -> {
+                    for (final TextQuery x : o.operands()) {
+                        if (matches(x, tokens, words)) {
+                            yield true;
+                        }
+                    }
+                    yield false;
+                }
                 case Not n -> !matches(n.operand(), tokens, words);
             };
         }

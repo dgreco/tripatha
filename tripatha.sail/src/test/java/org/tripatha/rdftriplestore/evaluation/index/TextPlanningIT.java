@@ -73,12 +73,32 @@ public class TextPlanningIT extends IndexITBase {
 
     @Test
     public void theRarerOfTwoCommonWordsDrives() throws Exception {
+        // With merge disabled, the rarer word drives and the common word is probed (O6).
+        final StoreRdfConfiguration probeConf = indexedConf();
+        probeConf.setJoinMergeRatio(0);
+        final SailRepository probeRepo = open(probeConf, false);
+        final List<String> probeStreamed = new ArrayList<>();
+        final Map<Map<String, Value>, Integer> probeRows = traced(probeRepo, probeStreamed);
+        assertEquals(RARE, probeRows.size());
+        assertTrue(probeStreamed.stream().anyMatch(r -> r.contains("the word 'rare'")), probeStreamed.toString());
+        assertFalse(probeStreamed.stream().anyMatch(r -> r.contains("the word 'common'")), probeStreamed.toString());
+
+        // With default merge ratio (COMMON / RARE = 2.5 <= lookupCost), both words merge in sorted order
+        // with zero point probes (O43) and return the exact same rows.
         final SailRepository repo = open(indexedConf(), false);
-        final List<String> streamed = new ArrayList<>();
-        final Map<Map<String, Value>, Integer> rows = traced(repo, streamed);
-        assertEquals(RARE, rows.size());
-        assertTrue(streamed.stream().anyMatch(r -> r.contains("the word 'rare'")), streamed.toString());
-        assertFalse(streamed.stream().anyMatch(r -> r.contains("the word 'common'")), streamed.toString());
+        final List<String> allReasons = Collections.synchronizedList(new ArrayList<>());
+        final Map<Map<String, Value>, Integer> rows;
+        try (StoreTrace.Scope scope = StoreTrace.start(event -> {
+            if (event instanceof TraceEvent.ScanStart scan && scan.reason() != null) {
+                allReasons.add(scan.reason());
+            }
+        })) {
+            rows = run(repo, QUERY, true, null);
+        }
+        assertEquals(probeRows, rows);
+        assertTrue(allReasons.stream().anyMatch(r -> r.contains("text index: stream the word 'rare'")), allReasons.toString());
+        assertTrue(allReasons.stream().anyMatch(r -> r.contains("text index: stream the word 'common'")), allReasons.toString());
+        assertFalse(allReasons.stream().anyMatch(r -> r.contains("text index: check ")), allReasons.toString());
         assertEquals(rows, assertAgrees(repo, QUERY, true, null), "the same rows without the index");
 
         final IndexVerifier.Report counts = IndexVerifier.verifyTextCounts(getStore(), indexedConf());
