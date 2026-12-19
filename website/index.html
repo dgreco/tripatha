@@ -584,8 +584,8 @@ footer a:hover { color: var(--fg); }
         </div>
         <div class="points">
           <div class="point"><span class="dot" style="background: var(--ember)"></span><div><h3>Start on one machine</h3><p>The standalone build is the endpoint and RocksDB in one native executable. It starts in well under a second, needs no JVM and no cluster, and serves the query page with it.</p></div></div>
-          <div class="point"><span class="dot" style="background: var(--fg)"></span><div><h3>Grow onto a cluster</h3><p>The same SPARQL, labels and plans on Accumulo or HBase. A bulk build writes each backend's native files and imports them, so a load at scale skips the write path.</p></div></div>
-          <div class="point"><span class="dot" style="background: var(--indigo)"></span><div><h3>Planned for 10¹²</h3><p>Pre-split tables, server-side intersections and counts, index rebuilds as batch jobs, and planning that reads its statistics in one round trip. The path to a trillion is mapped in the open, item by item.</p></div></div>
+          <div class="point"><span class="dot" style="background: var(--fg)"></span><div><h3>Grow onto a cluster</h3><p>The same SPARQL, labels and plans on Accumulo or HBase (2.6 &amp; 3.0). Spark 4.2 writes native RFiles and HFiles directly to shared storage, skipping the write path. See the <a href="https://github.com/dgreco/tripatha/blob/main/ARCH.md#51-from-sail-to-storage-backends-uml-class-diagram">Sail-to-backends UML map</a> and <a href="https://github.com/dgreco/tripatha/blob/main/ARCH.md#77-physical-layout-per-storage-backend-accumulo-hbase-rocksdb">physical byte layouts</a>.</p></div></div>
+          <div class="point"><span class="dot" style="background: var(--indigo)"></span><div><h3>Planned for 10¹²</h3><p>Pre-split tables, server-side intersections and counts (Accumulo iterators and HBase 3.0 coprocessor endpoints), index rebuilds as batch jobs, and single-round-trip statistics planning. The path to a trillion is mapped in the open, item by item.</p></div></div>
         </div>
       </div>
     </div>
@@ -613,20 +613,19 @@ footer a:hover { color: var(--fg); }
       <div class="section-head">
         <p class="eyebrow">Get started</p>
         <h2 id="start-title">Running in minutes.</h2>
-        <p>Docker brings up the endpoint and its query page. From source you need Java 25 and Maven; the native executable needs GraalVM to build and nothing to run.</p>
+        <p>Pull the pre-built RocksDB container image from GitHub Container Registry, download a native executable (<code>linux-x64</code> / <code>macos-arm64</code>) or JARs from <a href="https://github.com/dgreco/tripatha/releases/latest">GitHub Releases</a>, or build from source with Java 25 and Maven.</p>
       </div>
       <div class="start">
         <div class="code-card">
-          <header><span>With Docker, on RocksDB</span><button class="copy" type="button" data-copy="run-docker">Copy</button></header>
-<pre id="run-docker"><span class="c"># the endpoint and its query page, data kept in a volume</span>
-git clone https://github.com/dgreco/tripatha.git
-cd tripatha
-<span class="k">TRIPATHA_BACKEND</span>=rocksdb docker compose up --build
+          <header><span>With Docker (pre-built image, RocksDB)</span><button class="copy" type="button" data-copy="run-docker">Copy</button></header>
+<pre id="run-docker"><span class="c"># the endpoint and query page, data persisted in a volume</span>
+docker run --rm -p 8080:8080 -v tripatha-data:/data \
+  ghcr.io/dgreco/tripatha:latest
 <span class="c"># then open http://localhost:8080/</span></pre>
         </div>
         <div class="code-card">
-          <header><span>From source, as a native executable</span><button class="copy" type="button" data-copy="run-native">Copy</button></header>
-<pre id="run-native"><span class="c"># needs GraalVM 25 with native-image to build</span>
+          <header><span>Native executable (release download or source)</span><button class="copy" type="button" data-copy="run-native">Copy</button></header>
+<pre id="run-native"><span class="c"># download from Releases, or build with GraalVM 25 native-image:</span>
 mvn -Pnative -pl tripatha.standalone -am package -DskipTests -DskipITs
 tripatha.standalone/target/tripatha -Xms4g -Xmx4g \
   <span class="v">--tripatha.backend</span>=rocksdb <span class="v">--tripatha.rocksdb.path</span>=/var/lib/tripatha</pre>
@@ -648,6 +647,7 @@ tripatha.standalone/target/tripatha -Xms4g -Xmx4g \
       <p class="lede" style="max-width: 60ch">The architecture is documented with diagrams, every optimization is tracked with its measurements, and the benchmarks run on your own machine with one script.</p>
       <div class="cta">
         <a class="btn primary" href="https://github.com/dgreco/tripatha">Tripatha on GitHub</a>
+        <a class="btn" href="https://github.com/dgreco/tripatha/releases/latest">Releases</a>
         <a class="btn" href="https://github.com/dgreco/tripatha/blob/main/ARCH.md">Architecture</a>
         <a class="btn" href="https://github.com/dgreco/tripatha/blob/main/ARCH.md#20-speed-and-scale-the-optimizations">The road to 10¹²</a>
       </div>
@@ -660,6 +660,7 @@ tripatha.standalone/target/tripatha -Xms4g -Xmx4g \
     <p>Apache License 2.0. Derived from Apache Rya; Tripatha is an independent project, not part of the Apache Software Foundation.</p>
     <nav aria-label="More">
       <a href="https://github.com/dgreco/tripatha">GitHub</a>
+      <a href="https://github.com/dgreco/tripatha/releases">Releases</a>
       <a href="https://tripatha.org/coverage/">Test coverage</a>
       <a href="https://github.com/dgreco/tripatha#benchmarks">Benchmarks</a>
       <button class="theme-toggle" type="button" id="theme">Theme: system</button>
