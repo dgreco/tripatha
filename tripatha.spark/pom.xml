@@ -179,11 +179,16 @@
                                         <exclude>META-INF/*.DSA</exclude>
                                         <exclude>META-INF/*.RSA</exclude>
                                         <exclude>META-INF/versions/*/module-info.class</exclude>
+                                        <exclude>META-INF/services/org.apache.hadoop.hbase.regionserver.MetricsRegionServerSourceFactory</exclude>
                                     </excludes>
                                 </filter>
                             </filters>
                             <transformers>
                                 <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.IncludeResourceTransformer">
+                                    <resource>META-INF/services/org.apache.hadoop.hbase.regionserver.MetricsRegionServerSourceFactory</resource>
+                                    <file>${project.basedir}/src/shade/META-INF/services/org.apache.hadoop.hbase.regionserver.MetricsRegionServerSourceFactory</file>
+                                </transformer>
                                 <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
                                     <mainClass>org.tripatha.spark.SparkBuild</mainClass>
                                 </transformer>

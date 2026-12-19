@@ -62,7 +62,7 @@ public class RdfCloudTripleStoreEvaluationStatistics<C extends RdfCloudTripleSto
 
     private final C conf;
     private RdfEvalStatsDAO<C> rdfEvalStatsDAO;
-    protected boolean pushEmptyRdfTypeDown = true;
+    protected boolean pushEmptyRdfTypeDown = false;
     protected boolean useCompositeCardinalities = true;
     private static final double TRIPLE_REF_CARDINALITY = 1_000_000_000d;
     /** The counters this query has read, by read: filled by {@link #prefetch}, and read first by every estimate. */
@@ -169,8 +169,18 @@ public class RdfCloudTripleStoreEvaluationStatistics<C extends RdfCloudTripleSto
 
 
         private double estimated(final StatementPattern sp, final double plain, final String source) {
-            final double result = sp instanceof ValueRangePattern ranged ? ranged.estimate(plain)
-                    : sp instanceof IndexedStatementPattern ? Math.max(1, plain * IndexedStatementPattern.SELECTIVITY) : plain;
+            final double result;
+            if (sp instanceof ValueRangePattern ranged) {
+                result = ranged.estimate(plain);
+            } else if (sp instanceof IndexedStatementPattern) {
+                result = Math.max(1, plain * IndexedStatementPattern.SELECTIVITY);
+            } else if (TripleTermRangeSource.prefixFor(sp) != null) {
+                // Narrowed to one constant subject (and optionally predicate) inside the triple term;
+                // never shrink below 10 so tiny predicates (e.g. 2 rows) still drive over small stores.
+                result = Math.min(plain, Math.max(10, Math.cbrt(plain)));
+            } else {
+                result = plain;
+            }
             if (StoreTrace.isActive()) {
                 PlannerTrace.estimate(sp, plain, result, source);
             }

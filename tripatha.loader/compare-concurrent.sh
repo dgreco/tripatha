@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+#
+# Copyright 2026 David Greco
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Multi-client HTTP concurrency + peak RSS comparison across Tripatha (RocksDB native), QLever,
+# and Oxigraph on the 10.1M-triple BSBM Explore mix (55 comparable SELECT/CONSTRUCT queries) at
+# 1, 8, and 32 concurrent clients.
+#
+#   tripatha.loader/compare-concurrent.sh [--clients 1,8,32] [--duration-sec 12] [--warmup-sec 3]
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$HERE/.." && pwd)"
+JAVA_BIN="${JAVA_HOME:+$JAVA_HOME/bin/}java"
+DIR="$HERE/target/compare/bsbm-28500"
+NATIVE="$ROOT/tripatha.standalone/target/tripatha"
+OXI="$HOME/.m2/repository/.cache/tripatha-compare/oxigraph_v0.5.14_aarch64_apple"
+QSERVER="$(command -v qlever-server)"
+BENCH_CP="$HERE/target/test-classes:$HERE/target/classes:$(cat "$HERE/target/bench.classpath")"
+
+clients="1,8,32"
+duration=12
+warmup=3
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --clients) clients="$2"; shift ;;
+    --duration-sec) duration="$2"; shift ;;
+    --warmup-sec) warmup="$2"; shift ;;
+    *) echo "unknown option $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+OUT="$DIR/reports-concurrent/$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$OUT" "$HERE/target/compare/logs"
+CLONE="$HERE/target/compare/tripatha-conc-store"
+pid=""
+cleanup() {
+  if [ -n "$pid" ]; then
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  fi
+  rm -rf "$CLONE"
+}
+trap cleanup EXIT
+
+wait_ready() {
+  local i
+  for i in $(seq 1 120); do
+    if curl -sf -o /dev/null -X POST -H 'Content-Type: application/sparql-query' -H 'Accept: text/tab-separated-values' \
+        --data-binary 'SELECT ?x WHERE { BIND(1 AS ?x) }' "$2"; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "$1 failed to start" >&2
+  exit 1
+}
+
+stop() {
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  pid=""
+}
+
+echo "=== Tripatha (RocksDB native, adaptive-lookups) ==="
+rm -rf "$CLONE"
+if [ "$(uname -s)" = Darwin ]; then cp -cR "$DIR/tripatha" "$CLONE"; else cp -R --reflink=auto "$DIR/tripatha" "$CLONE"; fi
+"$NATIVE" -Xmx6g -Xms6g --server.address=127.0.0.1 --server.port=7121 --logging.level.root=warn \
+  --tripatha.backend=rocksdb "--tripatha.rocksdb.path=$CLONE" --tripatha.table-prefix=bsbm_ \
+  --tripatha.entity-index=true --tripatha.sparql.query-timeout=30s > "$HERE/target/compare/logs/conc-tripatha.log" 2>&1 &
+pid=$!
+wait_ready tripatha "http://127.0.0.1:7121/sparql"
+"$JAVA_BIN" -cp "$BENCH_CP" org.tripatha.loader.bench.ConcurrentCompareBench \
+  --engine tripatha --endpoint "http://127.0.0.1:7121/sparql" --queries "$DIR/queries-explore" \
+  --exclude-prefix E09 --clients "$clients" --warmup-sec "$warmup" --duration-sec "$duration" \
+  --pid "$pid" --out "$OUT/tripatha.tsv"
+stop
+rm -rf "$CLONE"
+
+echo "=== QLever v0.7.0 (cache disabled: -c 0B -k 0 -j 32) ==="
+(cd "$DIR/qlever" && exec "$QSERVER" -i index -p 7122 -m 6G -s 30s -c 0B -k 0 -j 32) \
+  > "$HERE/target/compare/logs/conc-qlever.log" 2>&1 &
+pid=$!
+wait_ready qlever "http://127.0.0.1:7122/"
+"$JAVA_BIN" -cp "$BENCH_CP" org.tripatha.loader.bench.ConcurrentCompareBench \
+  --engine qlever --endpoint "http://127.0.0.1:7122/" --queries "$DIR/queries-explore" \
+  --exclude-prefix E09 --clients "$clients" --warmup-sec "$warmup" --duration-sec "$duration" \
+  --pid "$pid" --out "$OUT/qlever.tsv"
+stop
+
+echo "=== Oxigraph 0.5.14 ==="
+"$OXI" serve-read-only --location "$DIR/oxigraph/store" --bind 127.0.0.1:7123 --union-default-graph \
+  --timeout-s 30 > "$HERE/target/compare/logs/conc-oxigraph.log" 2>&1 &
+pid=$!
+wait_ready oxigraph "http://127.0.0.1:7123/query"
+"$JAVA_BIN" -cp "$BENCH_CP" org.tripatha.loader.bench.ConcurrentCompareBench \
+  --engine oxigraph --endpoint "http://127.0.0.1:7123/query" --queries "$DIR/queries-explore" \
+  --exclude-prefix E09 --clients "$clients" --warmup-sec "$warmup" --duration-sec "$duration" \
+  --pid "$pid" --out "$OUT/oxigraph.tsv"
+stop
+
+echo "Results saved in $OUT"
+cat "$OUT/tripatha.tsv"
+tail -n +2 "$OUT/qlever.tsv"
+tail -n +2 "$OUT/oxigraph.tsv"
