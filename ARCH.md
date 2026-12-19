@@ -633,7 +633,7 @@ All tables are named `<prefix><suffix>`. The default prefix is `tripatha_`.
 | `spo` | subject `00` predicate `00` object `01` type | graph IRI, empty for the default graph | qualifier, normally empty | statement's label | metadata, normally empty | patterns with a known subject |
 | `po` | predicate `00` object `00` subject `01` type | same | same | same | same | patterns with a known predicate |
 | `osp` | object `00` subject `00` predicate `01` type | same | same | same | same | patterns with a known object |
-| `eval` | one value, or two joined by `00` | which counter: `s`, `p`, `o`, `sp`, `po`, `so`; or `t`, a datatype marker | empty (all graphs) or a graph IRI; for `t`, the object's datatype IRI | statement's label | a count as decimal text, summed server side | cardinality statistics ([section 11](#11-statistics-and-join-ordering)); for `t`, the datatypes of a predicate's objects ([section 12.9](#129-comparisons-as-value-ranges)) |
+| `eval` | one value, or two joined by `00` | which counter: `s`, `p`, `o`, `sp`, `po`, `so`; `t` (datatype marker); or `h` (value histogram bucket, O36) | empty (all graphs) or a graph IRI; for `t`, the object's datatype IRI; for `h`, `datatype 01 bucket` | statement's label | a count, summed server side (encoding per backend in [section 7.7](#77-physical-layout-per-storage-backend-accumulo-hbase-rocksdb)) | cardinality statistics ([section 11](#11-statistics-and-join-ordering)), datatype markers ([section 12.9](#129-comparisons-as-value-ranges)), and value histograms ([section 20.3.10](#20310-value-range-histograms-o36)) |
 | `graphs` | graph IRI | `g` | empty | statement's label | empty | named-graph markers |
 | `ns` | a prefix, or `tripatha` | `namespace`, `version`, `datatypes` or `index` | empty, or the index id | none | namespace IRI, `1.1.0`, `1`, or index state | namespaces, storage version, whether the datatype markers are complete, index state |
 | `text` | word `00` predicate `00` subject `00` object hash | graph IRI | qualifier | statement's label | empty | full-text index (optional, [section 15](#15-text-and-geo-search)) |
@@ -731,6 +731,64 @@ For the same reason, Accumulo's own lexicoders must not replace mango's encoders
 - **Features refuse it:** graph sizes and merge joins.
 
 Stores on it keep working, and a DAO opening one logs a warning. Its setter and resolver are marked `@Deprecated`; leave it off for a new store.
+
+### 7.7 Physical layout per storage backend (Accumulo, HBase, RocksDB)
+
+Sections 7.1–7.5 define Tripatha's **logical cell model** (`table`, `row`, `family`, `qualifier`, `visibility`, `timestamp`, `value`) above the `Store` SPI (`tripatha.store`). Each backend maps that logical cell onto its native key-value engine so that unsigned byte sort order `(row, family, qualifier, visibility)`, visibility filtering, and server-side counter summation have the exact same semantics on all three backends:
+
+```mermaid
+flowchart TB
+    cell["Logical Tripatha Cell<br/>table, row, family (graph), qualifier, visibility, timestamp, value"]
+
+    cell --> acc["Accumulo (tripatha.accumulo)<br/>Native 5-part key in 1 table per logical table<br/>row | cf=family | cq=qualifier | cv=visibility | ts -> value<br/>Counters: decimal text + SummingCombiner<br/>Bulk files: RFile"]
+
+    cell --> hb["HBase (tripatha.hbase / HBaseCodec)<br/>1 HBase table per logical table, single CF 'c'<br/>row (empty -> 00, max 32,767 B) | cf='c' | cq=family 00 qual 00 vis | ts -> value<br/>Visibility: HBase CellVisibility tag (VisibilityController)<br/>Counters: 8-byte BE + CounterObserver (or Increment)<br/>Bulk files: HFile (tripatha.hbase.bulk)"]
+
+    cell --> rdb["RocksDB (tripatha.rocksdb / RocksCodec)<br/>1 column family per logical table in one local DB<br/>key = esc(row) 00 01 family 00 qual 00 vis (00 -> 00 FF)<br/>value = 8-byte BE ts + payload (last write wins)<br/>Counters: 8-byte LE + uint64add merge operator<br/>Bulk files: RocksDB SST"]
+```
+
+| Aspect | Accumulo (`tripatha.accumulo`) | HBase (`tripatha.hbase`) | RocksDB (`tripatha.rocksdb`) |
+|---|---|---|---|
+| **Table container** | One Accumulo table per logical table (`<prefix>spo`, …) | One HBase table per logical table, each with a single column family `c` | One RocksDB **column family** per logical table inside one database directory (`TableKind` stored in default CF) |
+| **Row bytes** | Logical row verbatim | Logical row verbatim; empty row encoded as single byte `00`; rows `> 32,767` bytes refused (`HBaseCodec.MAX_ROW_BYTES`) | Escaped row (`00` → `00 FF`) terminated by `00 01`, so native unsigned byte order matches Accumulo row-prefix order without a Java comparator (`RocksCodec`) |
+| **Column family & qualifier** | Native `ColumnFamily` and `ColumnQualifier` | Single HBase family `c`; HBase qualifier = `family 00 qualifier 00 visibility` (`00` forbidden in family/qualifier/visibility, preserving Accumulo sort order) | Appended directly to key after `00 01`: `family 00 qualifier 00 visibility` (`00` forbidden in family/qualifier/visibility) |
+| **Visibility labels** | Native `ColumnVisibility` part of the key; enforced by tablet servers | Stored **twice**: in the qualifier (so identical triples under two labels stay distinct cells and labels read back to clients) **and** as HBase `CellVisibility` tags enforced by `VisibilityController`. Empty auths map to reserved label `tripatha.none` (`HBaseLabels` + `tripatha_labels` canary) | Suffix of the key (`RocksCodec`); evaluated natively per key on every scan/count/intersection in `RocksScan`, `RocksCount`, and `RocksIntersection` via `VisibilityExpression` |
+| **Timestamp & versioning** | Native `long` timestamp (newest first); `VersioningIterator` keeps newest | Native HBase cell timestamp (`Long`); `VERSIONS = 1` on data tables (all versions kept until compaction on coprocessor counter tables) | 8-byte big-endian timestamp prefixed to the value (`value = ts_BE8 || payload`); single version per key (last write wins) |
+| **Counter tables (`eval`, `textcount`)** | Decimal UTF-8 string deltas summed by `SummingCombiner` on scan and compaction | **Coprocessor mode (default):** 8-byte big-endian `long` deltas stamped with atomic unique timestamps, summed on read/flush/compaction by `CounterObserver`. **Increment mode:** native HBase `Increment` (zero-value cells dropped; bulk counter import refused) | 8-byte little-endian `uint64` deltas merged natively by RocksDB's built-in `uint64add` merge operator (counter CFs refuse plain `PUT`s; non-counter CFs refuse deltas) |
+| **Object-type row suffix check (O20)** | Server-side `RegExFilter` (`ri`, priority 11, linear `[\s\S]*` + quoted suffix) | Server-side `RowFilter` with `RegexStringComparator` (same linear pattern) | Direct trailing byte comparison in `RocksScan` (no regex) |
+| **Batched lookups** | Native `BatchScanner` | `HBaseBatchScan`: exact rows via multi-`Get`; ranges split per region with parallel `MultiRowRangeFilter` scans | Parallel chunked `RocksScan` across `query.join.lookupthreads` |
+| **Server-side star intersection (O23) & range counts (O26)** | `EntityIntersectingIterator` and `RangeCountingIterator` (`tripatha.accumulo.iterators`) | Paged RPC coprocessor endpoints `IntersectionEndpoint` and `RangeCountEndpoint` (`tripatha.hbase.coprocessor`, invoking `preScannerOpen` for `VisibilityController`) | Native in-process leapfrog (`RocksIntersection`) and key-end counter (`RocksCount`) |
+| **Native bulk-load files (O3, O10, O28)** | RFiles (`AccumuloBulkImport`, `AccumuloRFiles`, `tripatha.spark`) | HFiles (`HBaseBulkImport`, `HBaseHFiles` in `tripatha.hbase.bulk`, `tripatha.spark --backend hbase`, reading label ordinals from `tripatha_labels` canaries) | SST files (`RocksBulkImport`, `SstFileWriter` + `ingestExternalFile`) |
+
+**Concrete byte layout for `ex:alice ex:age 42` (`spo`, graph `ex:g1`, visibility `A`, timestamp `T`):**
+
+```
+Logical cell:
+  row        = http://ex.org/alice 00 http://ex.org/age 00 800000012a 01 05
+  family     = http://ex.org/g1
+  qualifier  = (empty)
+  visibility = A
+  timestamp  = T
+  value      = (empty)
+
+Accumulo (table <prefix>spo):
+  Key   = (row, cf="http://ex.org/g1", cq="", cv="A", ts=T)
+  Value = ""
+
+HBase (table <prefix>spo):
+  Row   = http://ex.org/alice 00 http://ex.org/age 00 800000012a 01 05
+  CF    = c
+  CQ    = http://ex.org/g1 00 00 A
+  TS    = T
+  Tags  = CellVisibility("A")   [label ordinals enforced by VisibilityController]
+  Value = ""
+
+RocksDB (column family <prefix>spo):
+  Key   = http://ex.org/alice 00 FF http://ex.org/age 00 FF 800000012a 01 05 00 01 http://ex.org/g1 00 00 A
+  Value = <8-byte BE T>
+```
+
+For full HBase and RocksDB design rationale (split planning, coprocessor counter timestamps, visibility canaries, compaction holds, and bulk-import spike invariants), see [BACKENDS-STUDY.md](BACKENDS-STUDY.md) (§3–§4 for HBase and §10 for RocksDB).
 
 ---
 
