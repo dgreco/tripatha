@@ -2647,6 +2647,11 @@ These measurements show similar times across the refactor. The broad range read 
 
 With `query.join.mergeratio=35` (Accumulo's default `lookupCost`) on 10M RocksDB, `text-and` switches to sorted merge (`14,447 → 7,035` ranges, zero point probes), while at RocksDB's `lookupCost=8` the 20:1 ratio stays on parallel probing (`37.0` vs `91.2 ms`).
 
+**Measured (10M 8-RS HBase 2.6.6 cluster `hbo43_`, 2 warm-ups + 5 timed runs, [Phase 8.20](PERFORMANCE-REVIEW.md#phase-820-atomic-table-pre-splitting-on-hbaseaccumulo-accumulo-summingcombiner-creation-fix-and-broad-textgeo-search-optimizations-o43)):**
+- `geo` (13,432 rows): **`3,085.5 ms` (Phase 8.19) → `535.7 ms` (−82.6 %, 5.8× faster)**; query CPU **`232.4 → 15.3 ms` (15.2× less)**; JVM CPU `685.8 → 259.7 ms`. Even against the `single` variant (`1,291.4 ms`, already carrying `PreparedGeoFunction` + 16K sorted batches), parallel chunks + prefetch-ahead cut latency 2.4×.
+- `text-and` (7,028 rows): at HBase's `lookupCost=20`, sorted merge activates automatically (`14,447 → 7,035` ranges, zero point probes), cutting latency from `2,135.7 ms` (`single`, 3.2×) and `1,335.2 ms` (`probe4t` with `mergeratio=0`, **2.05× from sorted merge alone**) down to **`649.8–666.1 ms`** (`12.6–13.4 ms` query CPU).
+- `text` (78 rows): `82.8 ms` (Phase 8.19) → **`72.0 ms`** (−13 %).
+
 **Verified:** `TextAnalyzerTest` (exhaustive `U+0000..U+2FFF` script guard + ASCII/Unicode parity), `TextQueryTest`, `IndexKeysTest`, `IndexSearcherTest`, `PreparedGeoFunctionTest` (exact parity with stock RDF4J across relations, argument orders, dateline, invalid WKT), and `TextPlanningIT`, `TextSearchIT`, `GeoSearchIT` across RocksDB, Accumulo, and HBase.
 
 ### 20.4 Stars: merged, then intersected in the servers
