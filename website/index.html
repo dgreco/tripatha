@@ -5,9 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Tripatha</title>
 <meta name="claude:viewport-fit-sides" content="cover">
-<meta name="description" content="Tripatha is an RDF triple store for SPARQL 1.2 on Accumulo, HBase or an embedded RocksDB. Built toward a trillion triples on a cluster, and on one machine faster than Oxigraph and QLever on WatDiv.">
+<meta name="description" content="Tripatha is an RDF triple store for SPARQL 1.2 on Accumulo, HBase or an embedded RocksDB. Built toward a trillion triples on a cluster, and on one machine faster than Oxigraph and QLever on WatDiv and BSBM Explore.">
 <meta property="og:title" content="Tripatha: a triple store designed for a trillion triples">
-<meta property="og:description" content="SPARQL 1.2 on Accumulo, HBase or RocksDB. On one machine, 2.5 ms against Oxigraph's 4.0 and QLever's 8.7 over WatDiv's 100 queries.">
+<meta property="og:description" content="SPARQL 1.2 on Accumulo, HBase or RocksDB. On one machine, fastest overall on WatDiv (2.5 ms vs Oxigraph 4.0 and QLever 8.7) and BSBM Explore (1.5 ms vs Oxigraph 1.6 and QLever 13.4).">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://tripatha.org/">
 <meta name="theme-color" content="#0d0e1b">
@@ -281,7 +281,7 @@ footer a:hover { color: var(--fg); }
       <div class="hero-copy">
         <p class="eyebrow">RDF triple store · SPARQL 1.2 · Accumulo · HBase · RocksDB</p>
         <h1 id="hero-title">Designed for a <span class="ember">trillion</span> triples. <span class="soft">Fast on one machine anyway.</span></h1>
-        <p class="lede">Tripatha runs the same query engine on an Accumulo or HBase cluster, or on an embedded RocksDB. On a single machine it answers WatDiv faster than Oxigraph and QLever, engines built only for one machine.</p>
+        <p class="lede">Tripatha runs the same query engine on an Accumulo or HBase cluster, or on an embedded RocksDB. On a single machine it answers WatDiv and BSBM Explore faster than Oxigraph and QLever, engines built only for one machine.</p>
         <div class="cta">
           <a class="btn primary" href="https://github.com/dgreco/tripatha">Explore the code</a>
           <a class="btn" href="#benchmark">See the benchmark</a>
@@ -360,6 +360,68 @@ footer a:hover { color: var(--fg); }
         </div>
       </div>
       <p class="score-note" style="margin-top: 22px; max-width: 75ch">Measured on 2026-12-12 at commit <span style="font-family: var(--mono)">b400107</span>, one engine at a time on one machine (12 cores, macOS, NVMe): the median of 10 timed runs to the last byte of a TSV result over HTTP, with a warm cache. All three engines held the same statements, and every query returned the same rows on all three. QLever leads on L2, L5, S4, C2 and C3, and Oxigraph on S3, S6, F2, F3, F4 and F5. One benchmark on one machine is a guide, not a ranking. <a href="https://github.com/dgreco/tripatha#benchmarks">The full report, and how to run it yourself</a>.</p>
+    </div>
+  </section>
+
+  <section id="bsbm" aria-labelledby="bsbm-title">
+    <div class="wrap">
+      <div class="section-head">
+        <p class="eyebrow">BSBM v0.2 · 10,102,032 statements · Explore &amp; Business Intelligence</p>
+        <h2 id="bsbm-title">Beyond pure joins: range filters, OPTIONALs, UNIONs and BI.</h2>
+        <p>WatDiv tests pure BGP join shapes. The Berlin SPARQL Benchmark adds numeric and date range <code>FILTER</code>s, deep <code>OPTIONAL</code> chains, <code>UNION</code>, <code>ORDER BY</code>/<code>LIMIT</code>, <code>CONSTRUCT</code>, and heavy <code>GROUP BY</code> analytical queries over 10.1M e-commerce triples.</p>
+      </div>
+
+      <div class="race" id="race-bsbm">
+        <article class="race-card">
+          <div><h3>BSBM Explore · 55 queries</h3><p class="sub">11 comparable SELECT/CONSTRUCT templates × 5, geo-mean p50</p></div>
+          <div class="bars">
+            <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 11.2%"></div></div><span class="val">1.5 ms</span></div>
+            <div class="bar"><span class="who">Oxigraph</span><div class="track"><div class="fill o" style="--w: 11.9%"></div></div><span class="val">1.6 ms</span></div>
+            <div class="bar"><span class="who">QLever</span><div class="track"><div class="fill q" style="--w: 100%"></div></div><span class="val">13.4 ms</span></div>
+          </div>
+          <p class="verdict">Fastest overall, <em>9.0×</em> faster than QLever</p>
+        </article>
+        <article class="race-card">
+          <div><h3>Explore · range UNION (E04)</h3><p class="sub">two 3-pattern star merges + numeric range FILTER</p></div>
+          <div class="bars">
+            <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 6.0%"></div></div><span class="val">0.9 ms</span></div>
+            <div class="bar"><span class="who">Oxigraph</span><div class="track"><div class="fill o" style="--w: 7.9%"></div></div><span class="val">1.2 ms</span></div>
+            <div class="bar"><span class="who">QLever</span><div class="track"><div class="fill q" style="--w: 100%"></div></div><span class="val">15.1 ms</span></div>
+          </div>
+          <p class="verdict"><em>1.3×</em> vs Oxigraph, <em>16.1×</em> vs QLever</p>
+        </article>
+        <article class="race-card">
+          <div><h3>BSBM BI · 15 analytical queries</h3><p class="sub">heavy GROUP BY, subqueries, aggregations (30 s cap)</p></div>
+          <div class="bars">
+            <div class="bar"><span class="who">QLever</span><div class="track"><div class="fill q" style="--w: 5.2%"></div></div><span class="val">47.2 ms</span></div>
+            <div class="bar"><span class="who">Oxigraph</span><div class="track"><div class="fill o" style="--w: 95.4%"></div></div><span class="val">860.1 ms</span></div>
+            <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 100%"></div></div><span class="val">901.8 ms</span></div>
+          </div>
+          <p class="verdict">Lowest RSS (<em>334 MB</em>); QLever leads full-graph BI</p>
+        </article>
+      </div>
+      <div class="legend" aria-hidden="true">
+        <span><i style="background: var(--ember)"></i>Tripatha (native executable, RocksDB · 3.44 GB on disk)</span>
+        <span><i style="background: var(--indigo)"></i>Oxigraph 0.5.14 (1.75 GB on disk)</span>
+        <span><i style="background: var(--lilac)"></i>QLever 0.7.0 (0.39 GB on disk)</span>
+      </div>
+
+      <div class="templates">
+        <div class="grid-panel">
+          <div><h3 style="font-size: var(--step-1); font-weight: 600; letter-spacing: -0.01em">BSBM Explore &amp; BI templates</h3>
+            <p class="score-note">Fastest or tied on 5 of 11 comparable Explore templates (winning overall); on BI, QLever's columnar engine leads full-graph analytics while Tripatha beats Oxigraph on B02 (2.3×), B08 (1.6×), B03 and B04. Pick one.</p></div>
+          <div class="shape-row"><span class="label">Explore</span><div class="cells" data-bsbm="E"></div></div>
+          <div class="shape-row"><span class="label">BI</span><div class="cells" data-bsbm="B"></div></div>
+        </div>
+        <div class="detail" id="bsbm-detail" aria-live="polite">
+          <p class="eyebrow">BSBM Template</p>
+          <p class="tid" id="bd-id">E04</p>
+          <p class="what" id="bd-what">UNION of two range-filtered product stars, OFFSET 5 LIMIT 10</p>
+          <div class="bars" id="bd-bars"></div>
+          <p class="winner" id="bd-winner"></p>
+        </div>
+      </div>
+      <p class="score-note" style="margin-top: 22px; max-width: 78ch">Measured on 2026-12-19 with <span style="font-family: var(--mono)">tripatha.loader/compare-bsbm.sh</span> (-pc 28500, 10,102,032 statements, seed 808080, one engine at a time on the same 12-core macOS machine): 3 warm-up + 10 timed runs for Explore, 1 warm-up + 3 timed runs (30 s timeout) for BI. Explore omits E09 (<code>DESCRIBE</code>, where RDF4J returns symmetric CBD vs outgoing-only on QLever/Oxigraph; 0.5 / 2.6 / 0.3 ms). BI compares the 15 of 24 queries all three engines answered with identical rows (B07 timed out on Tripatha and Oxigraph while QLever finished in 17–19 ms; B04-03 timed out on all three; B05 differed on unbound <code>GROUP BY ?country</code> in RDF4J's hash join). BI post-run RSS: Tripatha 334 MB, QLever 414 MB, Oxigraph 478 MB. <a href="https://github.com/dgreco/tripatha/blob/main/PERFORMANCE-REVIEW.md">Full BSBM tables</a>.</p>
     </div>
   </section>
 
@@ -606,13 +668,14 @@ tripatha.standalone/target/tripatha -Xms4g -Xmx4g \
   });
 
   /* ---- the race bars grow once, when seen ---- */
-  var race = document.getElementById("race");
-  if (!reduced && "IntersectionObserver" in window) {
-    var seen = new IntersectionObserver(function (entries) {
-      entries.forEach(function (e) { if (e.isIntersecting) { race.classList.add("animate"); seen.disconnect(); } });
-    }, { threshold: 0.35 });
-    seen.observe(race);
-  }
+  document.querySelectorAll(".race").forEach(function (race) {
+    if (!reduced && "IntersectionObserver" in window) {
+      var seen = new IntersectionObserver(function (entries) {
+        entries.forEach(function (e) { if (e.isIntersecting) { race.classList.add("animate"); seen.disconnect(); } });
+      }, { threshold: 0.35 });
+      seen.observe(race);
+    }
+  });
 
   /* ---- the 20 templates ---- */
   var T = {
@@ -647,7 +710,7 @@ tripatha.standalone/target/tripatha -Xms4g -Xmx4g \
       : w[0][0] + " is the fastest" + (w[0][1] === "t" ? "." : ", here.");
     buttons.forEach(function (b) { b.setAttribute("aria-pressed", b.dataset.id === id ? "true" : "false"); });
   }
-  document.querySelectorAll(".cells").forEach(function (box) {
+  document.querySelectorAll(".cells[data-shape]").forEach(function (box) {
     Object.keys(T).filter(function (id) { return id.charAt(0) === box.dataset.shape; }).forEach(function (id) {
       var b = document.createElement("button");
       b.type = "button"; b.className = "cell"; b.textContent = id; b.dataset.id = id;
@@ -662,6 +725,63 @@ tripatha.standalone/target/tripatha -Xms4g -Xmx4g \
     });
   });
   show("C3");
+
+  /* ---- BSBM templates (Explore + BI) ---- */
+  var B = {
+    E01: [0.8, 5.9, 0.8, "3-pattern star + numeric range FILTER + ORDER BY LIMIT 10"],
+    E02: [1.0, 8.9, 0.7, "15-pattern product lookup with 3 OPTIONAL attributes"],
+    E03: [0.8, 7.5, 1.5, "2 numeric range FILTERs + OPTIONAL !BOUND negation"],
+    E04: [0.9, 15.1, 1.2, "UNION of two range-filtered product stars, OFFSET 5 LIMIT 10"],
+    E05: [23.6, 10.1, 37.2, "product similarity join with 2 arithmetic range FILTERs"],
+    E06: [67.0, 31.3, 134.8, "REGEX filter across all 28,500 product labels"],
+    E07: [1.1, 49.0, 0.8, "nested OPTIONAL offers and reviews with date range FILTER"],
+    E08: [0.6, 19.4, 0.6, "4 OPTIONAL ratings + langMatches + ORDER BY DESC LIMIT 20"],
+    E10: [1.0, 83.7, 0.7, "deliveryDays <= 3 + date FILTER + ORDER BY xsd:double"],
+    E11: [0.3, 2.7, 0.4, "unbound-predicate UNION around one offer"],
+    E12: [0.5, 6.5, 0.3, "CONSTRUCT 8-triple product-offer export"],
+    B01: [14612.0, 11.6, 676.3, "top product types by review count across two countries (1/3 comparable)"],
+    B02: [5925.3, 91.8, 13774.6, "top products sharing the most features (Tripatha 2.3× faster than Oxigraph)"],
+    B03: [2143.4, 6.4, 2312.9, "month-over-month review growth ratio (Tripatha 1.08× faster than Oxigraph)"],
+    B04: [581.3, 220.2, 621.6, "feature price-premium ratio with FILTER NOT EXISTS (2/3 comparable)"],
+    B06: [14.9, 13.5, 7.7, "reviewers scoring >1.5× producer average (4-way UNION + HAVING)"],
+    B08: [1852.4, 354.2, 3019.2, "vendor cheap-to-expensive offer ratio (Tripatha 1.63× faster than Oxigraph)"]
+  };
+  var bsbmButtons = [];
+  function bsbmWinnerOf(id) {
+    var r = B[id], best = Math.min(r[0], r[1], r[2]);
+    return engines.filter(function (e) { return r[e[2]] === best; });
+  }
+  function showBsbm(id) {
+    var r = B[id];
+    document.getElementById("bd-id").textContent = id;
+    document.getElementById("bd-what").textContent = r[3];
+    var max = Math.max(r[0], r[1], r[2]);
+    var rows = engines.slice().sort(function (a, b) { return r[a[2]] - r[b[2]]; }).map(function (e) {
+      var w = Math.max(2, (r[e[2]] / max) * 100);
+      return '<div class="bar' + (e[1] === "t" ? " us" : "") + '"><span class="who">' + e[0] + '</span><div class="track"><div class="fill ' + e[1] +
+        '" style="--w: ' + w.toFixed(1) + '%; width: ' + w.toFixed(1) + '%"></div></div><span class="val">' + fmt(r[e[2]]) + "</span></div>";
+    }).join("");
+    document.getElementById("bd-bars").innerHTML = rows;
+    var w = bsbmWinnerOf(id);
+    document.getElementById("bd-winner").textContent = w.length > 1 ? "A tie between " + w.map(function (e) { return e[0]; }).join(" and ") + "."
+      : w[0][0] + " is the fastest" + (w[0][1] === "t" ? "." : ", here.");
+    bsbmButtons.forEach(function (b) { b.setAttribute("aria-pressed", b.dataset.id === id ? "true" : "false"); });
+  }
+  document.querySelectorAll(".cells[data-bsbm]").forEach(function (box) {
+    Object.keys(B).filter(function (id) { return id.charAt(0) === box.dataset.bsbm; }).forEach(function (id) {
+      var b = document.createElement("button");
+      b.type = "button"; b.className = "cell"; b.textContent = id; b.dataset.id = id;
+      var w = bsbmWinnerOf(id);
+      b.classList.add(w.length > 1 ? "tie" : "win-" + w[0][1]);
+      b.setAttribute("aria-label", id + ": " + (w.length > 1 ? "tie" : w[0][0] + " fastest"));
+      b.setAttribute("aria-pressed", "false");
+      b.addEventListener("click", function () { showBsbm(id); });
+      b.addEventListener("mouseenter", function () { showBsbm(id); });
+      bsbmButtons.push(b);
+      box.appendChild(b);
+    });
+  });
+  showBsbm("E04");
 
   /* ---- the hero: triples flowing along three paths into one ring ---- */
   var canvas = document.getElementById("paths");
