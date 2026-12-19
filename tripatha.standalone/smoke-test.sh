@@ -58,5 +58,9 @@ chk "not acceptable" 406 "$(code $U -H 'Accept: image/png' --data-urlencode "que
 chk "delete where" 204 "$(code -X POST $U --data-urlencode "update=DELETE WHERE { <urn:ex:x> ?p ?o }")"
 chk "delete/insert" 204 "$(code -X POST $U --data-urlencode "update=DELETE { ?s <urn:ex:seats> ?o } INSERT { ?s <urn:ex:seats> 60000 } WHERE { ?s <urn:ex:seats> ?o }")"
 chk "clear graph" 204 "$(code -X POST $U --data-urlencode "update=CLEAR GRAPH <urn:ex:g1>")"
+chk "bulk ingest nt" 200 "$(code -X POST $U/data -H "Content-Type: application/n-triples" --data '<urn:ex:bulk1> <urn:ex:p> "streamed" .')"
+chk "bulk ingest ttl" 200 "$(code -X POST "$U/data?graph=urn:ex:gbulk" -H "Content-Type: text/turtle" --data '<urn:ex:bulk2> <urn:ex:p> "ttl" .')"
+chk "metrics" 200 "$(code $B/metrics)"
+chk "cancel 404" 404 "$(code -X POST $U/cancel/01234567-89ab-cdef-0123-456789abcdef)"
 for a in / /ui/tripatha-ui.js /ui/tripatha-sparql12.js /ui/tripatha-map.js /ui/tripatha-trace.js /ui/wkt.js /ui/tripatha-ui.css /ui/favicon.svg /ui/tripatha-mark.svg /vendor/yasgui/yasgui.min.js /vendor/yasgui/yasgui.min.css /vendor/leaflet/leaflet.js /vendor/leaflet/leaflet.css /vendor/THIRD-PARTY-NOTICES.txt; do chk "asset $a" 200 "$(code $B$a)"; done
 exit $fail

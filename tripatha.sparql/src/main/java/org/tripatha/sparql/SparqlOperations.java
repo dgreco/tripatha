@@ -16,8 +16,15 @@
 package org.tripatha.sparql;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Resource;
+import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.query.Operation;
 import org.eclipse.rdf4j.query.Query;
 import org.eclipse.rdf4j.query.QueryLanguage;
@@ -25,8 +32,19 @@ import org.eclipse.rdf4j.query.Update;
 import org.eclipse.rdf4j.query.impl.SimpleDataset;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.rio.RDFFormat;
+import org.eclipse.rdf4j.rio.RDFParseException;
+import org.eclipse.rdf4j.rio.RDFParser;
+import org.eclipse.rdf4j.rio.Rio;
+import org.eclipse.rdf4j.rio.helpers.AbstractRDFHandler;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.tripatha.api.RdfCloudTripleStoreConfiguration;
+import org.tripatha.api.domain.RyaStatement;
+import org.tripatha.api.domain.StatementMetadata;
+import org.tripatha.api.persist.RyaDAO;
+import org.tripatha.api.resolver.RdfToRyaConversions;
+import org.tripatha.rdftriplestore.RdfCloudTripleStore;
 import org.tripatha.rdftriplestore.RdfCloudTripleStoreConnection;
 import org.tripatha.store.trace.StoreTrace;
 
@@ -117,6 +135,58 @@ final class SparqlOperations {
                     Thread.interrupted();
                 }
             }
+        }
+    }
+
+    private static final int INGEST_BATCH_SIZE = 50_000;
+
+    /**
+     * Streams RDF statements directly from {@code input} into {@link RyaDAO#add(java.util.Iterator)}
+     * in {@value #INGEST_BATCH_SIZE}-statement batches (using {@code CounterBatch} O35), bypassing
+     * per-statement Sail/SPARQL UPDATE parsing overhead.
+     */
+    long ingest(final InputStream input, final RDFFormat format, final String baseUri,
+            final IRI defaultGraph, final String visibility) throws IOException {
+        if (!(repository.getSail() instanceof RdfCloudTripleStore<?> sail)) {
+            throw new IllegalStateException("Not a Tripatha repository");
+        }
+        final RyaDAO<?> dao = sail.getRyaDAO();
+        final String cvString = visibility != null ? visibility : sail.getConf().getCv();
+        final byte[] cv = cvString == null ? null : cvString.getBytes(StandardCharsets.UTF_8);
+        final List<RyaStatement> batch = new ArrayList<>(Math.min(INGEST_BATCH_SIZE, 4096));
+        final long[] count = { 0L };
+        final RDFParser parser = Rio.createParser(format);
+        parser.setRDFHandler(new AbstractRDFHandler() {
+            @Override
+            public void handleStatement(final Statement st) {
+                final Resource ctx = st.getContext() != null ? st.getContext() : defaultGraph;
+                batch.add(new RyaStatement(
+                        RdfToRyaConversions.convertResource(st.getSubject()),
+                        RdfToRyaConversions.convertIRI(st.getPredicate()),
+                        RdfToRyaConversions.convertValue(st.getObject()),
+                        RdfToRyaConversions.convertResource(ctx),
+                        null, new StatementMetadata(), cv));
+                count[0]++;
+                if (batch.size() >= INGEST_BATCH_SIZE) {
+                    dao.add(batch.iterator());
+                    batch.clear();
+                }
+            }
+
+            @Override
+            public void endRDF() {
+                if (!batch.isEmpty()) {
+                    dao.add(batch.iterator());
+                    batch.clear();
+                }
+            }
+        });
+        try {
+            parser.parse(input, baseUri);
+            dao.flush();
+            return count[0];
+        } catch (final RDFParseException e) {
+            throw new SparqlRequestException(HttpStatus.BAD_REQUEST, "Malformed " + format.getName() + ": " + e.getMessage());
         }
     }
 

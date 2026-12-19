@@ -2153,6 +2153,15 @@ sequenceDiagram
 - `tripatha_query_duration_seconds` (`_bucket`, `_sum`, `_count`): 11-bucket latency histogram (`1 ms` to `30 s`, plus `+Inf`).
 - `tripatha_jvm_memory_used_bytes`, `tripatha_jvm_memory_max_bytes`, `tripatha_process_uptime_seconds`: heap and uptime gauges.
 
+### 17.7 Streaming bulk RDF ingest (`POST /sparql/data`)
+
+`POST /sparql/data` (`DataIngestController` + `SparqlOperations.ingest`) streams RDF payloads directly into `RyaDAO.add(Iterator<RyaStatement>)` in 50,000-statement batches (reusing `CounterBatch` O35) with bounded heap and no SPARQL `INSERT DATA` AST overhead:
+
+- **Formats:** `application/n-triples`, `application/n-quads`, `text/turtle`, `application/trig`, `application/rdf+xml`, and `application/ld+json` (`415` on unsupported media types, `400` on parse errors).
+- **Compression:** optional `Content-Encoding: gzip` streams through `GZIPInputStream` directly from the HTTP body.
+- **Options:** `graph=<iri>` (default target graph for triple formats or default-graph quads), `base=<iri>` (defaults to `http://tripatha.org/ingest/`), and `visibility=<expr>` (validated with `VisibilityExpression.parse`, `403` when `tripatha.sparql.allow-request-visibility` is false).
+- **Response:** `200 OK` JSON `{"statements": N, "elapsedMs": M}`. On the RocksDB PGO native binary, streaming `2,909,377` gzipped N-Triples (`lubm-50/data.nt.gz`) completed in **`24.1 s` (`120.8k statements/s`)** writing all three statement tables (`spo`, `po`, `osp`), `eval` counters, and datatype markers online.
+
 ---
 
 ## 18. The synthetic-data loader
@@ -2396,6 +2405,7 @@ Each optimization has a short tag, such as `O26`, by which the code, the commit 
 | 20.3.12 | `EXISTS` subqueries, real `rdf:type` cardinality, and runtime-bound triple terms | O44 | [11.2](#112-how-a-patterns-cardinality-is-estimated), [12.3](#123-the-optimizer-pipeline), [12.7](#127-triple-terms) |
 | 20.3.13 | Scoped-subquery compatible joins, IRI equality folding, and selective filter pushdown | O45 | [12.3](#123-the-optimizer-pipeline), [13.2](#132-batched-joins) |
 | 20.3.14 | Bounded `xsd:date` value ranges and batched correlated `EXISTS` filters | O46 | [12.9](#129-comparisons-as-value-ranges), [13.2](#132-batched-joins) |
+| 20.3.15 | Composite inferred cardinality and inference-aware join ordering | O47 | [11.2](#112-how-a-patterns-cardinality-is-estimated), [12.3](#123-the-optimizer-pipeline) |
 | **20.4** | **Stars: merged, then intersected in the servers** | | |
 | 20.4.1 | Merge joins | O22 | [13.6](#136-merge-joins-a-stars-constant-patterns-intersected) |
 | 20.4.2 | Slices, and subjects only | O24 | [13.6](#136-merge-joins-a-stars-constant-patterns-intersected) |
@@ -2995,6 +3005,28 @@ With `query.join.mergeratio=35` (Accumulo's default `lookupCost`) on 10M RocksDB
 - **Overall BSBM BI (20 comparable queries):** geo-mean p50 dropped **`201.7 → 115.1 ms`** (**`1.75×` faster overall**, now **`4.64×` faster than Oxigraph `534.0 ms`**).
 
 **Verified:** `ValueRangesTest#everyBoundedDateAFilterKeepsIsInItsRange`, `ValueRangeIT#boundedDateRangeNarrowsAndExcludesUnmatchedDates`, `BatchedExistsFilterIT`, `CountedPatternIT`, and full `tripatha.sail` RocksDB suite.
+
+#### 20.3.15 Composite inferred cardinality and inference-aware join ordering (O47)
+
+**The problem.** The LUBM 50-university OWL/RDFS benchmark (`2.91M` statements, zero materialization) exposed two planner weaknesses on `rdfs:subClassOf` and `rdfs:subPropertyOf` expansions:
+1. **Whole-predicate / whole-object overestimates on `DoNotExpandSP`:** `RdfCloudTripleStoreCardinalityCalculator.inferredCardinality` summed whole-predicate `PREDICATE` counters for `(?x, ?subProp, <dept>)` (`315,000` instead of `420` `PO` matches) and read each subclass/subproperty counter one by one instead of prefetching them in one batch `eval` scan.
+2. **Flattened `FixedStatementPattern` hijacking `QueryJoinOptimizer`:** `SubClassOfVisitor` rewrites `?s a ub:Student` into `InferJoin(FixedStatementPattern(?t rdfs:subClassOf ub:Student), DoNotExpandSP(?s rdf:type ?t))`. Because `InferJoin` extends `Join`, RDF4J's `QueryJoinOptimizer` flattened the `FixedStatementPattern` (estimated at `4`–`12` ontology rows) as an independent join operand, causing it to be scheduled *ahead* of selective anchored joins (even as a Cartesian product in `I06`), followed by scanning all `300,000`–`315,000` class instances (`I01`, `I02`, `I03`, `I06`, `I08`).
+
+**How it works (`RdfCloudTripleStoreEvaluationStatistics`):**
+- `prefetch(TupleExpr)` indexes every inference `FixedStatementPattern` (`rdfs:subClassOf`, `rdfs:subPropertyOf`, `owl:sameAs`) together with its consuming `DoNotExpandSP`, and includes all of its composite `PO`/`SP`/`SO` `CounterRead`s in the single planning batch scan (`eval`).
+- `inferredCounterReads(...)` selects `PREDICATEOBJECT(p, o)`, `SUBJECTPREDICATE(s, p)`, or `SUBJECTOBJECT(s, o)` whenever the non-inferred positions are bound constants (`useCompositeCardinalities` on), falling back to single-term counters otherwise.
+- During query planning (when `inferredOwners` was populated by `prefetch`), an inference `FixedStatementPattern` is estimated at `max(statements.size(), 0.9 × paired DoNotExpandSP cardinality)`: strictly cheaper than its paired `DoNotExpandSP` (so standalone `?x a ub:Student` still drives from the subclass list), yet accurately reflecting the full class/property expansion size so anchored joins and smaller subproperty lookups drive first and probe `DoNotExpandSP(?s rdf:type ?t)` in one batched `spo` scan with in-memory subclass filtering.
+
+**Measured (RocksDB PGO native executable, LUBM 50 universities / `2,909,377` statements, 8 templates × 5 instances, 12-core macOS, exact inferred row-count parity, [Phase 8.25](PERFORMANCE-REVIEW.md#phase-825-o47-inferred-join-ordering-407-lubm-speedup-streaming-http-bulk-ingest-and-parallel-hbase-ci)):**
+- **All 40 LUBM queries geo-mean p50:** **`77.89 ms` → `1.91 ms`** (**`40.7×` faster overall**; full 40-query × 14-run benchmark dropped from `6m 13s` to `26 s`).
+- **`I06`** (`Student` ⋈ professor's courses): `1,075.1 ms` → **`0.5 ms`** (**`2,168×` faster**).
+- **`I02`** (8-subclass `Person` ⋈ 4-subproperty `memberOf`): `1,761.6 ms` → **`1.5 ms`** (**`1,159×` faster**).
+- **`I03`** (`owl:inverseOf` `hasAlumnus` + 3 subproperties + `Person`): `1,801.7 ms` → **`5.6 ms`** (**`320×` faster**).
+- **`I01`** (`Professor` + `worksFor`/`headOf` star): `83.4 ms` → **`0.8 ms`** (**`102×` faster**).
+- **`I08`** (`owl:inverseOf` `member` + `Faculty` star): `94.0 ms` → **`1.2 ms`** (**`76×` faster**).
+- **`I07`** (300k-student whole-store inferred `COUNT`): `198.2 ms` → **`152.8 ms`** (**`1.30×` faster**).
+
+**Verified:** `InferredJoinOrderIT`, `RdfCloudTripleStoreEvaluationStatisticsTest`, `InferenceIT`, `PlanningReadsIT`, `EntityIndexIT`, `SubjectMergeIT`, and full `tripatha.sail` RocksDB suite.
 
 ### 20.4 Stars: merged, then intersected in the servers
 
