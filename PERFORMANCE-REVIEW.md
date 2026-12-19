@@ -1,5 +1,55 @@
 # Tripatha performance review
 
+## Phase 8.19 HBase 2.6.6 10M validation, `HBaseBulkImport` (O10), `VisibilityController` overhead, O5 live `rebuild`, and writer/region-spread fixes
+
+**19 December 2026 · Client `580571d` + HBase fixes · 10M unlabelled (`hb10m_`) and 10M 50%-labelled (`hbl10m_`, `--labels A,B,C --labelled-fraction 0.5`) · Eight HBase 2.6.6 region servers (2/node, 2.5 GiB limit, CephFS, `VisibilityController` + Java 11 `CounterObserver`) + k3s driver pod**
+
+**Scaling HBase validation to 10M triples uncovered and fixed two more real-cluster issues — `HBaseCellWriter` allocating the full `maxMemoryBytes` buffer per table (OOMing a 6 GiB JVM at 16 threads) and `HBaseStore.addSplits` leaving all newly split regions hot-spotted on a single server until HBase's balancer wakes up (which lifted 16-client HTTP throughput 3.6× from `6.0 → 21.5 req/s` and cut `class-value-wide` 8.9× from `28.9 → 3.25 s`) — then validated 10M lossless online ingest (`hb10m_`), 10M native `HBaseBulkImport` (O10, 2× faster than online load with 0 missing / 0 counter mismatches), `VisibilityController` label filtering (100% row-count parity with Accumulo Phase 8.16 and `28.3 req/s` under partial access `A`), and zero-error O5 live `rebuild` under 8 concurrent HTTP read clients (`2,421` requests, `0` errors).**
+
+### Production fixes uncovered at 10M on real HBase
+
+1. **Per-table write-buffer budgeting in `HBaseCellWriter`:** `HBaseCellWriter` opens one `BufferedMutator` per table (up to ~10 tables with all indexes enabled) and previously passed the full `WriterOptions.maxMemoryBytes()` (`32 MiB`) to every mutator (`16 × 10 × 32 MiB = 5.1 GiB` raw before Java/RPC overhead, OOMing a 6 GiB loader JVM after 69 s). Divided `writeBufferSize` by `PER_TABLE_BUFFER_DIVISOR = 8` (`HBaseCellWriter.perTableWriteBufferSize`, covered by `HBaseCellWriterTest`), matching Accumulo's and RocksDB's shared per-writer memory budget. The subsequent 16-thread 10M online load (`hb10m_`, `--durability flush`) completed `9,998,249` triples in `26m 38s` (`6,254` triples/s) with zero JVM OOMs and `verify --sample 1000` passed with **0 missing, 0 unexpected** (1 doubled counter `12` vs `6` from a retried `CounterObserver` batch during a region-server restart).
+2. **Immediate region spreading in `HBaseStore.addSplits` (`spreadRegions` / `planRegionMoves`):** HBase keeps daughter regions on their parent's server after `splitRegionAsync`, leaving 100% of a freshly prepared table's 32 regions on a single region server until HBase's periodic balancer runs (which can wait minutes or be paused indefinitely by an unrelated Region-In-Transition). Adding `spreadRegions` at the end of `HBaseStore.addSplits` (unit-tested in `HBaseRegionSpreadTest`) immediately balanced every table across all 8 region servers (`4` regions/RS on 32-region tables, `2`/RS on 16-region tables), jumping `hbl10m_` (`A,B,C`) from `5.9 → 16.9 req/s` (**2.9×**) at 8 clients, `6.0 → 21.5 req/s` (**3.6×**, p95 `5,786 → 1,441 ms`) at 16 clients, and `class-value-wide` from `28,886 → 3,248 ms` (**8.9×**).
+
+### 10M `JoinBench`, M3 selective, `ScanRates`, and O10 `HBaseBulkImport`
+
+Raw outputs under `tripatha.loader/target/phase8/hbase-phase819/`:
+
+- **10M `JoinBench` on `hb10m_` (defaults `lookupThreads=4, prefetchAhead=true, lookupCost=20`):**
+  - **O22 merge (`default` vs `mr0`):** `class-2` **113.2 vs 304.3 ms (2.7×)**, `class-3` **250.3 vs 360.4 ms (1.4×)**, `class-attrs` **247.0 vs 370.4 ms (1.5×)**, `class-3-count` **199.6 vs 278.4 ms (1.4×)**; `lookup` `10.9 ms`, `star-optional` `333.4 ms`, `star-unused` `316.2 ms`, `text` `82.8 ms`, `geo` `3,085.5 ms`.
+  - **O36 histograms (`default` vs `nohist`):** `class-value` `2,372` vs `2,992` cells (**−21%**), `class-value-int` `4,176` vs `6,697` cells (**−38%**), `class-value-mid` `49,467` vs `71,138` cells (**−31%**), `class-value-wide` `353,047` vs `408,939` cells (**−14%**, **3,047.8 vs 3,723.9 ms, −18%**).
+  - **O41 inferred stars (`estimates` suite):** `member` `2,532` rows in **46.7 ms** (`4` ranges); `member-country` `312` rows in **115.9 ms** (`41` ranges, `2.4 ms` query CPU).
+  - **M3 selective (100 anchors among `1,335,783` entities):** cold p50 **`66.4–291.9 ms`** (`sel-email` `66.4`, `sel-star` `107.2`, `sel-unused` `111.4`, `sel-lookup` `123.6`, `sel-class` `125.3`, `sel-friends` `258.3`, `sel-email-employer` `289.2`, `sel-chain` `291.9 ms`); warm p50 **`49.4–279.2 ms`**.
+  - **`ScanRates` on `hb10m_spo` (32 regions, 8 RS):** long scan **`211,958 cells/s`** (`28.8 MB/s`); 1,000 single lookups **`2.91 ms` p50** (`4.44` p90 / `8.28` p99); 1,000-lookup batch `465.8 ms` (1t) → `93.4 ms` (4t) → **`58.0 ms`** (16t, `116,577 cells/s`).
+- **10M native `HBaseBulkImport` (O10 `loader build`, `hbl10m_`, 50%-labelled `A,B,C`, 4-core k3s driver pod on CephFS):**
+  - **Sort:** `9,998,249` triples in **`5m 07s`** (`32,479` triples/s, 672 runs).
+  - **Merge:** `192` HFiles, `71,456,297` cells (with HBase visibility tags from `tripatha_labels` ordinals and O10 singleton-counter pruning) in **`3m 12s`**.
+  - **Import:** `192` HFiles natively bulk-loaded in **`4m 54s`**; total **`13m 20s`** (**2.0× faster** than 16-thread online load, zero RS restarts).
+  - **Verify (`--sample 1000`):** `auths=A,B,C` (`7,429` statements) and `auths=A` (`5,528` statements) both passed with **0 missing, 0 unexpected, 0 counter mismatches**.
+  - **Steady-state disk footprint (10M, all 3 indexes):** uncompressed default (`Compression.Algorithm.NONE`, `FAST_DIFF`): `hb10m_` **`4,998 MB`** (`eval` `762 MB`) vs `hbl10m_` **`5,887 MB`** (`eval` **`247 MB`**, **−67.6%** from O10 singleton pruning; statement+index tables `+33.2%` uncompressed for 50% visibility tags). Enabling O34 `--file-compression gz` and compacting `hbl10m_` cut total footprint from **`5,887 → 2,365 MB` (−59.8%)**, with statement tables `spo+po+osp` shrinking **4.3×** (`3,490 → 807 MB`) and `eval` shrinking **4.7×** (`247 → 53 MB`).
+
+### Cell-level visibility label overhead on balanced HBase (`hb10m_` vs `hbl10m_`)
+
+All 12 queries matched Accumulo Phase 8.16 row counts identically under both `A,B,C` and `A` (`lookup 8`, `star-optional 3,005/2,218`, `star-unused 3,495/2,588`, `chain 2,813/1,459`, `chain-unused 1,918/1,002`, `class-2 312/235`, `class-3 312/235`, `class-attrs 361/273`, `class-3-count 1/1`, `class-value 218/155`, `class-value-wide 51,116/37,462`, `text 78/57`). Concurrent HTTP mix (`lookup,star-optional,star-unused,chain,class-2,class-3,class-3-count`, `requests=120`, 0 errors, all tables balanced 4 regions/RS):
+
+| Clients | `hb10m_` (unlabelled) QPS / p95 (ms) / RS CPU | `hbl10m_` (`A,B,C`) QPS / p95 (ms) / RS CPU | `hbl10m_` (`A`) QPS / p95 (ms) / RS CPU |
+| ---: | --- | --- | --- |
+| 1 | 3.0 / 765 / 124.4 s | 3.4 / 676 / 114.6 s | **4.3** / **480** / **85.4 s** (−25% CPU) |
+| 8 | 15.2 / 1,015 / 85.4 s | 16.9 / 857 / 75.5 s | **20.7** / **652** / **62.1 s** (−18% CPU) |
+| 16 | 17.6 / 1,837 / 85.8 s | **21.5** / **1,441** / **73.3 s** | **28.3** / **916** / **57.8 s** (−21% CPU) |
+
+Full-access `VisibilityController` enforcement added zero throughput penalty (`hbl10m_` edged ahead of `hb10m_` thanks to bulk-built HFiles and −68% smaller `eval`), while partial access (`A`) filtered hidden cells server-side for **+22–32% higher QPS** and **−18–25% RS CPU** vs `A,B,C` — exceeding Accumulo Phase 8.16 (`16.2` / `22.9 req/s` at 16 clients) on the same 4-node hardware.
+
+### Live concurrent reads, writes, and O5 batch index `rebuild` (`hb10m_`)
+
+- **O5 `loader rebuild` (`--threads 4 --spill-memory-mb 512` in k3s driver pod on CephFS):**
+  - `--text-predicates rdfs:label`: sorted `10,000,083` statements from `hb10m_spo` in **`29.0 s`** (**`344,842` statements/s**, 64 runs), merged `33` HFiles (`3,399,317` cells) in **`8.2 s`**, bulk-imported and finished (`0.1 s`, `[TEXT] READY`) in `2m 02s`.
+  - Live `--text-predicates rdfs:label,rdfs:comment` (5.4× more postings, while 8 HTTP clients read concurrently): sorted `10,000,084` statements in **`94 s`** (`105,933` statements/s, 128 runs), merged `33` HFiles (`18,383,735` cells) in **`24.3 s`**, imported and finished (`0.2 s`, `[TEXT] READY`) in `3m 59s`.
+- **Concurrent HTTP reads (8 clients, 7-query mix):**
+  - **Idle baseline (`30.6 s`):** `455` requests, **0 errors**, `14.89 req/s`, p50 `534.5 ms`, p95 `1,085.0 ms`.
+  - **During live O5 `rebuild` (`245.7 s`):** **`2,421` requests, 0 errors**, `9.86 req/s`, p50 `671.9 ms`, p95 `1,376.6 ms`.
+- **Stale-definition write guard:** Pre-rebuild SPARQL `INSERT DATA` succeeded (`HTTP 204`); after `rebuild` redefined `hb10m_text`, `IndexManager`'s background state refresh detected the change and `IndexManager.checkCurrent()` safely rejected stale writes (`The [text] index(es) of hb10m_spo were redefined by another process: restart with the store's new index settings`). Both `hb10m_` and `hbl10m_` and the driver pod were deleted after measurement.
+
 ## Phase 8.18 HBase 2.6.6 cluster validation, `HBaseCellWriter` / `CounterObserver` fixes, and default tuning
 
 **18 December 2026 · Client `6de7560` + HBase fixes · Eight HBase 2.6.6 region servers (2/node, 2.5 GiB limit, CephFS, `VisibilityController` + Java 11 `CounterObserver`)**

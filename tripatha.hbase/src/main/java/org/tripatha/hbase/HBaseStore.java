@@ -978,11 +978,48 @@ public final class HBaseStore implements Store {
                         }
                     }
                 }
+                // Daughter regions stay on their parent's server until HBase's periodic balancer runs
+                // (which can wait minutes or be paused by an unrelated RIT); spread them now so the
+                // immediately following load or query hits every region server.
+                spreadRegions(admin, name);
             } catch (final InterruptedException e) {
                 Thread.currentThread().interrupt();
                 throw new RyaDAOException(e);
             } catch (final IOException | java.util.concurrent.TimeoutException e) {
                 throw new RyaDAOException(e);
+            }
+        }
+
+        private void spreadRegions(final Admin admin, final TableName name) {
+            try {
+                final List<org.apache.hadoop.hbase.ServerName> servers = new ArrayList<>(admin.getRegionServers(true));
+                if (servers.size() <= 1) {
+                    return;
+                }
+                servers.sort(java.util.Comparator.naturalOrder());
+                final List<HRegionLocation> locations;
+                try (var locator = connection.getRegionLocator(name)) {
+                    locations = locator.getAllRegionLocations();
+                }
+                final List<RegionMove> moves = planRegionMoves(locations, servers);
+                if (moves.isEmpty()) {
+                    return;
+                }
+                int moved = 0;
+                for (final RegionMove m : moves) {
+                    try {
+                        admin.move(m.encodedRegionName(), m.destination());
+                        moved++;
+                    } catch (final IOException e) {
+                        log.debug("{}: could not move region to {} ({})",
+                                name.getNameAsString(), m.destination(), e.toString());
+                    }
+                }
+                log.info("{}: spread {} of {} regions across {} servers", name.getNameAsString(),
+                        moved, locations.size(), servers.size());
+            } catch (final IOException e) {
+                log.warn("{}: could not spread newly split regions across servers ({})",
+                        name.getNameAsString(), e.toString());
             }
         }
 
@@ -1143,6 +1180,51 @@ public final class HBaseStore implements Store {
                 throw new RyaDAOException(e);
             }
         }
+    }
+
+    /** A planned region move when spreading freshly split regions across servers. */
+    record RegionMove(byte[] encodedRegionName, org.apache.hadoop.hbase.ServerName destination) {
+    }
+
+    /**
+     * Plans the minimum moves needed to bring every server's region count for one table to at most
+     * {@code ceil(regions / servers)}. Returns an empty list when the table is already balanced or
+     * fewer than two servers are live.
+     */
+    static List<RegionMove> planRegionMoves(final List<HRegionLocation> locations,
+            final List<org.apache.hadoop.hbase.ServerName> servers) {
+        if (servers.size() <= 1 || locations.size() <= 1) {
+            return List.of();
+        }
+        final int target = (locations.size() + servers.size() - 1) / servers.size();
+        final java.util.Map<org.apache.hadoop.hbase.ServerName, List<HRegionLocation>> byServer = new java.util.LinkedHashMap<>();
+        for (final org.apache.hadoop.hbase.ServerName s : servers) {
+            byServer.put(s, new ArrayList<>());
+        }
+        final List<HRegionLocation> excess = new ArrayList<>();
+        for (final HRegionLocation loc : locations) {
+            final org.apache.hadoop.hbase.ServerName s = loc.getServerName();
+            final List<HRegionLocation> held = s == null ? null : byServer.get(s);
+            if (held == null || held.size() >= target) {
+                excess.add(loc);
+            } else {
+                held.add(loc);
+            }
+        }
+        if (excess.isEmpty()) {
+            return List.of();
+        }
+        final List<RegionMove> moves = new ArrayList<>(excess.size());
+        int idx = 0;
+        for (final org.apache.hadoop.hbase.ServerName dest : servers) {
+            final List<HRegionLocation> held = byServer.get(dest);
+            while (held.size() < target && idx < excess.size()) {
+                final HRegionLocation loc = excess.get(idx++);
+                moves.add(new RegionMove(loc.getRegion().getEncodedNameAsBytes(), dest));
+                held.add(loc);
+            }
+        }
+        return moves;
     }
 
     // ------------------------------------------------------------------ security
