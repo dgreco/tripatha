@@ -16,15 +16,22 @@
 package org.tripatha.rdftriplestore.evaluation;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.tripatha.rdftriplestore.inference.InferJoin;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.algebra.Compare;
+import org.eclipse.rdf4j.query.algebra.Exists;
+import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.ProjectionElemList;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.junit.jupiter.api.Test;
@@ -93,6 +100,30 @@ public class LeftDeepJoinOptimizerTest {
     public void inferenceJoinsAreLeftAlone() {
         assertEquals("(a (b c))", shape(optimize(new Join(sp("a"), new InferJoin(sp("b"), sp("c"))))));
         assertEquals("(a (b c))", shape(optimize(new InferJoin(sp("a"), new Join(sp("b"), sp("c"))))));
+    }
+
+    @Test
+    public void selfContainedPatternFilterClearsStaleScopeChange() {
+        final Filter filter = new Filter(sp("c"),
+                new Compare(Var.of("c"), new ValueConstant(SimpleValueFactory.getInstance().createLiteral(10)), Compare.CompareOp.GT));
+        filter.setVariableScopeChange(true);
+        final Join top = (Join) optimize(new Join(sp("a"), new Join(sp("b"), filter)));
+        assertFalse(filter.isVariableScopeChange());
+        assertEquals("((a b) ?)", shape(top));
+    }
+
+    @Test
+    public void filterReferencingOuterVarOrExistsKeepsScopeChange() {
+        final Filter outerRef = new Filter(sp("c"),
+                new Compare(Var.of("c"), Var.of("a"), Compare.CompareOp.GT));
+        outerRef.setVariableScopeChange(true);
+        optimize(new Join(sp("a"), outerRef));
+        assertTrue(outerRef.isVariableScopeChange());
+
+        final Filter existsFilter = new Filter(sp("c"), new Exists(sp("d")));
+        existsFilter.setVariableScopeChange(true);
+        optimize(new Join(sp("a"), existsFilter));
+        assertTrue(existsFilter.isVariableScopeChange());
     }
 
     private static TupleExpr optimize(final TupleExpr tree) {
