@@ -1,5 +1,79 @@
 # Tripatha performance review
 
+## Phase 8.23 BSBM O45 fixes & speedups, 100M labelled HBase Spark build, and live HBase 3.0.0 server-side endpoints
+
+**19 December 2026 · Client `1.1.3-SNAPSHOT` (Oracle GraalVM 25 PGO native executable, RocksDB), 8-RS HBase 2.6.6 + 4-worker Spark 4.2.1 (`hb100m_`, 100M 50%-labelled triples), and live 4-RS Apache HBase 3.0.0 (`hb30_`, 10M triples, Java 25, `VisibilityController`)**
+
+**Three major milestones landed for `v1.1.3`: (1) O45 planner and execution fixes (`CompatibleHashJoinIteration`, `IriEqualityOptimizer`, `SelectiveFilterOrderOptimizer`, and pre-`FilterOptimizer` `LeftDeepJoinOptimizer`) restored exact `B05` parity (`24 / 30 / 21` rows in `19.1 ms`, beating QLever), cut BSBM BI `B02` **408× (`5,800.8 → 14.2 ms`, `6.46×` faster than QLever and `969×` faster than Oxigraph)**, cut overall BSBM BI **4.56× (`919.6 → 201.7 ms`, `2.65×` faster than Oxigraph)**, cut BSBM Explore `E06` **3.25× (`67.0 → 20.6 ms`, beating both QLever and Oxigraph)**, and lowered overall BSBM Explore to **`1.2 ms` (`1.34×` vs Oxigraph, `11.09×` vs QLever, fastest or tied on 7/11 templates)**; (2) scaled distributed `tripatha.spark --backend hbase` to **100M 50%-labelled triples** (`99.98M` statements / `690.1M` cells, `21m 29s` Write, `15.07 GiB` / `161.8 B/triple` compacted, `0` verify errors for both `A,B,C` and `A`, `26.6 ms` lookup, **`224.7 req/s`** at 16 HTTP clients); and (3) validated `IntersectionEndpoint` (O23) and `RangeCountEndpoint` (O26) live on a 4-node Apache HBase 3.0.0 cluster on Java 25, delivering up to **`4.37×` faster star intersections/counts** and **`1.20×` faster unused-pattern chains** with 100% row/value parity and live SSE trace proof.**
+
+### BSBM Explore & BI after O45 (`compare-20261219-173709.md` & `compare-20261219-174314.md`, 10.1M triples)
+
+Re-measured on the rebuilt Oracle GraalVM 25 PGO native executable (`10,102,032` statements, one engine at a time on the same 12-core macOS machine):
+
+**BSBM Explore (55/60 comparable, 3 warm-up + 10 timed runs):**
+
+| Template | Tripatha before (ms) | Tripatha O45 (ms) | Oxigraph 0.5.14 (ms) | QLever v0.7.0 (ms) | Oxigraph / Tripatha | QLever / Tripatha |
+|---|---:|---:|---:|---:|---:|---:|
+| `E01` | 0.8 | **0.7** | 0.8 | 5.9 | **1.08×** | **7.85×** |
+| `E02` | 1.0 | 0.9 | **0.7** | 8.9 | 0.78× | **9.40×** |
+| `E03` | 0.8 | **0.8** | 1.5 | 7.5 | **2.00×** | **9.88×** |
+| `E04` | 0.9 | **0.9** | 1.2 | 15.1 | **1.36×** | **17.08×** |
+| `E05` | 23.6 | **18.3** | 37.2 | **10.1** | **2.03×** | 0.55× |
+| `E06` (`REGEX`) | 67.0 | **20.6** (**3.25×**) | 134.8 | 31.3 | **6.54×** | **1.52×** |
+| `E07` | 1.1 | 1.1 | **0.8** | 49.0 | 0.74× | **45.12×** |
+| `E08` | 0.6 | **0.6** | **0.6** | 19.4 | 0.96× | **33.42×** |
+| `E10` | 1.0 | **0.7** | **0.7** | 83.7 | **1.02×** | **127.92×** |
+| `E11` | 0.3 | **0.3** | 0.4 | 2.7 | **1.40×** | **9.88×** |
+| `E12` (`CONSTRUCT`) | 0.5 | 0.4 | **0.3** | 6.5 | 0.84× | **15.61×** |
+| **Geo-mean p50 (55/60)** | 1.5 | **1.2** | 1.6 | 13.4 | **1.34×** | **11.09×** |
+
+**BSBM BI (20/24 comparable, 1 warm-up + 3 timed runs, 30 s cap):**
+
+| Template | Comparable | Tripatha before (ms) | Tripatha O45 (ms) | Oxigraph 0.5.14 (ms) | QLever v0.7.0 (ms) | Oxigraph / Tripatha |
+|---|---:|---:|---:|---:|---:|---:|
+| `B01` | 3/3 | 2,201.6 | 2,603.3 | 1,771.2 | **15.4** | 0.68× |
+| `B02` (shared features) | 3/3 | 5,800.8 | **14.2** (**408×**) | 13,774.6 | 91.8 | **969.28×** (**6.46×** vs QLever!) |
+| `B03` | 3/3 | 2,066.2 | **2,165.0** | 2,312.9 | **6.4** | **1.07×** |
+| `B04` (`NOT EXISTS`) | 2/3 | 503.2 | **406.5** | 621.6 | **220.2** | **1.53×** |
+| `B05` (unbound `GROUP BY`) | 3/3 (was 0/3) | 0 rows (bug) | **19.1** (`24/30/21` rows) | **16.1** | 25.1 | 0.84× (**1.31×** vs QLever!) |
+| `B06` | 3/3 | 15.4 | 15.1 | **7.7** | 13.5 | 0.51× |
+| `B07` (`NOT EXISTS`) | 2/3* | 398.6 | **374.0** (`131–1,007`) | timeout (>30 s) | **18.1** | **>30×** |
+| `B08` | 3/3 | 2,424.0 | **1,819.2** | 3,019.2 | **354.2** | **1.66×** |
+| **Geo-mean p50 (20 comparable)** | **20** | 919.6 (17/24) | **201.7** (**4.56×**) | 534.0 | **38.9** | **2.65×** |
+
+### 100M 50%-labelled HBase 2.6.6 Spark 4.2.1 HFile bulk build & queries (`hb100m_`)
+
+Loaded `13,357,823` entities (`99,979,596` statements, `690,113,054` cells, `--labels A,B,C --labelled-fraction 0.5 --text-index --geo-index --entity-index --entity-shards 16 --file-compression gz --hold-compactions`) across 4 Orange Pi nodes (8 HBase 2.6.6 RS + 4 Spark 4.2.1 workers × 2 cores / 2.5 GiB):
+
+- **Prepare:** `272 s` (32 regions on `spo`/`po`/`osp`/`eval`/`text`, 16 on `geo`/`entity`, `gz` compression, O33 compactions held).
+- **Spark Write phase:** **`21m 29s`** (plan `7.9 s`, Stage 0 map `8m 21s` across 256 tasks, Stage 1 sort + HFile write `13m 00s` across 550 tasks → `543` gzip HFiles, `0` task failures/retries, `77.6k` statements/s across 8 cores).
+- **HBase Import phase (`BulkLoadHFiles`):** **`~10m 05s`** across all 9 data tables (note: raising `hbase.rpc.timeout=600000;hbase.client.operation.timeout=600000` is essential for multi-GB `file://`/CephFS bulk loads so HBase does not hit 60 s RPC retries mid-copy).
+- **Verification (`LoaderMain verify --sample 1000`):**
+  - `--auths A,B,C`: **`1,000` entities (`7,385` visible statements): `0` missing, `0` unexpected, `0` counter mismatches** (`26 s`).
+  - `--auths A`: **`1,000` entities (`5,472` visible statements): `0` missing, `0` unexpected, `0` counter mismatches** (`14 s`).
+- **Compacted disk footprint (all 10 tables, 50% cell-visibility labels):** **`15.07 GiB` (`161.8 B/triple`)** — `spo` `3.0G`, `po` `2.3G`, `osp` `2.5G`, `eval` `469M`, `text` `4.6G`, `geo` `101M`, `entity` `2.3G`, `textcount` `49M`, `graphs` `8K`, `ns` `6.5K`.
+- **100M HTTP SPARQL queries (`tripatha.sparql` against 8-RS HBase 2.6.6):**
+  - Single-client (`auths=A,B,C`): `lookup` **`26.6 ms`** (cold 18 anchors: **`30.0 ms`**), `lookup-2hop` **`62.9 ms`** (cold: **`49.2 ms`**), `approx-class` **`19.1 ms`**, `range-number` **`28.5 ms`**, `class-2` **`24.3 ms`**, `class-3` **`40.4 ms`**, `class-attrs` **`57.2 ms`**, `class-3-count` **`48.0 ms`**, `star-optional` **`64.5 ms`**, `chain-limit` **`67.1 ms`**, `geo-box` **`61.5 ms`**, `text-limit` **`159.8 ms`**, `type-limit` (100 rows) **`348.9 ms`**. Subset visibility (`auths=A`) enforced cleanly in `18.6–30.1 ms`.
+  - **16-client HTTP concurrency** (15 s mixed lookup + 2-hop, alternating `auths=A,B,C` & `A`): **`3,380` queries = `224.7 req/s`**, **`0` errors**, `p50 = 62.3 ms`, `p95 = 161.8 ms`, `p99 = 220.3 ms`.
+
+### Live 4-RS Apache HBase 3.0.0 server-side coprocessor validation (`hb30_`, 10M triples)
+
+Paused Stackable HBase 2.6.6 and deployed a live 1-master + 4-RS Apache HBase 3.0.0 cluster on Java 25 (`eclipse-temurin:25-jre`, `VisibilityController` enabled, `hbase.security.authorization=true`, `tripatha.hbase.coprocessor-1.1.3-SNAPSHOT.jar` in `lib/`). Built, compacted (`110 s`), and verified (`500` entities / `3,701` statements: `0` missing, `0` unexpected, `0` counter mismatches) a 10M store `hb30_` (`9,998,249` statements, 16 entity shards), confirming native loading of `IntersectionEndpoint` (O23), `RangeCountEndpoint` (O26), and `CounterObserver` on every region. Measured back-to-back over HTTP SPARQL with endpoints **ON** (default) vs **OFF** (`--tripatha.entity-index-servers=false --tripatha.join-count-unused=false`):
+
+| Query | Feature | Rows / Value | Endpoints OFF (ms) | Endpoints ON (ms) | Speedup |
+|---|---|---:|---:|---:|---:|
+| `class-2` | O23 `IntersectionEndpoint` | 21 | 249.3 | **58.3** | **4.28×** |
+| `class-3` | O23 `IntersectionEndpoint` | 21 | 207.6 | **60.0** | **3.46×** |
+| `class-attrs` | O23 `IntersectionEndpoint` | 23 | 171.9 | **142.0** | **1.21×** |
+| `class-large` | O23 `IntersectionEndpoint` | 14,379 | 486.7 | **122.8** | **3.96×** |
+| `class-count` | O23 `IntersectionEndpoint` | 14,379 | 428.9 | **98.2** | **4.37×** |
+| `class-3-count` | O23 `IntersectionEndpoint` | 21 | 149.5 | **55.1** | **2.71×** |
+| `count-sensor` | O23 / O26 server count | 53,431 | 133.3 | **62.2** | **2.14×** |
+| `chain-unused` | O26 `RangeCountEndpoint` | 260 | 317.2 | **265.3** | **1.20×** |
+| `star-unused` | O26 `RangeCountEndpoint` | 231 | **153.1** | 194.5 | 0.79× |
+
+- 100% exact row and count parity across every query; live SSE traces confirmed `op:"Count"` on `hb30_spo` (`RangeCountEndpoint`) and server-side shard intersection/count on `hb30_entity` (`IntersectionEndpoint`), with zero RegionServer errors or warnings. HBase 3.0.0 and all temporary files were torn down and Stackable HBase 2.6.6 restored afterward.
+
 ## Phase 8.22 BSBM BI hotspots (O44), multi-client concurrency, RDF 1.2 benchmark, and live HBase Spark build
 
 **19 December 2026 · Client `1.1.2-SNAPSHOT` (Oracle GraalVM 25 PGO native executable, RocksDB) and 8-RS HBase 2.6.6 + 4-worker Spark 4.2.1 cluster (`hbspark_`, 10M triples)**
