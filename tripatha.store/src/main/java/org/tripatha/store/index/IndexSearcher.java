@@ -15,6 +15,7 @@
  */
 package org.tripatha.store.index;
 
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -22,34 +23,41 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.atomic.AtomicLong;
-
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.LookAheadIteration;
 
 import org.slf4j.LoggerFactory;
 
-import org.tripatha.store.trace.StoreTrace;
-import org.tripatha.store.StoreRdfConfiguration;
-import org.tripatha.store.RyaStoreDAO;
-import org.tripatha.store.index.geo.GeoRegion;
-import org.tripatha.store.index.text.TextCandidates;
+import org.tripatha.api.RdfCloudTripleStoreConfiguration;
 import org.tripatha.api.domain.RyaIRI;
 import org.tripatha.api.domain.RyaStatement;
 import org.tripatha.api.persist.RyaDAOException;
+import org.tripatha.store.RyaStoreDAO;
+import org.tripatha.store.StoreRdfConfiguration;
+import org.tripatha.store.index.geo.GeoRegion;
+import org.tripatha.store.index.text.TextCandidates;
 import org.tripatha.store.spi.Auths;
 import org.tripatha.store.spi.Cell;
 import org.tripatha.store.spi.CellScanner;
 import org.tripatha.store.spi.KeyRange;
 import org.tripatha.store.spi.ScanSpec;
 import org.tripatha.store.spi.Store;
+import org.tripatha.store.trace.StoreTrace;
+import org.tripatha.store.trace.Trace;
 
 /**
  * Runs an {@link IndexQuery} and returns the stored statements it points to.
@@ -59,21 +67,44 @@ import org.tripatha.store.spi.Store;
  * cells the user can see, once each, as a plain statement lookup would return them. An index
  * entry left behind by a failure costs a lookup and returns nothing.
  * <p>
- * Text queries: an {@code AND} is driven by its smallest operand and the others are checked with
- * exact-key lookups; operand sizes are estimated by reading up to {@value #PROBE_LIMIT} entries.
- * A word with more is sized by its posting count when the store's counts are complete
- * ({@link TextCounts}, ARCH.md 20.3.8, O6), so the rarer of two common words drives.
- * Results are produced lazily, so {@code LIMIT} and {@code ASK} stop early.
+ * Text queries: operand sizes are estimated by reading up to {@value #PROBE_LIMIT} entries; a
+ * word with more is sized by its posting count when the store's counts are complete
+ * ({@link TextCounts}, ARCH.md 20.3.8, O6), so the rarer of two common words drives. Large
+ * {@code AND} words within the backend's merge ratio ({@code query.join.mergeratio} /
+ * {@code Capabilities.lookupCost()}) are intersected by a streaming sorted merge with zero
+ * point lookups (ARCH.md 20.3.11, O43); more skewed operands are verified in growing chunks.
+ * Candidate resolution sorts each batch by {@code (subject, predicate)} for table locality,
+ * grows batch size from {@value #FIRST_RESOLVE_CHUNK} to {@value #MAX_RESOLVE_CHUNK}, spreads
+ * large batches across {@code query.join.lookupthreads}, and overlaps the next batch ahead of
+ * evaluation when {@code query.join.prefetchahead} is on. Results are produced lazily, so
+ * {@code LIMIT} and {@code ASK} stop early.
  */
 public final class IndexSearcher {
     /** Entries read per operand to estimate its size; smaller operands are kept in memory. */
     static final int PROBE_LIMIT = 1000;
-    /** Candidates checked against the other operands of an AND at a time. */
+    /** Candidates checked against the other operands of an AND on the first batch, doubling to {@value #MAX_VERIFY_CHUNK}. */
     static final int VERIFY_CHUNK = 1000;
-    /** Candidates resolved against the statement tables at a time. */
-    static final int RESOLVE_CHUNK = 1000;
-    private static final int THREADS = 4;
+    static final int MAX_VERIFY_CHUNK = 4000;
+    /** Candidates resolved against spo on the first batch, growing 4× up to {@value #MAX_RESOLVE_CHUNK}. */
+    static final int FIRST_RESOLVE_CHUNK = 256;
+    static final int MAX_RESOLVE_CHUNK = 16384;
     private static final AtomicLong SEARCHES = new AtomicLong();
+
+    private static final ExecutorService LOOKUP_THREADS = Executors.newCachedThreadPool(r -> {
+        final Thread t = new Thread(r, "tripatha-index-lookup");
+        t.setDaemon(true);
+        return t;
+    });
+    private static final ExecutorService AHEAD_THREADS = Executors.newCachedThreadPool(r -> {
+        final Thread t = new Thread(r, "tripatha-index-prefetch");
+        t.setDaemon(true);
+        return t;
+    });
+
+    private static final Comparator<RyaStatement> BY_SUBJECT_PREDICATE = (a, b) -> {
+        final int c = a.getSubject().getData().compareTo(b.getSubject().getData());
+        return c != 0 ? c : a.getPredicate().getData().compareTo(b.getPredicate().getData());
+    };
 
     private final RyaStoreDAO dao;
 
@@ -107,9 +138,17 @@ public final class IndexSearcher {
         private final String predicate;
         private final Collection<String> graphs;
         private final StoreRdfConfiguration conf;
-        private final List<CellScanner> scanners = new ArrayList<>();
+        private final int lookupThreads;
+        private final int lookupThreadKeys;
+        private final boolean prefetchAhead;
+        private final double mergeRatio;
+        private final Set<AutoCloseable> openScanners = ConcurrentHashMap.newKeySet();
         private final Map<TextCandidates, Leaf> leaves = new HashMap<>();
         private final Iterator<DocKey> candidates;
+        private volatile boolean closed;
+        private int resolveChunkSize = FIRST_RESOLVE_CHUNK;
+        private boolean exhausted;
+        private FutureTask<List<RyaStatement>> ahead;
         private Iterator<RyaStatement> resolved = Collections.emptyIterator();
 
         Search(final IndexQuery query, final String predicate, final Collection<String> graphs,
@@ -119,8 +158,16 @@ public final class IndexSearcher {
             this.predicate = predicate;
             this.graphs = graphs;
             this.conf = conf;
+            this.lookupThreads = conf.get(RdfCloudTripleStoreConfiguration.CONF_JOIN_LOOKUP_THREADS) != null
+                    ? conf.getJoinLookupThreads() : Math.max(1, store.capabilities().lookupThreads());
+            this.lookupThreadKeys = conf.getJoinLookupThreadKeys();
+            this.prefetchAhead = conf.get(RdfCloudTripleStoreConfiguration.CONF_JOIN_PREFETCH_AHEAD) != null
+                    ? conf.isJoinPrefetchAhead() : store.capabilities().lookupThreads() > 1;
+            this.mergeRatio = conf.get(RdfCloudTripleStoreConfiguration.CONF_JOIN_MERGE_RATIO) != null
+                    ? conf.getJoinMergeRatio() : store.capabilities().lookupCost();
             if (graphs != null && graphs.isEmpty()) {
                 this.candidates = Collections.emptyIterator();
+                this.exhausted = true;
             } else {
                 this.candidates = switch (query) {
                     case IndexQuery.Text t -> stream(t.candidates());
@@ -132,45 +179,248 @@ public final class IndexSearcher {
         @Override
         protected RyaStatement getNextElement() {
             while (!resolved.hasNext()) {
-                if (!candidates.hasNext()) {
+                if (closed) {
                     return null;
                 }
-                resolved = resolveChunk();
+                final List<RyaStatement> batch;
+                if (ahead != null) {
+                    batch = awaitAhead();
+                } else {
+                    if (exhausted || !candidates.hasNext()) {
+                        exhausted = true;
+                        return null;
+                    }
+                    batch = resolveNextChunk();
+                }
+                if (batch == null) {
+                    return null;
+                }
+                resolved = batch.iterator();
+                if (prefetchAhead && !exhausted && !closed) {
+                    startAhead();
+                }
             }
             return resolved.next();
         }
 
-        @Override
-        protected void handleClose() {
-            for (final CellScanner s : scanners) {
-                s.close();
+        private void startAhead() {
+            final Trace trace = StoreTrace.current();
+            final FutureTask<List<RyaStatement>> task = new FutureTask<>(() -> {
+                try (StoreTrace.Scope joined = StoreTrace.join(trace, "index prefetch ahead")) {
+                    if (closed || !candidates.hasNext()) {
+                        exhausted = true;
+                        return null;
+                    }
+                    return resolveNextChunk();
+                }
+            });
+            ahead = task;
+            try {
+                AHEAD_THREADS.execute(task);
+            } catch (final RuntimeException e) {
+                ahead = null;
+                throw e;
             }
-            scanners.clear();
         }
 
-        /** Reads the stored cells for the next candidates and keeps the ones they point to. */
-        private Iterator<RyaStatement> resolveChunk() {
-            final Set<DocKey> wanted = new HashSet<>();
-            final Map<String, RyaStatement> patterns = new LinkedHashMap<>();
-            while (wanted.size() < RESOLVE_CHUNK && candidates.hasNext()) {
-                final DocKey doc = candidates.next();
-                wanted.add(doc);
-                patterns.computeIfAbsent(doc.subject() + IndexKeys.SEP + doc.predicate(),
-                        k -> new RyaStatement(new RyaIRI(doc.subject()), new RyaIRI(doc.predicate()), null));
+        private List<RyaStatement> awaitAhead() {
+            final FutureTask<List<RyaStatement>> task = ahead;
+            ahead = null;
+            boolean interrupted = false;
+            try {
+                while (true) {
+                    try {
+                        return task.get();
+                    } catch (final InterruptedException e) {
+                        interrupted = true;
+                    } catch (final ExecutionException e) {
+                        final Throwable cause = e.getCause();
+                        if (cause instanceof RuntimeException r) {
+                            throw r;
+                        }
+                        if (cause instanceof Error err) {
+                            throw err;
+                        }
+                        throw new RyaDAOException(cause);
+                    }
+                }
+            } finally {
+                if (interrupted) {
+                    Thread.currentThread().interrupt();
+                }
             }
-            final List<RyaStatement> found = new ArrayList<>();
-            final int count = wanted.size();
-            final StoreTrace.Reason why = StoreTrace.reason(() -> "index hits: read " + count + " candidate"
-                    + (count == 1 ? "" : "s") + " from spo");
-            try (why; CloseableIteration<RyaStatement> cells = dao.getQueryEngine().batchQuery(patterns.values(), conf)) {
-                while (cells.hasNext()) {
-                    final RyaStatement st = cells.next();
-                    if (wanted.contains(IndexKeys.docKey(st))) {
-                        found.add(st);
+        }
+
+        @Override
+        protected void handleClose() {
+            closed = true;
+            closeTracked();
+            final FutureTask<List<RyaStatement>> task = ahead;
+            ahead = null;
+            if (task != null) {
+                boolean interrupted = false;
+                try {
+                    while (true) {
+                        try {
+                            task.get();
+                            break;
+                        } catch (final InterruptedException e) {
+                            interrupted = true;
+                        } catch (final ExecutionException ignored) {
+                            break;
+                        }
+                    }
+                } finally {
+                    if (interrupted) {
+                        Thread.currentThread().interrupt();
                     }
                 }
             }
-            return found.iterator();
+            closeTracked();
+        }
+
+        private void closeTracked() {
+            for (final AutoCloseable s : List.copyOf(openScanners)) {
+                if (openScanners.remove(s)) {
+                    try {
+                        s.close();
+                    } catch (final Exception ignored) {
+                    }
+                }
+            }
+        }
+
+        private <T extends AutoCloseable> T track(final T scanner) {
+            openScanners.add(scanner);
+            if (closed && openScanners.remove(scanner)) {
+                try {
+                    scanner.close();
+                } catch (final Exception ignored) {
+                }
+            }
+            return scanner;
+        }
+
+        private void untrackAndClose(final AutoCloseable scanner) {
+            openScanners.remove(scanner);
+            try {
+                scanner.close();
+            } catch (final Exception ignored) {
+            }
+        }
+
+        /**
+         * Reads the stored cells for the next chunk of candidates and keeps the ones they point to.
+         * Patterns are sorted by {@code (subject, predicate)} for {@code spo} locality and resolved
+         * in parallel slices when the batch is large enough.
+         */
+        private List<RyaStatement> resolveNextChunk() {
+            final int target = resolveChunkSize;
+            final Set<DocKey> wanted = new HashSet<>(Math.min(target * 2, 32768));
+            final Set<String> seenPairs = new HashSet<>(Math.min(target * 2, 32768));
+            final List<RyaStatement> patterns = new ArrayList<>(Math.min(target, 16384));
+            while (wanted.size() < target && !closed && candidates.hasNext()) {
+                final DocKey doc = candidates.next();
+                if (wanted.add(doc) && seenPairs.add(doc.subject() + IndexKeys.SEP + doc.predicate())) {
+                    patterns.add(new RyaStatement(new RyaIRI(doc.subject()), new RyaIRI(doc.predicate()), null));
+                }
+            }
+            if (wanted.size() < target) {
+                exhausted = true;
+            } else {
+                resolveChunkSize = Math.min(MAX_RESOLVE_CHUNK, target * 4);
+            }
+            if (patterns.isEmpty() || closed) {
+                return List.of();
+            }
+            if (patterns.size() > 1) {
+                patterns.sort(BY_SUBJECT_PREDICATE);
+            }
+            final int count = wanted.size();
+            final int chunks = Math.min(lookupThreads, Math.max(1, patterns.size() / lookupThreadKeys));
+            if (chunks <= 1) {
+                return resolveSlice(patterns, wanted, count);
+            }
+            return resolveInChunks(patterns, wanted, chunks);
+        }
+
+        private List<RyaStatement> resolveSlice(final List<RyaStatement> patterns, final Set<DocKey> wanted,
+                final int candidateCount) {
+            final List<RyaStatement> found = new ArrayList<>(Math.min(candidateCount, patterns.size()));
+            final MessageDigest sha = IndexKeys.sha256();
+            final StoreTrace.Reason why = StoreTrace.reason(() -> "index hits: read " + candidateCount + " candidate"
+                    + (candidateCount == 1 ? "" : "s") + " from spo");
+            CloseableIteration<RyaStatement> cells = null;
+            try (why) {
+                cells = track(dao.getQueryEngine().batchQuery(patterns, conf));
+                while (!closed && cells.hasNext()) {
+                    final RyaStatement st = cells.next();
+                    if (wanted.contains(IndexKeys.docKey(st, sha))) {
+                        found.add(st);
+                    }
+                }
+            } finally {
+                if (cells != null) {
+                    untrackAndClose(cells);
+                }
+            }
+            return found;
+        }
+
+        private List<RyaStatement> resolveInChunks(final List<RyaStatement> patterns, final Set<DocKey> wanted,
+                final int chunks) {
+            @SuppressWarnings("unchecked")
+            final List<RyaStatement>[] parts = new List[chunks];
+            final AtomicReference<Throwable> failure = new AtomicReference<>();
+            final CountDownLatch done = new CountDownLatch(chunks - 1);
+            final Trace trace = StoreTrace.current();
+            final String why = trace == null ? "" : trace.reason();
+            for (int c = 1; c < chunks; c++) {
+                final int part = c;
+                final List<RyaStatement> slice = patterns.subList(c * patterns.size() / chunks,
+                        (c + 1) * patterns.size() / chunks);
+                final String reason = (why.isEmpty() ? "" : why + " › ") + "index hits part " + (c + 1) + " of " + chunks;
+                try {
+                    LOOKUP_THREADS.execute(() -> {
+                        try (StoreTrace.Scope joined = StoreTrace.join(trace, reason)) {
+                            if (!closed) {
+                                parts[part] = resolveSlice(slice, wanted, slice.size());
+                            }
+                        } catch (final Throwable t) {
+                            failure.compareAndSet(null, t);
+                        } finally {
+                            done.countDown();
+                        }
+                    });
+                } catch (final RuntimeException e) {
+                    failure.compareAndSet(null, e);
+                    done.countDown();
+                }
+            }
+            try {
+                final List<RyaStatement> first = patterns.subList(0, patterns.size() / chunks);
+                if (!closed) {
+                    parts[0] = resolveSlice(first, wanted, first.size());
+                }
+            } catch (final Throwable t) {
+                failure.compareAndSet(null, t);
+            } finally {
+                awaitUninterruptibly(done);
+            }
+            rethrow(failure.get());
+            int total = 0;
+            for (final List<RyaStatement> part : parts) {
+                if (part != null) {
+                    total += part.size();
+                }
+            }
+            final List<RyaStatement> merged = new ArrayList<>(total);
+            for (final List<RyaStatement> part : parts) {
+                if (part != null) {
+                    merged.addAll(part);
+                }
+            }
+            return merged;
         }
 
         // ---- geo ----
@@ -226,20 +476,58 @@ public final class IndexSearcher {
         private Iterator<DocKey> intersect(final TextCandidates.AllOf and) {
             final List<TextCandidates> operands = new ArrayList<>(and.operands());
             operands.sort(Comparator.comparingDouble(this::estimate).thenComparingInt(Search::rank));
-            final Iterator<DocKey> driver = stream(operands.get(0));
-            final List<TextCandidates> others = operands.subList(1, operands.size());
+            final TextCandidates first = operands.get(0);
+            final List<TextCandidates.Word> merged = new ArrayList<>();
+            final List<TextCandidates> others = new ArrayList<>();
+            if (first instanceof TextCandidates.Word driverWord && !leaf(driverWord).isSmall() && mergeRatio > 0) {
+                final double driverEst = leaf(driverWord).estimate();
+                for (int i = 1; i < operands.size(); i++) {
+                    final TextCandidates op = operands.get(i);
+                    if (op instanceof TextCandidates.Word w && !leaf(w).isSmall()) {
+                        final double otherEst = leaf(w).estimate();
+                        if (Double.isFinite(driverEst) && Double.isFinite(otherEst)
+                                && otherEst <= mergeRatio * driverEst) {
+                            merged.add(w);
+                            continue;
+                        }
+                    }
+                    others.add(op);
+                }
+            } else {
+                others.addAll(operands.subList(1, operands.size()));
+            }
+            final Iterator<DocKey> driver;
+            if (merged.isEmpty()) {
+                driver = stream(first);
+            } else {
+                final List<Iterator<DocKey>> streams = new ArrayList<>(merged.size() + 1);
+                streams.add(leaf(first).stream());
+                for (final TextCandidates.Word w : merged) {
+                    streams.add(leaf(w).stream());
+                }
+                StoreTrace.note("text index", () -> "sorted merge of " + streams.size() + " words (ratio <= " + mergeRatio + ")");
+                driver = mergeSorted(streams);
+            }
+            if (others.isEmpty()) {
+                return driver;
+            }
             return new Iterator<>() {
                 private Iterator<DocKey> chunk = Collections.emptyIterator();
+                private int chunkSize = VERIFY_CHUNK;
 
                 @Override
                 public boolean hasNext() {
-                    while (!chunk.hasNext() && driver.hasNext()) {
+                    while (!chunk.hasNext() && !closed && driver.hasNext()) {
+                        final int limit = chunkSize;
                         Set<DocKey> keep = new LinkedHashSet<>();
-                        while (keep.size() < VERIFY_CHUNK && driver.hasNext()) {
+                        while (keep.size() < limit && !closed && driver.hasNext()) {
                             keep.add(driver.next());
                         }
+                        if (keep.size() >= limit) {
+                            chunkSize = Math.min(MAX_VERIFY_CHUNK, limit * 2);
+                        }
                         for (final TextCandidates other : others) {
-                            if (keep.isEmpty()) {
+                            if (keep.isEmpty() || closed) {
                                 break;
                             }
                             keep = verify(other, keep);
@@ -309,19 +597,72 @@ public final class IndexSearcher {
             for (final DocKey d : docs) {
                 ranges.add(IndexKeys.entryRange(word, d));
             }
-            final Set<DocKey> present = new HashSet<>();
-            final StoreTrace.Reason why = StoreTrace.reason(() -> "text index: check " + docs.size() + " candidate"
-                    + (docs.size() == 1 ? "" : "s") + " for the word '" + word + "'");
-            try (why; CellScanner scanner = store.batchScan(table, ranges, ScanSpec.builder(auths).threads(THREADS).build())) {
-                while (scanner.hasNext()) {
+            // Accumulo and HBase parallelize batchScan internally using spec.threads(); RocksDB
+            // runs one native iterator per batchScan, so split ranges across lookupThreads there.
+            final int chunks = "rocksdb".equals(store.backend())
+                    ? Math.min(lookupThreads, Math.max(1, ranges.size() / lookupThreadKeys)) : 1;
+            if (chunks <= 1) {
+                return retain(docs, probeSlice(word, ranges));
+            }
+            final Set<DocKey> present = ConcurrentHashMap.newKeySet(docs.size());
+            final AtomicReference<Throwable> failure = new AtomicReference<>();
+            final CountDownLatch done = new CountDownLatch(chunks - 1);
+            final Trace trace = StoreTrace.current();
+            final String why = trace == null ? "" : trace.reason();
+            for (int c = 1; c < chunks; c++) {
+                final List<KeyRange> slice = ranges.subList(c * ranges.size() / chunks,
+                        (c + 1) * ranges.size() / chunks);
+                final String reason = (why.isEmpty() ? "" : why + " › ") + "text probe part " + (c + 1) + " of " + chunks;
+                try {
+                    LOOKUP_THREADS.execute(() -> {
+                        try (StoreTrace.Scope joined = StoreTrace.join(trace, reason)) {
+                            if (!closed) {
+                                present.addAll(probeSlice(word, slice));
+                            }
+                        } catch (final Throwable t) {
+                            failure.compareAndSet(null, t);
+                        } finally {
+                            done.countDown();
+                        }
+                    });
+                } catch (final RuntimeException e) {
+                    failure.compareAndSet(null, e);
+                    done.countDown();
+                }
+            }
+            try {
+                if (!closed) {
+                    present.addAll(probeSlice(word, ranges.subList(0, ranges.size() / chunks)));
+                }
+            } catch (final Throwable t) {
+                failure.compareAndSet(null, t);
+            } finally {
+                awaitUninterruptibly(done);
+            }
+            rethrow(failure.get());
+            return retain(docs, present);
+        }
+
+        private Set<DocKey> probeSlice(final String word, final List<KeyRange> ranges) {
+            final Set<DocKey> present = new HashSet<>(ranges.size());
+            final StoreTrace.Reason why = StoreTrace.reason(() -> "text index: check " + ranges.size() + " candidate"
+                    + (ranges.size() == 1 ? "" : "s") + " for the word '" + word + "'");
+            CellScanner scanner = null;
+            try (why) {
+                scanner = track(store.batchScan(table, ranges, spec().threads(lookupThreads).build()));
+                while (!closed && scanner.hasNext()) {
                     present.add(IndexKeys.docKey(scanner.next()));
                 }
             } catch (final RyaDAOException e) {
                 throw e;
             } catch (final Exception e) {
                 throw new RyaDAOException(e);
+            } finally {
+                if (scanner != null) {
+                    untrackAndClose(scanner);
+                }
             }
-            return retain(docs, present);
+            return present;
         }
 
         private Leaf leaf(final TextCandidates node) {
@@ -395,20 +736,25 @@ public final class IndexSearcher {
                 }
                 probed = true;
                 final Set<DocKey> seen = new LinkedHashSet<>();
+                CellScanner scanner = null;
                 try (StoreTrace.Reason why = StoreTrace.reason(() -> "text index: size up " + label
-                        + " (read at most " + (PROBE_LIMIT + 1) + " entries)");
-                        CellScanner scanner = store.scan(table, range, spec().build())) {
+                        + " (read at most " + (PROBE_LIMIT + 1) + " entries)")) {
+                    scanner = track(store.scan(table, range, spec().build()));
                     final Iterator<DocKey> it = docKeys(scanner, prefix);
-                    while (it.hasNext() && seen.size() <= PROBE_LIMIT) {
+                    while (!closed && it.hasNext() && seen.size() <= PROBE_LIMIT) {
                         seen.add(it.next());
                     }
-                    if (seen.size() <= PROBE_LIMIT) {
+                    if (!closed && seen.size() <= PROBE_LIMIT) {
                         entries = seen;
                     }
                 } catch (final RyaDAOException e) {
                     throw e;
                 } catch (final Exception e) {
                     throw new RyaDAOException(e);
+                } finally {
+                    if (scanner != null) {
+                        untrackAndClose(scanner);
+                    }
                 }
             }
 
@@ -426,15 +772,11 @@ public final class IndexSearcher {
         // ---- plumbing ----
 
         private CellScanner scanner(final KeyRange range) {
-            final CellScanner scanner = store.scan(table, range, spec().build());
-            scanners.add(scanner);
-            return scanner;
+            return track(store.scan(table, range, spec().build()));
         }
 
         private CellScanner batchScanner(final List<KeyRange> ranges) {
-            final CellScanner scanner = store.batchScan(table, ranges, spec().threads(THREADS).build());
-            scanners.add(scanner);
-            return scanner;
+            return track(store.batchScan(table, ranges, spec().threads(lookupThreads).build()));
         }
 
         /** The query's labels, and only the asked-for graphs (column families). */
@@ -450,13 +792,14 @@ public final class IndexSearcher {
 
         /** Index entries as document keys, dropping other predicates when the range can't. */
         private Iterator<DocKey> docKeys(final Iterator<Cell> entries, final boolean checkPredicate) {
+            final String known = !checkPredicate ? predicate : null;
             return new Iterator<>() {
                 private DocKey next;
 
                 @Override
                 public boolean hasNext() {
-                    while (next == null && entries.hasNext()) {
-                        final DocKey d = IndexKeys.docKey(entries.next());
+                    while (next == null && !closed && entries.hasNext()) {
+                        final DocKey d = IndexKeys.docKey(entries.next(), known);
                         if (!checkPredicate || predicate == null || predicate.equals(d.predicate())) {
                             next = d;
                         }
@@ -474,6 +817,121 @@ public final class IndexSearcher {
                     return d;
                 }
             };
+        }
+    }
+
+    /**
+     * Streaming sorted intersection of {@code DocKey} iterators that are each in strict ascending
+     * {@link IndexKeys#compareDocKey} order (as every single-word {@link IndexKeys#termRange} scan
+     * wrapped in {@link #withoutAdjacentRepeats} is).
+     */
+    static Iterator<DocKey> mergeSorted(final List<Iterator<DocKey>> streams) {
+        if (streams.isEmpty()) {
+            return Collections.emptyIterator();
+        }
+        if (streams.size() == 1) {
+            return streams.get(0);
+        }
+        final int n = streams.size();
+        final DocKey[] heads = new DocKey[n];
+        for (int i = 0; i < n; i++) {
+            if (!streams.get(i).hasNext()) {
+                return Collections.emptyIterator();
+            }
+            heads[i] = streams.get(i).next();
+        }
+        return new Iterator<>() {
+            private DocKey next;
+            private boolean done;
+
+            @Override
+            public boolean hasNext() {
+                if (next != null) {
+                    return true;
+                }
+                if (done) {
+                    return false;
+                }
+                DocKey target = heads[0];
+                int i = 1;
+                while (i < n) {
+                    final int cmp = IndexKeys.compareDocKey(heads[i], target);
+                    if (cmp == 0) {
+                        i++;
+                    } else if (cmp < 0) {
+                        final Iterator<DocKey> it = streams.get(i);
+                        while (true) {
+                            if (!it.hasNext()) {
+                                done = true;
+                                return false;
+                            }
+                            heads[i] = it.next();
+                            final int c = IndexKeys.compareDocKey(heads[i], target);
+                            if (c == 0) {
+                                i++;
+                                break;
+                            }
+                            if (c > 0) {
+                                target = heads[i];
+                                i = 0;
+                                break;
+                            }
+                        }
+                    } else {
+                        target = heads[i];
+                        i = 0;
+                    }
+                }
+                next = target;
+                for (int k = 0; k < n; k++) {
+                    if (streams.get(k).hasNext()) {
+                        heads[k] = streams.get(k).next();
+                    } else {
+                        done = true;
+                    }
+                }
+                return true;
+            }
+
+            @Override
+            public DocKey next() {
+                if (!hasNext()) {
+                    throw new NoSuchElementException();
+                }
+                final DocKey d = next;
+                next = null;
+                return d;
+            }
+        };
+    }
+
+    private static void awaitUninterruptibly(final CountDownLatch latch) {
+        boolean interrupted = false;
+        try {
+            while (true) {
+                try {
+                    latch.await();
+                    return;
+                } catch (final InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private static void rethrow(final Throwable failed) {
+        if (failed instanceof RuntimeException e) {
+            throw e;
+        }
+        if (failed instanceof Error e) {
+            throw e;
+        }
+        if (failed != null) {
+            throw new RyaDAOException(failed);
         }
     }
 

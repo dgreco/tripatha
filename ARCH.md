@@ -1598,9 +1598,9 @@ alice AND (bob OR caro*) AND NOT "old draft"
   - **Complete:** they are, when the `ns` record `text.counts` holds the index's definition. A store created with the index has it; a redefinition drops it until a rebuild counts again.
   - **Drift:** a re-inserted statement counts twice, a graph drop doesn't adjust them, and a delete made while a rebuild's sort runs may leave one low. So they only order operands, never below the probe's limit. `query.textcounts=false` turns them off.
   - **Read rights:** an account that may not read `textcount` (Accumulo grants each table) still searches, and plans as without the counts.
-- **AND:** the operand with the smallest estimate *drives*: its entries are streamed in chunks of 1000 (`VERIFY_CHUNK`), and each chunk is checked against the other operands. A check is an in-memory lookup if the operand is small, or one exact-key lookup per candidate in the index if not. A large prefix lets everything through, since the filter checks it anyway.
+- **AND:** the operand with the smallest estimate *drives*. When the driver and one or more other large `Word` operands have finite posting counts within `query.join.mergeratio` (from `Capabilities.lookupCost()`), they are intersected by a streaming sorted merge in `DocKey` key order with zero point probes (O43, [section 20.3.11](#20311-broad-text-and-geo-search-o43)). Any remaining operands are verified in chunks growing from 1000 (`VERIFY_CHUNK`) to 4000 (`MAX_VERIFY_CHUNK`), using an in-memory lookup when small or exact-key probes (parallelized across `query.join.lookupthreads`) when large. A large prefix lets everything through, since the filter checks it anyway.
 - **OR:** the union of its operands, without repeats.
-- **Resolve:** candidates are resolved in chunks of 1000 (`RESOLVE_CHUNK`). One `batchQuery` on `spo` fetches each candidate's (subject, predicate) cells, and only the cells whose graph, qualifier and object hash match a candidate are kept.
+- **Resolve:** candidates are resolved in chunks growing 4× from 256 (`FIRST_RESOLVE_CHUNK`) to 16,384 (`MAX_RESOLVE_CHUNK`), sorted by `(subject, predicate)` for `spo` locality, split into contiguous slices across `query.join.lookupthreads`, and prefetched ahead of filter evaluation when `query.join.prefetchahead` is on (O43). Each slice reuses one `SHA-256` digest per thread and keeps only the `spo` cells whose graph, qualifier and object hash match a candidate.
 
 ### 15.5 Geo cells
 
@@ -1680,6 +1680,7 @@ flowchart TD
 4. **At evaluation**, `RyaEvaluationStrategy` runs the pattern with RDF4J's own statement-pattern step over an `IndexTripleSource`:
    - neither subject nor object is bound: `IndexSearcher` searches the index;
    - otherwise (the pattern sits on the right of a join): a plain store lookup, which is cheaper and goes through the batched-join cache.
+   For `geof:sfWithin`, `sfContains`, `sfIntersects` and `sfDisjoint` with one constant `geo:wktLiteral`, `RyaEvaluationStrategy.prepare(FunctionCall)` wraps the constant shape in JTS `PreparedGeometry` once per query (`PreparedGeoFunction`, O43) so the exact filter does not re-parse the constant WKT or rebuild a JTS `RelateOp` graph per row.
 
 The index is **not** used when:
 - the query sets Tripatha's `query.limit` (SPARQL `LIMIT` is fine);
@@ -2113,6 +2114,7 @@ Each optimization has a short tag, such as `O26`, by which the code, the commit 
 | 20.3.8 | Text planning from posting counts | O6 | [15.4](#154-text-queries-and-their-candidates) |
 | 20.3.9 | Approximate counts from the counters | O8 | [11.4](#114-graph-sizes-from-the-counters), [11.5](#115-class-and-predicate-sizes) |
 | 20.3.10 | Value-range histograms | O36 | [12.9](#129-comparisons-as-value-ranges) |
+| 20.3.11 | Broad text and geo search | O43 | [15.4](#154-text-queries-and-their-candidates), [15.7](#157-the-query-side-step-by-step) |
 | **20.4** | **Stars: merged, then intersected in the servers** | | |
 | 20.4.1 | Merge joins | O22 | [13.6](#136-merge-joins-a-stars-constant-patterns-intersected) |
 | 20.4.2 | Slices, and subjects only | O24 | [13.6](#136-merge-joins-a-stars-constant-patterns-intersected) |
@@ -2620,6 +2622,32 @@ These measurements show similar times across the refactor. The broad range read 
 **500M and 1B Accumulo cluster measurements (2026-12-14 & 2026-12-16, [Phase 8.7](PERFORMANCE-REVIEW.md#phase-87-value-range-histograms-o36-on-500m-accumulo), [Phase 8.9](PERFORMANCE-REVIEW.md#phase-89-1b-accumulo-spark-load-m3-500m--1b-scaling-and-o36-histograms)).** Backfilling `b500m_` (8 tablet servers) via `backfillValueHistograms()` took 940.5 s. On `class-value-mid` (`?v > 40`, 265,142 rows), planning entries dropped from 1,000,004 to 316, the histogram estimate (1,098,321 < 2.91M `observedProperty`) flipped the plan from `SubjectMergeJoin` to driving from `ValueRangePattern` + prefetch, and total work dropped from 6,814,932 to 2,460,814 cells (**222.2 s vs 439.3 s p50, 1.98× faster**). On `class-value-wide`, planning entries dropped from 1,000,004 to 316 while keeping `SubjectMergeJoin` (5,815,244 vs 6,814,932 cells). Below-cap `class-value` (6.17 vs 6.22 s) and `class-value-int` (15.85 vs 16.08 s) were unchanged. At **1B** (`b1b_`, histograms built inline by Spark), `class-value-mid` (532,897 rows) again dropped planning entries to **317** (histogram estimate `2,196,076` < `5.83M` `observedProperty`) and completed cleanly (`4.92M` entries), whereas `nohist` timed out at 900 s; below-cap `class-value` (22,202 rows) and `class-value-int` (21,334 rows) remained unchanged.
 
 **Verified:** `ValueHistogramsTest` (ordering, accuracy within 1.5% on continuous ranges, exact integer point masses, NaN/Inf, dateTime windows), `ValueRangeIT` (with/without histograms, visibility labels, backfill on RocksDB and Accumulo), `PlanningReadsIT`, `BulkBuildLeftOutTest`, `LoaderIT` (bulk vs load cell-by-cell), and `SparkBuildIT` (Spark build vs load cell-by-cell, `h` included). Cluster measurements at 1B remain under open questions below.
+
+#### 20.3.11 Broad text and geo search (O43)
+
+**The problem.** Selective index searches (`text`, 78 rows) return in milliseconds, but broad full-text `AND` (`text-and`, 7,028 rows at 10M / ~700K at 1B) and bounding-box geo queries (`geo`, 13,432 rows at 10M / ~1.34M at 1B) hit four compounding bottlenecks:
+1. `IndexSearcher.intersect` always verified other large `Word` operands with fixed 1,000-key point probes on 4 threads (omitting the graph column-family filter), firing hundreds of thousands of random point lookups on `b1b_text`.
+2. `IndexSearcher.resolveChunk` fetched `spo` in synchronous 1,000-candidate batches on `conf.getNumThreads()` (default 2, single-threaded on RocksDB), in raw geohash order for `geo` (scattering lookups across all tablets/regions), and called `MessageDigest.getInstance("SHA-256")` on every statement.
+3. Exact filter verification on every candidate spent 77% of `text-and` CPU in `TextAnalyzer` (`Character.UnicodeScript.of` binary-searching the script table for every ASCII character, plus three `Normalizer.normalize` passes and per-row `HashSet` construction in `TextQuery.matches`).
+4. RDF4J's stock `GeometricRelationFunction` re-parsed the constant WKT polygon and built a fresh JTS `RelateOp` `GeometryGraph` on every candidate row (~50% of `geo` CPU).
+
+**How it works:**
+- **Sorted merge for comparable `AND` words (`IndexSearcher.mergeSorted`):** every single-word `termRange` scan returns `DocKey`s in strict ascending unsigned UTF-8 key order `(predicate, subject, objectHash, graph, qualifier)`. When the driver and peer large `Word` operands have finite posting counts (`TextCounts`, O6) within `query.join.mergeratio` (`Capabilities.lookupCost()`: 8 RocksDB, 20 HBase, 35 Accumulo), `IndexSearcher` intersects them in a streaming sorted merge with zero point lookups. More skewed operands still probe, with `spec()` graph filters, `lookupThreads` parallelism (chunked on RocksDB), and chunks growing `1,000 → 4,000`.
+- **Subject-sorted parallel `spo` resolution with prefetch-ahead (`IndexSearcher`):** candidate chunks grow 4× from `256` (preserving low `LIMIT` latency) to `16,384`, sort unique `(subject, predicate)` patterns for `spo` locality, split across `query.join.lookupthreads` (reusing one `SHA-256` `MessageDigest` per slice), and resolve chunk *k+1* asynchronously ahead of filter evaluation when `query.join.prefetchahead` is on. All open scanners are tracked for immediate cross-thread cancellation on timeout or early close.
+- **ASCII fast paths in `TextAnalyzer` & `TextQuery`:** `isSingleCharacterWord` skips `UnicodeScript.of` below `U+3000`; `TextAnalyzer.tokens` uses a single-pass ASCII path; `TextQuery.matches` evaluates flat `Term` / `And(Term…)` / `Or(Term…)` over pure ASCII without allocating token lists or `HashSet`s, falling back to the full Unicode path on any code unit `>= 0x80` (`TextAnalyzer.VERSION` unchanged).
+- **Prepared constant-shape GeoSPARQL filters (`PreparedGeoFunction`, `RyaEvaluationStrategy.prepare(FunctionCall)`):** for `geof:sfWithin`, `sfContains`, `sfIntersects`, and `sfDisjoint` with one constant `geo:wktLiteral`, compiles the constant geometry once per query with JTS `PreparedGeometryFactory.prepare` and fast-parses plain `POINT(lon lat)` literals strictly inside `(-180, 180) × [-90, 90]`, falling back to Spatial4j's `WKTReader` for all other shapes and dateline boundaries.
+
+**Measured (10M RocksDB, Java 25, 3 warm-ups + 10 timed runs, identical row/range/cell counts):**
+
+| Query | Rows | Before p50 (ms) | After p50 (ms) | Delta | Query CPU before → after (ms) |
+|---|---:|---:|---:|---:|---:|
+| `text` | 78 | 2.3 | **2.1** | **−10 %** | 2.3 → 2.1 |
+| `text-and` | 7,028 | 114.9 | **37.0** | **−68 % (3.1×)** | 112.5 → **12.9** (−89 %) |
+| `geo` | 13,432 | 133.1 | **63.2** | **−53 % (2.1×)** | 131.9 → **14.4** (−89 %) |
+
+With `query.join.mergeratio=35` (Accumulo's default `lookupCost`) on 10M RocksDB, `text-and` switches to sorted merge (`14,447 → 7,035` ranges, zero point probes), while at RocksDB's `lookupCost=8` the 20:1 ratio stays on parallel probing (`37.0` vs `91.2 ms`).
+
+**Verified:** `TextAnalyzerTest` (exhaustive `U+0000..U+2FFF` script guard + ASCII/Unicode parity), `TextQueryTest`, `IndexKeysTest`, `IndexSearcherTest`, `PreparedGeoFunctionTest` (exact parity with stock RDF4J across relations, argument orders, dateline, invalid WKT), and `TextPlanningIT`, `TextSearchIT`, `GeoSearchIT` across RocksDB, Accumulo, and HBase.
 
 ### 20.4 Stars: merged, then intersected in the servers
 
