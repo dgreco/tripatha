@@ -34,6 +34,7 @@ import org.junit.jupiter.api.Test;
 import org.tripatha.store.spi.Auths;
 import org.tripatha.store.spi.KeyRange;
 import org.tripatha.store.spi.ScanSpec;
+import org.tripatha.store.spi.TableKind;
 import org.tripatha.store.spi.WriterOptions;
 
 /** What the store asks Accumulo to run on its servers, and how a trace shows it. */
@@ -114,5 +115,19 @@ public class AccumuloStoreTest {
         eventual.intersect("t", List.of(new byte[] {'0'}), List.of(new byte[] {'a'}), ScanSpec.of(Auths.NONE)).close();
         eventual.deleteVisible("t", List.of(KeyRange.all()), ScanSpec.of(Auths.NONE), WriterOptions.DEFAULT);
         assertEquals(List.of("Scanner:EVENTUAL", "BatchScanner:EVENTUAL", "BatchScanner:EVENTUAL"), calls);
+    }
+
+    @Test
+    public void counterTablesAttachCombinerAtomicallyAtCreation() {
+        final var counterProps = AccumuloStore.newTableConfiguration(TableKind.COUNTERS).getProperties();
+        assertTrue(counterProps.keySet().stream().anyMatch(k -> k.contains("scan." + AccumuloStore.COMBINER_NAME)),
+                counterProps.toString());
+        assertTrue(counterProps.keySet().stream().anyMatch(k -> k.contains("minc." + AccumuloStore.COMBINER_NAME)),
+                counterProps.toString());
+        assertTrue(counterProps.keySet().stream().anyMatch(k -> k.contains("majc." + AccumuloStore.COMBINER_NAME)),
+                counterProps.toString());
+        final var stmtProps = AccumuloStore.newTableConfiguration(TableKind.STATEMENTS).getProperties();
+        assertTrue(stmtProps.keySet().stream().noneMatch(k -> k.contains(AccumuloStore.COMBINER_NAME)),
+                stmtProps.toString());
     }
 }
