@@ -70,6 +70,11 @@ public final class CompareBench {
     private static final Pattern INTEGER = Pattern.compile("^\"(-?\\d+)\"\\^\\^<http://www\\.w3\\.org/2001/XMLSchema#integer>$");
     /** A WatDiv query file's name: the template's shape and number, then the instance. */
     private static final Pattern TEMPLATE = Pattern.compile("^([LSFC])(\\d+)-(\\d+)$");
+    /** A BSBM query file's name: E (explore) or B (BI), template number, then instance. */
+    private static final Pattern BSBM_TEMPLATE = Pattern.compile("^([EB])(\\d+)-(\\d+)$");
+    /** A SPARQL graph query ({@code CONSTRUCT} or {@code DESCRIBE}) after leading comments, {@code BASE}, and {@code PREFIX} lines. */
+    private static final Pattern GRAPH_QUERY = Pattern.compile(
+            "(?is)^(?:\\s*(?:#[^\\n]*\\n|BASE\\s*<[^>]*>|PREFIX\\s+[^:\\s]*:\\s*<[^>]*>))*\\s*(?:CONSTRUCT|DESCRIBE)\\b");
     private static final String SHAPES = "LSFC";
     private static final Map<String, String> SHAPE_NAMES = Map.of("L", "linear", "S", "star", "F", "snowflake", "C", "complex");
 
@@ -178,14 +183,15 @@ public final class CompareBench {
                     throw new IllegalStateException("clearing the cache answered " + cleared.statusCode());
                 }
             }
+            final boolean graph = isGraphQuery(q.sparql());
             final long t0 = System.nanoTime();
-            final HttpResponse<InputStream> response = http.send(request(e, q.sparql()), HttpResponse.BodyHandlers.ofInputStream());
+            final HttpResponse<InputStream> response = http.send(request(e, q.sparql(), graph), HttpResponse.BodyHandlers.ofInputStream());
             try (InputStream body = response.body()) {
                 if (response.statusCode() != 200) {
                     return new Run(-1, 0, "HTTP " + response.statusCode() + ": "
                             + abbreviate(new String(body.readNBytes(400), StandardCharsets.UTF_8)));
                 }
-                final long count = countRows(body);
+                final long count = graph ? countLines(body) : countRows(body);
                 return new Run(count, (System.nanoTime() - t0) / 1e6, null);
             }
         } catch (final HttpTimeoutException ex) {
@@ -199,9 +205,18 @@ public final class CompareBench {
     }
 
     private HttpRequest request(final Endpoint e, final String sparql) {
+        return request(e, sparql, false);
+    }
+
+    private HttpRequest request(final Endpoint e, final String sparql, final boolean graph) {
         return HttpRequest.newBuilder(e.query()).timeout(Duration.ofSeconds(settings.timeoutSeconds))
-                .header("Content-Type", "application/sparql-query; charset=utf-8").header("Accept", "text/tab-separated-values")
+                .header("Content-Type", "application/sparql-query; charset=utf-8")
+                .header("Accept", graph ? "application/n-triples" : "text/tab-separated-values")
                 .POST(HttpRequest.BodyPublishers.ofString(sparql, StandardCharsets.UTF_8)).build();
+    }
+
+    static boolean isGraphQuery(final String sparql) {
+        return GRAPH_QUERY.matcher(sparql).find();
     }
 
     /**
@@ -246,20 +261,28 @@ public final class CompareBench {
 
     /** The rows of a TSV result: its lines, less the header. A literal's line breaks are escaped in TSV. */
     static long countRows(final InputStream body) throws IOException {
+        return Math.max(0, countLines(body) - 1);
+    }
+
+    /** Non-empty lines of a stream (N-Triples statements, or TSV lines including the header). */
+    static long countLines(final InputStream body) throws IOException {
         final byte[] buffer = new byte[1 << 16];
         long lines = 0;
-        boolean open = false;
+        boolean nonEmpty = false;
         for (int n; (n = body.read(buffer)) > 0;) {
             for (int i = 0; i < n; i++) {
-                if (buffer[i] == '\n') {
-                    lines++;
-                    open = false;
-                } else {
-                    open = true;
+                final byte b = buffer[i];
+                if (b == '\n') {
+                    if (nonEmpty) {
+                        lines++;
+                        nonEmpty = false;
+                    }
+                } else if (b != '\r' && b != ' ' && b != '\t') {
+                    nonEmpty = true;
                 }
             }
         }
-        return Math.max(0, lines + (open ? 1 : 0) - 1);
+        return lines + (nonEmpty ? 1 : 0);
     }
 
     /** The {@code .rq} files of a directory, in WatDiv's order when they are named after its templates. */
@@ -276,7 +299,7 @@ public final class CompareBench {
         return out;
     }
 
-    /** WatDiv's order: L, S, F, C, then the template's number, then the instance; other names after, by name. */
+    /** WatDiv's order (L, S, F, C), or BSBM's order (E, B), then template number, then instance; other names after. */
     static int watDivOrder(final Query a, final Query b) {
         final Matcher x = TEMPLATE.matcher(a.name());
         final Matcher y = TEMPLATE.matcher(b.name());
@@ -284,6 +307,13 @@ public final class CompareBench {
             int c = Integer.compare(SHAPES.indexOf(x.group(1)), SHAPES.indexOf(y.group(1)));
             c = c != 0 ? c : Integer.compare(Integer.parseInt(x.group(2)), Integer.parseInt(y.group(2)));
             return c != 0 ? c : Integer.compare(Integer.parseInt(x.group(3)), Integer.parseInt(y.group(3)));
+        }
+        final Matcher bx = BSBM_TEMPLATE.matcher(a.name());
+        final Matcher by = BSBM_TEMPLATE.matcher(b.name());
+        if (bx.matches() && by.matches()) {
+            int c = Integer.compare("EB".indexOf(bx.group(1)), "EB".indexOf(by.group(1)));
+            c = c != 0 ? c : Integer.compare(Integer.parseInt(bx.group(2)), Integer.parseInt(by.group(2)));
+            return c != 0 ? c : Integer.compare(Integer.parseInt(bx.group(3)), Integer.parseInt(by.group(3)));
         }
         return x.matches() != y.matches() ? (x.matches() ? -1 : 1) : a.name().compareTo(b.name());
     }
@@ -378,6 +408,7 @@ public final class CompareBench {
         final Map<String, List<Double>> comparable = new LinkedHashMap<>();
         engines.forEach(e -> comparable.put(e, new ArrayList<>()));
         final Map<String, Map<String, List<Double>>> byShape = new TreeMap<>(Comparator.comparingInt(SHAPES::indexOf));
+        final Map<String, Map<String, List<Double>>> byTemplate = new LinkedHashMap<>();
         for (final String q : suite) {
             final Map<String, Outcome> byEngine = new LinkedHashMap<>();
             all.forEach(r -> byEngine.put(r.engine(), r.outcomes().getOrDefault(q, new Outcome(-1, 0, 0, "not run"))));
@@ -399,6 +430,13 @@ public final class CompareBench {
                     if (m.matches()) {
                         byShape.computeIfAbsent(m.group(1), k -> new LinkedHashMap<>()).computeIfAbsent(e, k -> new ArrayList<>())
                                 .add(o.p50());
+                    } else {
+                        final Matcher bm = BSBM_TEMPLATE.matcher(q);
+                        if (bm.matches()) {
+                            final String tpl = bm.group(1) + String.format(Locale.ROOT, "%02d", Integer.parseInt(bm.group(2)));
+                            byTemplate.computeIfAbsent(tpl, k -> new LinkedHashMap<>()).computeIfAbsent(e, k -> new ArrayList<>())
+                                    .add(o.p50());
+                        }
                     }
                 }
             }
@@ -423,6 +461,22 @@ public final class CompareBench {
             byShape.forEach((shape, byEngine) -> {
                 md.append("| ").append(SHAPE_NAMES.get(shape)).append(" | ").append(byEngine.get(reference).size());
                 engines.forEach(e -> md.append(String.format(Locale.ROOT, " | %.1f", geometricMean(byEngine.getOrDefault(e, List.of())))));
+                md.append(" |\n");
+            });
+        }
+        if (!byTemplate.isEmpty()) {
+            md.append("\nBy query template (geometric mean of the p50s, comparable queries only):\n\n| Template | Queries | ")
+                    .append(String.join(" | ", engines));
+            engines.stream().skip(1).forEach(e -> md.append(" | ").append(e).append(" / ").append(reference));
+            md.append(" |\n|---|---|").append("---|".repeat(engines.size() * 2 - 1)).append('\n');
+            byTemplate.forEach((tpl, byEngine) -> {
+                final double refG = geometricMean(byEngine.getOrDefault(reference, List.of()));
+                md.append("| ").append(tpl).append(" | ").append(byEngine.get(reference).size());
+                engines.forEach(e -> md.append(String.format(Locale.ROOT, " | %.1f", geometricMean(byEngine.getOrDefault(e, List.of())))));
+                engines.stream().skip(1).forEach(e -> {
+                    final double g = geometricMean(byEngine.getOrDefault(e, List.of()));
+                    md.append(" | ").append(refG > 0 ? String.format(Locale.ROOT, "%.2f", g / refG) : "");
+                });
                 md.append(" |\n");
             });
         }
