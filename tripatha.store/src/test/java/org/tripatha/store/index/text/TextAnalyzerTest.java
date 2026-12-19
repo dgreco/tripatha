@@ -74,4 +74,28 @@ class TextAnalyzerTest {
         }
         assertTrue(TextAnalyzer.terms("  ...  ").isEmpty());
     }
+
+    @Test
+    void asciiFastPathMatchesUnicodePath() {
+        final StringBuilder allAscii = new StringBuilder();
+        for (int c = 0; c < 128; c++) {
+            allAscii.append((char) c);
+        }
+        for (final String sample : List.of("", "   ", "abc", "ABC", "Hello, WORLD! 123_456 e-mail",
+                "a".repeat(80) + " " + "B".repeat(80), allAscii.toString(), "quick\tbrown\nfox\r\n99")) {
+            // Appending a non-ASCII space (U+00A0) forces the full Unicode path without adding a token.
+            assertEquals(TextAnalyzer.tokens(sample + "\u00A0"), TextAnalyzer.tokens(sample), sample);
+        }
+    }
+
+    @Test
+    void singleCharacterWordThresholdCoversAllUnicodeCodePoints() {
+        for (int cp = 0; cp < 0x3000; cp++) {
+            final int codePoint = cp;
+            assertFalse(Character.isIdeographic(codePoint),
+                    () -> "ideographic below 0x3000: U+" + Integer.toHexString(codePoint));
+            assertFalse(Character.UnicodeScript.of(codePoint) == Character.UnicodeScript.HIRAGANA,
+                    () -> "hiragana below 0x3000: U+" + Integer.toHexString(codePoint));
+        }
+    }
 }
