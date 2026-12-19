@@ -257,9 +257,10 @@ jobs:
         env:
           GITHUB_ACTOR: ${{ github.actor }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: >-
-          mvn -B -ntp deploy -DskipTests -DskipITs
-          -pl .,tripatha.api,tripatha.store,tripatha.accumulo,tripatha.accumulo.iterators,tripatha.hbase,tripatha.hbase.coprocessor,tripatha.hbase.bulk,tripatha.rocksdb,tripatha.sail
+        run: |
+          mvn -B -ntp install -DskipTests -DskipITs -pl tripatha.test -am
+          mvn -B -ntp deploy -DskipTests -DskipITs \
+            -pl .,tripatha.api,tripatha.store,tripatha.accumulo,tripatha.accumulo.iterators,tripatha.hbase,tripatha.hbase.coprocessor,tripatha.hbase.bulk,tripatha.rocksdb,tripatha.sail
 
   publish-release:
     name: Attach artifacts to GitHub Release
