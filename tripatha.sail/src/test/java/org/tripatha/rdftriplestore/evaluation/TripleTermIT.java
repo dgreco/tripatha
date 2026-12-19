@@ -277,6 +277,26 @@ public class TripleTermIT extends RyaSailITBase {
         assertEquals(Set.of("urn:x1"), column("SELECT ?r WHERE { ?r rdf:reifies <<( :alic ?p ?o )>> }", "r"));
     }
 
+    @Test
+    public void runtimeBoundTripleTermSubjectNarrowsSecondHopScan() {
+        update(PREFIXES + """
+                INSERT DATA {
+                  :r_bob rdf:reifies <<( :bob :likes :tea )>> .
+                  :r_carol rdf:reifies <<( :carol :likes :coffee )>> .
+                }""");
+        final String query = "SELECT DISTINCT ?mid ?o WHERE { ?r1 rdf:reifies <<( :alice :knows ?mid )>> . ?r2 rdf:reifies <<( ?mid :likes ?o )>> }";
+        final List<TraceEvent> events = new ArrayList<>();
+        final Map<Map<String, Value>, Integer> rows;
+        try (StoreTrace.Scope scope = StoreTrace.start(events::add)) {
+            rows = counted(repo, query);
+        }
+        assertEquals(2, rows.size());
+        final long rangeScans = events.stream().filter(e -> e instanceof TraceEvent.ScanStart)
+                .map(e -> ((TraceEvent.ScanStart) e).reason())
+                .filter(r -> r.contains("triple terms: only statements about")).count();
+        assertTrue(rangeScans >= 2, "expected narrowed triple-term range scan on both hops: " + events);
+    }
+
     private static Set<String> withoutBlankNodes(final Set<String> values) {
         values.removeIf(v -> v.startsWith(org.tripatha.api.domain.RyaSchema.BNODE_NAMESPACE));
         return values;
