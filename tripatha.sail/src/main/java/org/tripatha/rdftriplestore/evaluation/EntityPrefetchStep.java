@@ -26,6 +26,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.tripatha.rdftriplestore.RdfCloudTripleStoreConnection.StoreTripleSource;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
@@ -93,12 +94,13 @@ final class EntityPrefetchStep implements QueryEvaluationStep {
         /** Rows whose lookups are in memory, to hand on. */
         private final Deque<BindingSet> ready = new ArrayDeque<>();
         private int window = sizes.first();
-        private StoreTripleSource<?>.Prefetch prefetch;
+        private final AtomicReference<StoreTripleSource<?>.Prefetch> prefetch = new AtomicReference<>();
         private final boolean fetchAheadOn = source.getConf().isJoinPrefetchAhead();
         /** Windows handed on so far: fetching ahead starts once the first one is used up. */
         private int windows;
         /** The next window, being fetched on another thread; null when none is. */
-        private Ahead ahead;
+        private final AtomicReference<Ahead> ahead = new AtomicReference<>();
+        private volatile boolean closed;
 
         PrefetchingIteration(final CloseableIteration<BindingSet> rows) {
             this.rows = rows;
@@ -106,25 +108,32 @@ final class EntityPrefetchStep implements QueryEvaluationStep {
 
         @Override
         protected BindingSet getNextElement() {
+            if (closed) {
+                return null;
+            }
             if (ready.isEmpty()) {
                 release();
-                if (ahead != null) {
-                    takeAhead();
+                if (closed) {
+                    return null;
+                }
+                final Ahead nextAhead = ahead.getAndSet(null);
+                if (nextAhead != null) {
+                    takeAhead(nextAhead);
                 } else {
-                    while (pending.size() < window && rows.hasNext()) {
+                    while (pending.size() < window && !closed && rows.hasNext()) {
                         pending.add(rows.next());
                     }
-                    if (pending.isEmpty()) {
+                    if (closed || pending.isEmpty()) {
                         return null;
                     }
                     fetchAhead();
                 }
                 windows++;
-                if (fetchAheadOn && windows >= 2 && pending.isEmpty()) {
+                if (fetchAheadOn && windows >= 2 && pending.isEmpty() && !closed) {
                     startAhead();
                 }
             }
-            return ready.poll();
+            return closed ? null : ready.poll();
         }
 
         /**
@@ -133,10 +142,10 @@ final class EntityPrefetchStep implements QueryEvaluationStep {
          */
         private void startAhead() {
             final List<BindingSet> next = new ArrayList<>(window);
-            while (next.size() < window && rows.hasNext()) {
+            while (next.size() < window && !closed && rows.hasNext()) {
                 next.add(rows.next());
             }
-            if (next.isEmpty()) {
+            if (closed || next.isEmpty()) {
                 return;
             }
             final Trace trace = StoreTrace.current();
@@ -144,6 +153,9 @@ final class EntityPrefetchStep implements QueryEvaluationStep {
             final String reason = (why.isEmpty() ? "" : why + " › ") + "the next window, fetched on a thread of its own";
             final FutureTask<Fetched> task = new FutureTask<>(() -> {
                 try (StoreTrace.Scope joined = StoreTrace.join(trace, reason)) {
+                    if (closed) {
+                        return new Fetched(null, false);
+                    }
                     final Set<LookupKey> keys = new LinkedHashSet<>();
                     final Set<LookupKey> counted = new LinkedHashSet<>();
                     keysFor(next, keys, counted);
@@ -156,21 +168,27 @@ final class EntityPrefetchStep implements QueryEvaluationStep {
                     return new Fetched(fetched, fetched == null);
                 }
             });
-            ahead = new Ahead(next, task);
+            final Ahead created = new Ahead(next, task);
+            ahead.set(created);
+            if (closed) {
+                ahead.compareAndSet(created, null);
+                return;
+            }
             AHEAD_THREADS.execute(task);
         }
 
         /** Hands on the next window fetched ahead: its statements held, or its rows fetched here if they were too many to hold. */
-        private void takeAhead() {
-            final Ahead a = ahead;
-            ahead = null;
+        private void takeAhead(final Ahead a) {
             final Fetched result = a.await();
+            if (closed) {
+                return;
+            }
             if (result.overflow()) {
                 pending.addAll(a.rows());
                 fetchAhead();
                 return;
             }
-            prefetch = result.batch() == null ? null : source.hold(result.batch());
+            setPrefetch(result.batch() == null ? null : source.hold(result.batch()));
             ready.addAll(a.rows());
             window = sizes.grow(a.rows().size());
         }
@@ -178,7 +196,7 @@ final class EntityPrefetchStep implements QueryEvaluationStep {
         /** Fetches for all pending rows, or for as large a first part of them as fits, and readies those rows. */
         private void fetchAhead() {
             int n = pending.size();
-            while (true) {
+            while (!closed) {
                 final List<BindingSet> head = head(n);
                 final Set<LookupKey> keys = new LinkedHashSet<>();
                 final Set<LookupKey> counted = new LinkedHashSet<>();
@@ -188,7 +206,7 @@ final class EntityPrefetchStep implements QueryEvaluationStep {
                         : source.prefetch(keys, counted, () -> "entity prefetch: " + (keys.size() + counted.size())
                                 + " lookups for " + head.size() + " row" + (head.size() == 1 ? "" : "s") + " fetched together");
                 if (fetched == null || !fetched.isOverflow() || n == 1) {
-                    prefetch = fetched;
+                    setPrefetch(fetched);
                     for (int i = 0; i < n; i++) {
                         ready.add(pending.poll());
                     }
@@ -196,6 +214,16 @@ final class EntityPrefetchStep implements QueryEvaluationStep {
                     return;
                 }
                 n /= 2;
+            }
+        }
+
+        private void setPrefetch(final StoreTripleSource<?>.Prefetch next) {
+            final StoreTripleSource<?>.Prefetch prev = prefetch.getAndSet(next);
+            if (prev != null) {
+                prev.close();
+            }
+            if (closed) {
+                release();
             }
         }
 
@@ -227,19 +255,20 @@ final class EntityPrefetchStep implements QueryEvaluationStep {
         }
 
         private void release() {
-            if (prefetch != null) {
-                prefetch.close();
-                prefetch = null;
+            final StoreTripleSource<?>.Prefetch p = prefetch.getAndSet(null);
+            if (p != null) {
+                p.close();
             }
         }
 
         @Override
         protected void handleClose() {
+            closed = true;
             try {
-                if (ahead != null) {
+                final Ahead a = ahead.getAndSet(null);
+                if (a != null) {
                     // Its scans must end before the query does, and with it the connection's store.
-                    ahead.awaitQuietly();
-                    ahead = null;
+                    a.awaitQuietly();
                 }
                 release();
             } finally {
