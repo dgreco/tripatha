@@ -7,7 +7,13 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - '**.md'
+      - '.github/workflows/release.yml'
   pull_request:
+    paths-ignore:
+      - '**.md'
+      - '.github/workflows/release.yml'
   workflow_dispatch:
 
 permissions:
@@ -126,9 +132,22 @@ jobs:
           path: site
 
   hbase:
-    name: Integration tests on HBase
+    name: Integration tests on HBase (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: store & sail
+            modules: tripatha.test,tripatha.sail
+            extra: ""
+          - label: loader, sparql & spark
+            modules: tripatha.loader,tripatha.sparql,tripatha.spark
+            extra: ""
+          - label: increment counters
+            modules: tripatha.test
+            extra: -Dtripatha.test.hbaseCounters=increment
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
 
@@ -137,31 +156,23 @@ jobs:
           distribution: temurin
           java-version: '25'
 
-      # A cache of this job's own. setup-java's cache has one key for every job, saved once, by the
-      # first to finish: the RocksDB job's, without JaCoCo, so the coverage build fetched it from
-      # Maven Central on every run, and failed when Central rate-limited.
       - uses: actions/cache@v6
         with:
           path: ~/.m2/repository
-          key: maven-${{ github.job }}-${{ hashFiles('**/pom.xml') }}
-          restore-keys: maven-${{ github.job }}-
+          key: maven-hbase-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-hbase-
 
       - name: Build
         run: mvn -B -ntp install -DskipTests -DskipITs
 
-      # The store, Sail, loader, endpoint and Spark ITs, with HBase counters summed by Tripatha's coprocessor (the default)...
-      - name: Test on HBase (coprocessor counters)
-        run: mvn -B -ntp verify -pl tripatha.test,tripatha.sail,tripatha.loader,tripatha.sparql,tripatha.spark -Dtripatha.test.backend=hbase
-
-      # ...and the store-level ITs again with HBase increments, the mode for clusters without the coprocessor.
-      - name: Test on HBase (increment counters)
-        run: mvn -B -ntp verify -pl tripatha.test -Dtripatha.test.backend=hbase -Dtripatha.test.hbaseCounters=increment
+      - name: Test on HBase (${{ matrix.label }})
+        run: mvn -B -ntp verify -pl ${{ matrix.modules }} -Dtripatha.test.backend=hbase ${{ matrix.extra }}
 
       - name: Upload test reports
         if: ${{ failure() }}
         uses: actions/upload-artifact@v7
         with:
-          name: hbase-test-reports
+          name: hbase-test-reports-${{ strategy.job-index }}
           path: |
             */target/surefire-reports/
             */target/failsafe-reports/

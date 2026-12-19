@@ -600,10 +600,10 @@ footer a:hover { color: var(--fg); }
       <div class="features">
         <div class="feature"><h3>SPARQL 1.2 and RDF 1.2</h3><p>Triple terms, reified and annotated statements, and literals with a text direction, on every backend.</p></div>
         <div class="feature"><h3>Text and GeoSPARQL</h3><p><code>text:matches</code> and <code>geof:</code> filters, sped up by optional indexes that honour labels.</p></div>
-        <div class="feature"><h3>Inference at query time</h3><p>OWL and RDFS rewrites over an ontology loaded in memory, with nothing materialized — on a 2.91M LUBM benchmark, <code>owl:SymmetricProperty</code> runs in 0.4 ms, 2-hop <code>owl:TransitiveProperty</code> in 0.7 ms, and 300k inferred <code>COUNT</code> in 198 ms.</p></div>
-        <div class="feature"><h3>Counts in a few reads</h3><p><code>stats:approxSize</code>, <code>stats:approxInstances</code> and <code>stats:approxTriples</code> answer from the statistics.</p></div>
+        <div class="feature"><h3>Inference at query time</h3><p>OWL and RDFS rewrites over an ontology loaded in memory, with nothing materialized — on a 2.91M LUBM benchmark, all 40 queries average 1.9 ms geo-mean (0.4–5.6 ms on 7 of 8 reasoning shapes, 153 ms for 300k inferred <code>COUNT</code>).</p></div>
+        <div class="feature"><h3>Streaming HTTP bulk ingest</h3><p>Stream N-Triples, N-Quads, Turtle, TriG, RDF/XML or JSON-LD (plain or <code>gzip</code>) straight to <code>POST /sparql/data</code> at 121k triples/s with bounded heap and optional per-request visibility labels.</p></div>
         <div class="feature"><h3>Live trace, cancel &amp; metrics</h3><p>Add <code>trace=</code> to stream scans and plans live, cancel running queries via <code>POST /sparql/cancel/{id}</code> (or the trace drawer's Cancel button), and scrape Prometheus metrics from <code>GET /metrics</code>.</p></div>
-        <div class="feature"><h3>An embeddable Sail</h3><p>Use it inside your own Java application through RDF4J (published to GitHub Packages), or run the standalone SPARQL Protocol endpoint.</p></div>
+        <div class="feature"><h3>An embeddable Sail</h3><p>Use it inside your own Java application through RDF4J (published to GitHub Packages), or run the standalone SPARQL Protocol endpoint with instant <code>stats:approx*</code> counts.</p></div>
       </div>
     </div>
   </section>
