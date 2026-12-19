@@ -1,5 +1,53 @@
 # Tripatha performance review
 
+## Phase 8.21 BSBM 10M Explore + BI comparison and stale `UNION` `Filter` scope cleanup
+
+**19 December 2026 · Client `1.1.2-SNAPSHOT` / `1.2.0-SNAPSHOT` (Oracle GraalVM 25 PGO native executable, RocksDB) · BSBM v0.2 (`-pc 28500`, `10,102,032` statements, seed `808080`) vs QLever v0.7.0 and Oxigraph 0.5.14**
+
+**Added [compare-bsbm.sh](tripatha.loader/compare-bsbm.sh) (plus `CONSTRUCT`/`DESCRIBE` N-Triples support and per-template summaries in `CompareBench`) to compare Tripatha's single-node RocksDB native binary against QLever v0.7.0 and Oxigraph 0.5.14 on the Berlin SPARQL Benchmark (BSBM v0.2), exercising range `FILTER`s, deep `OPTIONAL`s, `UNION`, `ORDER BY`/`LIMIT`, `CONSTRUCT`, and `GROUP BY` BI analytics. Profiling BSBM Explore `E04` uncovered and fixed a stale `Filter.variableScopeChange` flag left by RDF4J's `FilterOptimizer` inside `UNION` arms (`LeftDeepJoinOptimizer.ScopeCleaner`), cutting `E04` **30.4× (`27.4 → 0.9 ms`, `44,307 → 35` cells)** and making Tripatha #1 overall on BSBM Explore (`1.5 ms` vs Oxigraph `1.6 ms` and QLever `13.4 ms`, **8.97× faster than QLever**).**
+
+### Load & storage footprint (10,102,032 BSBM statements)
+
+| Engine | Load / index time | Disk footprint | Explore post-run RSS | BI post-run RSS |
+|---|---:|---:|---:|---:|
+| **Tripatha (RocksDB native, PGO)** | 125 s (`122.6k` stmts/s + compact) | 3.44 GB (spo/po/osp + entity + eval + histograms) | 1,658 MB | **334 MB** |
+| **QLever v0.7.0** | 8 s | 0.39 GB | 189 MB | 414 MB |
+| **Oxigraph 0.5.14** | 13 s | 1.75 GB | 155 MB | 478 MB |
+
+### BSBM Explore (`compare-20261219-140630.md`, 3 warm-up + 10 timed runs, 55/60 comparable)
+
+| Template | Queries | Tripatha (ms) | QLever v0.7.0 (ms) | Oxigraph 0.5.14 (ms) | QLever / Tripatha | Oxigraph / Tripatha |
+|---|---:|---:|---:|---:|---:|---:|
+| `E01` (star + range `FILTER` + `ORDER BY LIMIT 10`) | 5 | **0.8** | 5.9 | **0.8** | 7.65× | 1.06× |
+| `E02` (15-triple star + 3 `OPTIONAL`) | 5 | 1.0 | 8.9 | **0.7** | 8.69× | 0.72× |
+| `E03` (2 range `FILTER`s + `OPTIONAL !BOUND`) | 5 | **0.8** | 7.5 | 1.5 | 9.45× | 1.91× |
+| `E04` (`UNION` of two E01-like stars; `27.4 → 0.9 ms`) | 5 | **0.9** | 15.1 | 1.2 | 16.10× | 1.28× |
+| `E05` (similarity join + 2 arithmetic filters) | 5 | 23.6 | **10.1** | 37.2 | 0.43× | 1.58× |
+| `E06` (`REGEX` over 28,500 product labels) | 5 | 67.0 | **31.3** | 134.8 | 0.47× | 2.01× |
+| `E07` (nested `OPTIONAL`s + date `FILTER`) | 5 | 1.1 | 49.0 | **0.8** | 45.08× | 0.74× |
+| `E08` (4 `OPTIONAL`s + `langMatches` + `LIMIT 20`) | 5 | **0.6** | 19.4 | **0.6** | 31.83× | 0.91× |
+| `E10` (`deliveryDays` + date `FILTER` + `ORDER BY`) | 5 | 1.0 | 83.7 | **0.7** | 87.89× | 0.70× |
+| `E11` (unbound predicate `UNION`) | 5 | **0.3** | 2.7 | 0.4 | 8.44× | 1.19× |
+| `E12` (`CONSTRUCT` product export) | 5 | 0.5 | 6.5 | **0.3** | 14.01× | 0.75× |
+| **Geo-mean p50 (55 comparable)** | **55** | **1.5** | **13.4 (8.97×)** | **1.6 (1.09×)** | | |
+
+- `E09` (`DESCRIBE`) is excluded from the geo-mean because RDF4J returns symmetric CBD (`16–43` triples) while QLever and Oxigraph return outgoing-only CBD (`6` triples); latencies were Tripatha `0.5 ms`, Oxigraph `0.3 ms`, QLever `2.6 ms`.
+- Before `LeftDeepJoinOptimizer.ScopeCleaner` (`compare-20261219-132300.md`), `E04` took `27.4 ms` (`44,307` cells scanned via `HashJoinIteration` due to stale `Filter.variableScopeChange=true` copied from the `UNION` arm), giving `1.8 ms` overall. Clearing the stale scope flag for self-contained `Filter(StatementPattern)` nodes dropped `E04` to **`0.9 ms`** (`35` cells) and overall Explore to **`1.5 ms`**.
+
+### BSBM Business Intelligence (`compare-20261219-135652.md`, 1 warm-up + 3 timed runs, 30 s cap, 15/24 comparable)
+
+| Template | Comparable | Tripatha (ms) | QLever v0.7.0 (ms) | Oxigraph 0.5.14 (ms) | QLever / Tripatha | Oxigraph / Tripatha |
+|---|---:|---:|---:|---:|---:|---:|
+| `B01` (top product types by country reviews) | 1/3 | 14,612.0 | **11.6** | 676.3 | 0.00× | 0.05× |
+| `B02` (products sharing most features) | 3/3 | 5,925.3 | **91.8** | 13,774.6 | 0.02× | **2.32×** |
+| `B03` (month-over-month review ratio) | 3/3 | 2,143.4 | **6.4** | 2,312.9 | 0.00× | **1.08×** |
+| `B04` (feature price-premium ratio, `NOT EXISTS`) | 2/3 | 581.3 | **220.2** | 621.6 | 0.38× | **1.07×** |
+| `B06` (reviewers >1.5× avg, 4-way `UNION`) | 3/3 | 14.9 | 13.5 | **7.7** | 0.91× | 0.51× |
+| `B08` (vendor cheap/expensive offer ratio) | 3/3 | 1,852.4 | **354.2** | 3,019.2 | 0.19× | **1.63×** |
+| **Geo-mean p50 (15 comparable)** | **15** | **901.8** | **47.2 (0.05×)** | **860.1 (0.95×)** | | |
+
+- QLever's columnar, vectorized engine dominates full-graph BI aggregations (`47.2 ms`). Between the two RocksDB stores, Tripatha and Oxigraph are closely matched (`901.8` vs `860.1 ms`), with Tripatha ahead on `B02` (**2.32×**), `B08` (**1.63×**), `B03` (**1.08×**), and `B04` (**1.07×**) while using less resident memory (`334` vs `478 MB`). `B07` timed out at 30 s on both Tripatha and Oxigraph (`17–19 ms` on QLever), `B04-03` timed out on all three, and `B05` differed on RDF4J's `HashJoinIteration` handling of unbound `GROUP BY ?country`.
+
 ## Phase 8.20 Atomic table pre-splitting on HBase/Accumulo, Accumulo `SummingCombiner` creation fix, and broad text/geo search optimizations (O43)
 
 **19 December 2026 · Client `1.1.1-SNAPSHOT` / `1.2.0-SNAPSHOT` · 8-RS HBase 2.6.6 cluster (`hbfast_` & `hbo43_`, 10M / 176 regions) and 10M local RocksDB (`JoinBench`)**
