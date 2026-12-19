@@ -19,6 +19,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.HexFormat;
 import java.util.List;
@@ -52,26 +53,82 @@ public final class IndexKeys {
     private IndexKeys() {
     }
 
+    /** A fresh SHA-256 digest instance for reuse across many {@link #docKey(RyaStatement, MessageDigest)} calls. */
+    public static MessageDigest sha256() {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (final NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
     /** First 8 bytes of SHA-256 of the object's Tripatha encoding (value and type), as 16 hex digits. */
     public static String objectHash(final RyaType object) {
+        return objectHash(object, sha256());
+    }
+
+    /** Same as {@link #objectHash(RyaType)}, reusing {@code sha} to avoid JCA lookups on every hit. */
+    static String objectHash(final RyaType object, final MessageDigest sha) {
         try {
             final byte[][] parts = RyaContext.getInstance().serializeType(object);
-            final MessageDigest sha = MessageDigest.getInstance("SHA-256");
+            sha.reset();
             sha.update(parts[0]);
             sha.update(parts[1]);
             final byte[] digest = sha.digest();
             return HEX.formatHex(digest, 0, 8);
-        } catch (final NoSuchAlgorithmException e) {
-            throw new IllegalStateException(e);
         } catch (final Exception e) {
             throw new IllegalArgumentException("Cannot encode " + object, e);
         }
     }
 
     public static DocKey docKey(final RyaStatement st) {
-        return new DocKey(st.getPredicate().getData(), st.getSubject().getData(), objectHash(st.getObject()),
+        return docKey(st, sha256());
+    }
+
+    static DocKey docKey(final RyaStatement st, final MessageDigest sha) {
+        return new DocKey(st.getPredicate().getData(), st.getSubject().getData(), objectHash(st.getObject(), sha),
                 st.getContext() == null ? "" : st.getContext().getData(),
                 st.getQualifer() == null ? "" : st.getQualifer());
+    }
+
+    /**
+     * Compares two {@link DocKey}s in the exact key order of a single-term index scan:
+     * {@code predicate 0x00 subject 0x00 objectHash}, then family ({@code graph}), then qualifier.
+     */
+    static int compareDocKey(final DocKey a, final DocKey b) {
+        int c = compareUnsignedUtf8(a.predicate(), b.predicate());
+        if (c != 0) {
+            return c;
+        }
+        c = compareUnsignedUtf8(a.subject(), b.subject());
+        if (c != 0) {
+            return c;
+        }
+        c = compareUnsignedUtf8(a.objectHash(), b.objectHash());
+        if (c != 0) {
+            return c;
+        }
+        c = compareUnsignedUtf8(a.graph(), b.graph());
+        return c != 0 ? c : compareUnsignedUtf8(a.qualifier(), b.qualifier());
+    }
+
+    /** Unsigned UTF-8 byte comparison without allocating when the first differing character is below U+D800. */
+    static int compareUnsignedUtf8(final String a, final String b) {
+        if (a == b) {
+            return 0;
+        }
+        final int n = Math.min(a.length(), b.length());
+        for (int i = 0; i < n; i++) {
+            final char c1 = a.charAt(i);
+            final char c2 = b.charAt(i);
+            if (c1 != c2) {
+                if (c1 < 0xD800 && c2 < 0xD800) {
+                    return c1 - c2;
+                }
+                return Arrays.compareUnsigned(utf8(a), utf8(b));
+            }
+        }
+        return Integer.compare(a.length(), b.length());
     }
 
     public static String row(final String termOrCell, final DocKey doc) {
@@ -85,6 +142,10 @@ public final class IndexKeys {
     }
 
     public static DocKey docKey(final Cell cell) {
+        return docKey(cell, null);
+    }
+
+    static DocKey docKey(final Cell cell, final String knownPredicate) {
         final String row = new String(cell.row(), StandardCharsets.UTF_8);
         final int a = row.indexOf(SEP);
         final int b = row.indexOf(SEP, a + 1);
@@ -92,8 +153,12 @@ public final class IndexKeys {
         if (a < 0 || b < 0 || c < 0) {
             throw new IllegalArgumentException("Not an index row: " + row);
         }
-        return new DocKey(row.substring(a + 1, b), row.substring(b + 1, c), row.substring(c + 1),
-                new String(cell.family(), StandardCharsets.UTF_8), new String(cell.qualifier(), StandardCharsets.UTF_8));
+        final String pred = knownPredicate != null ? knownPredicate : row.substring(a + 1, b);
+        final byte[] cf = cell.family();
+        final byte[] cq = cell.qualifier();
+        return new DocKey(pred, row.substring(b + 1, c), row.substring(c + 1),
+                cf.length == 0 ? "" : new String(cf, StandardCharsets.UTF_8),
+                cq.length == 0 ? "" : new String(cq, StandardCharsets.UTF_8));
     }
 
     /** Puts (or deletes) for a statement indexed under {@code terms}. */

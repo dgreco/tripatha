@@ -47,6 +47,72 @@ public final class TextAnalyzer {
 
     /** The words of {@code text} in order, repeats included (used for phrase matching). */
     public static List<String> tokens(final String text) {
+        final List<String> ascii = asciiTokens(text);
+        return ascii != null ? ascii : unicodeTokens(text);
+    }
+
+    /**
+     * Single-pass fast path for pure ASCII text (ARCH.md 20.3.11, O43): NFKD/NFC, accent
+     * stripping, letter folding and CJK/Hiragana checks are all no-ops below U+0080, so ASCII
+     * letters and digits are split and lowercased without allocating intermediate strings.
+     * Returns {@code null} as soon as a non-ASCII character is seen.
+     */
+    private static List<String> asciiTokens(final String text) {
+        final int len = text.length();
+        final List<String> tokens = new ArrayList<>();
+        int start = -1;
+        boolean hasUpper = false;
+        char[] lower = null;
+        for (int i = 0; i < len; i++) {
+            final char c = text.charAt(i);
+            if (c >= 0x80) {
+                return null;
+            }
+            final boolean isUpper = c >= 'A' && c <= 'Z';
+            if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || isUpper) {
+                if (start < 0) {
+                    start = i;
+                    hasUpper = isUpper;
+                } else if (isUpper) {
+                    hasUpper = true;
+                }
+            } else if (start >= 0) {
+                final int wlen = Math.min(i - start, MAX_TERM);
+                if (!hasUpper) {
+                    tokens.add(text.substring(start, start + wlen));
+                } else {
+                    if (lower == null) {
+                        lower = new char[MAX_TERM];
+                    }
+                    for (int j = 0; j < wlen; j++) {
+                        final char ch = text.charAt(start + j);
+                        lower[j] = ch >= 'A' && ch <= 'Z' ? (char) (ch + 32) : ch;
+                    }
+                    tokens.add(new String(lower, 0, wlen));
+                }
+                start = -1;
+                hasUpper = false;
+            }
+        }
+        if (start >= 0) {
+            final int wlen = Math.min(len - start, MAX_TERM);
+            if (!hasUpper) {
+                tokens.add(text.substring(start, start + wlen));
+            } else {
+                if (lower == null) {
+                    lower = new char[MAX_TERM];
+                }
+                for (int j = 0; j < wlen; j++) {
+                    final char ch = text.charAt(start + j);
+                    lower[j] = ch >= 'A' && ch <= 'Z' ? (char) (ch + 32) : ch;
+                }
+                tokens.add(new String(lower, 0, wlen));
+            }
+        }
+        return tokens;
+    }
+
+    private static List<String> unicodeTokens(final String text) {
         final String normalized = normalize(text);
         final List<String> tokens = new ArrayList<>();
         final StringBuilder word = new StringBuilder();
@@ -122,6 +188,11 @@ public final class TextAnalyzer {
     }
 
     private static boolean isSingleCharacterWord(final int cp) {
+        // Every ideograph and Hiragana code point is >= U+3000; skipping UnicodeScript.of below
+        // that avoids a binary search over the Unicode script table on every Latin/European letter.
+        if (cp < 0x3000) {
+            return false;
+        }
         return Character.isIdeographic(cp) || Character.UnicodeScript.of(cp) == Character.UnicodeScript.HIRAGANA;
     }
 

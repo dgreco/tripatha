@@ -96,4 +96,29 @@ class IndexKeysTest {
         final IndexState state = new IndexState(IndexState.Status.BUILDING, "text/1;max=64;preds=");
         assertEquals(state, IndexState.decode(state.encode()));
     }
+
+    @Test
+    void unsignedUtf8ComparisonMatchesByteOrder() {
+        final List<String> samples = List.of("", "a", "ab", "b", "urn:a", "urn:a1", "urn:b",
+                "café", "東京", "\uE000", "\uFFFF", "\uD83D\uDE00", "a\uE000", "a\uD83D\uDE00");
+        for (final String a : samples) {
+            for (final String b : samples) {
+                final int expected = Integer.signum(java.util.Arrays.compareUnsigned(
+                        a.getBytes(StandardCharsets.UTF_8), b.getBytes(StandardCharsets.UTF_8)));
+                final int actual = Integer.signum(IndexKeys.compareUnsignedUtf8(a, b));
+                assertEquals(expected, actual, () -> a + " vs " + b);
+            }
+        }
+    }
+
+    @Test
+    void reusedMessageDigestProducesIdenticalDocKeys() {
+        final java.security.MessageDigest sha = IndexKeys.sha256();
+        for (final RyaStatement st : List.of(
+                new RyaStatement(S, P, new RyaType("first")),
+                new RyaStatement(S, P, new RyaType(RDF.LANGSTRING, "second", "en")),
+                new RyaStatement(S, P, new RyaType("first"), new RyaIRI("urn:g"), "q"))) {
+            assertEquals(IndexKeys.docKey(st), IndexKeys.docKey(st, sha));
+        }
+    }
 }
