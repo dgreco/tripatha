@@ -1,5 +1,29 @@
 # Tripatha performance review
 
+## Phase 8.20 Atomic table pre-splitting on HBase/Accumulo, Accumulo `SummingCombiner` creation fix, and broad text/geo search optimizations (O43)
+
+**19 December 2026 · Client `1.2.0-SNAPSHOT` (`dc14cf0` + O43) · 8-RS HBase 2.6.6 cluster (`hbfast_`, 10M / 176 regions) and 10M local RocksDB (`JoinBench`)**
+
+**Three engineering tracks landed after the `v1.1.0` release: (1) attaching `SummingCombiner` atomically at Accumulo table creation eliminated an intermittent `SparkBuildIT` multi-write counter race; (2) creating freshly prepared tables with their planned splits atomically (`TableAdmin.create(table, kind, splits)`) cut 10M HBase `prepare` time 2.8× (`315–333 s → 114 s`) with immediate uniform region distribution across all 8 region servers; and (3) O43 broad full-text and geospatial search optimizations cut 10M RocksDB `text-and` latency 3.1× (`114.9 → 37.0 ms`, −89% query CPU) and `geo` latency 2.1× (`133.1 → 63.2 ms`, −89% query CPU), while adding sorted merge intersection (eliminating point probes when `other <= mergeRatio * driver`) and subject-sorted parallel `spo` resolution with prefetch-ahead.**
+
+### Atomic fast pre-splitting (`hbfast_`, 8-RS HBase 2.6.6)
+
+- **Mechanism:** Added `TableAdmin.create(table, kind, splits)` using `Admin.createTable(desc, splitKeys)` on HBase and `NewTableConfiguration.withSplits(...)` on Accumulo, wired into `RyaStoreDAO.setInitialSplits(...)`, `IndexManager`, and `Prepare` (pre-planning splits before `dao.init()` on fresh non-RocksDB stores).
+- **Live 8-RS HBase validation (`hbfast_`, 10M target, `--splits 31 --entity-shards 16`, 176 regions total):** `prepare` dropped from `315–333 s` (`hb10m_` / `hbl10m_` iterative `splitRegionAsync` rounds) to **`114 s`** (**2.8× faster**), landing immediately balanced at `4` regions/RS on 32-region tables (`spo`, `po`, `osp`, `eval`, `text`, `textcount`) and `2` shards/RS on `entity` across all 8 servers before dropping `hbfast_` cleanly.
+- **HBase 3.0.0 cluster check:** Stackable's HBase operator (`26.11.0`) currently ships `2.6.6-stackable26.11.0` (not HBase 3.0.0 yet), so server-side protobuf endpoints (`IntersectionEndpoint` / `RangeCountEndpoint`) remain validated on `MiniHBaseCluster` 3.0.0.
+
+### Broad text and geo search optimizations (O43, 10M RocksDB)
+
+Raw outputs under `tripatha.loader/target/phase8/o43-before/` and `o43-after2/`:
+
+| Query | Rows | Before p50 (ms) | After p50 (ms) | Delta | Query CPU before → after (ms) |
+|---|---:|---:|---:|---:|---:|
+| `text` | 78 | 2.3 | **2.1** | **−10 %** | 2.3 → 2.1 |
+| `text-and` | 7,028 | 114.9 | **37.0** | **−68 % (3.1×)** | 112.5 → **12.9** (−89 %) |
+| `geo` | 13,432 | 133.1 | **63.2** | **−53 % (2.1×)** | 131.9 → **14.4** (−89 %) |
+
+- **Where the gains came from:** (1) `TextAnalyzer` ASCII fast path + `cp < 0x3000` script-lookup guard and allocation-free `TextQuery` ASCII matcher (previously 77% of `text-and` CPU); (2) `PreparedGeoFunction` preparing constant WKT geometries once per query with JTS `PreparedGeometryFactory` + fast `POINT(lon lat)` parsing (previously ~50% of `geo` CPU); (3) `IndexSearcher` sorted merge intersection (`mergeSorted`) for comparable `AND` words within `query.join.mergeratio` (`14,447 → 7,035` ranges with zero point probes at Accumulo's `lookupCost=35`), plus subject-sorted `spo` resolution in growing batches (`256 → 16,384`) parallelized across `query.join.lookupthreads` with reused `SHA-256` digests and async prefetch-ahead.
+
 ## Phase 8.19 HBase 2.6.6 10M validation, `HBaseBulkImport` (O10), `VisibilityController` overhead, O5 live `rebuild`, and writer/region-spread fixes
 
 **19 December 2026 · Client `580571d` + HBase fixes · 10M unlabelled (`hb10m_`) and 10M 50%-labelled (`hbl10m_`, `--labels A,B,C --labelled-fraction 0.5`) · Eight HBase 2.6.6 region servers (2/node, 2.5 GiB limit, CephFS, `VisibilityController` + Java 11 `CounterObserver`) + k3s driver pod**
