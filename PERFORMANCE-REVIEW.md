@@ -2,9 +2,9 @@
 
 ## Phase 8.20 Atomic table pre-splitting on HBase/Accumulo, Accumulo `SummingCombiner` creation fix, and broad text/geo search optimizations (O43)
 
-**19 December 2026 · Client `1.2.0-SNAPSHOT` (`dc14cf0` + O43) · 8-RS HBase 2.6.6 cluster (`hbfast_`, 10M / 176 regions) and 10M local RocksDB (`JoinBench`)**
+**19 December 2026 · Client `1.1.1-SNAPSHOT` / `1.2.0-SNAPSHOT` · 8-RS HBase 2.6.6 cluster (`hbfast_` & `hbo43_`, 10M / 176 regions) and 10M local RocksDB (`JoinBench`)**
 
-**Three engineering tracks landed after the `v1.1.0` release: (1) attaching `SummingCombiner` atomically at Accumulo table creation eliminated an intermittent `SparkBuildIT` multi-write counter race; (2) creating freshly prepared tables with their planned splits atomically (`TableAdmin.create(table, kind, splits)`) cut 10M HBase `prepare` time 2.8× (`315–333 s → 114 s`) with immediate uniform region distribution across all 8 region servers; and (3) O43 broad full-text and geospatial search optimizations cut 10M RocksDB `text-and` latency 3.1× (`114.9 → 37.0 ms`, −89% query CPU) and `geo` latency 2.1× (`133.1 → 63.2 ms`, −89% query CPU), while adding sorted merge intersection (eliminating point probes when `other <= mergeRatio * driver`) and subject-sorted parallel `spo` resolution with prefetch-ahead.**
+**Four engineering tracks landed toward `v1.1.1` / `1.2.0`: (1) attaching `SummingCombiner` atomically at Accumulo table creation eliminated an intermittent `SparkBuildIT` multi-write counter race; (2) creating freshly prepared tables with their planned splits atomically (`TableAdmin.create(table, kind, splits)`) cut 10M HBase `prepare` time 2.8× (`315–333 s → 114 s`) with immediate uniform region distribution across all 8 region servers; (3) O43 broad full-text and geospatial search optimizations cut 10M RocksDB `text-and` 3.1× (`114.9 → 37.0 ms`) and `geo` 2.1× (`133.1 → 63.2 ms`), and on the live 8-RS HBase cluster cut 10M `geo` **5.8× (`3,085.5 → 535.7 ms`, 15.2× less query CPU)** and `text-and` **3.2× (`2,135.7 → 666.1 ms`, with 2.05× from sorted merge alone: `1,335.2 → 649.8 ms`)**; and (4) `tripatha.spark` now writes and bulk-loads HBase HFiles (`HBaseHFiles`, `--backend hbase`) with visibility tags and coprocessor counters (`SparkBuildHBaseIT`).**
 
 ### Atomic fast pre-splitting (`hbfast_`, 8-RS HBase 2.6.6)
 
@@ -22,7 +22,27 @@ Raw outputs under `tripatha.loader/target/phase8/o43-before/` and `o43-after2/`:
 | `text-and` | 7,028 | 114.9 | **37.0** | **−68 % (3.1×)** | 112.5 → **12.9** (−89 %) |
 | `geo` | 13,432 | 133.1 | **63.2** | **−53 % (2.1×)** | 131.9 → **14.4** (−89 %) |
 
-- **Where the gains came from:** (1) `TextAnalyzer` ASCII fast path + `cp < 0x3000` script-lookup guard and allocation-free `TextQuery` ASCII matcher (previously 77% of `text-and` CPU); (2) `PreparedGeoFunction` preparing constant WKT geometries once per query with JTS `PreparedGeometryFactory` + fast `POINT(lon lat)` parsing (previously ~50% of `geo` CPU); (3) `IndexSearcher` sorted merge intersection (`mergeSorted`) for comparable `AND` words within `query.join.mergeratio` (`14,447 → 7,035` ranges with zero point probes at Accumulo's `lookupCost=35`), plus subject-sorted `spo` resolution in growing batches (`256 → 16,384`) parallelized across `query.join.lookupthreads` with reused `SHA-256` digests and async prefetch-ahead.
+- **Where the gains came from:** (1) `TextAnalyzer` ASCII fast path + `cp < 0x3000` script-lookup guard and allocation-free `TextQuery` ASCII matcher (previously 77% of `text-and` CPU); (2) `PreparedGeoFunction` preparing constant WKT geometries once per query with JTS `PreparedGeometryFactory` + fast `POINT(lon lat)` parsing (previously ~50% of `geo` CPU); (3) `IndexSearcher` sorted merge intersection (`mergeSorted`) for comparable `AND` words within `query.join.mergeratio` (`14,447 → 7,035` ranges with zero point probes at Accumulo's `lookupCost=35` and HBase's `lookupCost=20`), plus subject-sorted `spo` resolution in growing batches (`256 → 16,384`) parallelized across `query.join.lookupthreads` with reused `SHA-256` digests and async prefetch-ahead.
+
+### Broad text and geo search (O43) on live 8-RS HBase 2.6.6 (`hbo43_`, 10M triples)
+
+Built 10M unlabelled `hbo43_` with atomic pre-split + `--file-compression gz` + O10 `HBaseBulkImport` in `8m 22s` (sort `4m 43s`, merge `2m 01s` for 192 HFiles / `66.69M` cells, import `1m 32s`; `verify --sample 1000` passed with `0` missing, `0` unexpected, `0` counter mismatches). Raw outputs under `tripatha.loader/target/phase8/hbase-o43/`:
+
+| Query | Rows | Baseline / Variant | O43 `default` p50 (ms) | Speedup | Query CPU (ms) | Ranges |
+|---|---:|---|---:|---:|---:|---:|
+| `text` | 78 | `82.8 ms` (Phase 8.19) / `87.5 ms` (`single`) | **72.0** | **1.15×** (−13 %) | 3.9 | 80 |
+| `text-and` | 7,028 | `2,135.7 ms` (`single`) / `1,335.2 ms` (`probe4t`) | **649.8–666.1** | **3.21×** vs `single` / **2.05×** vs `probe4t` | **12.6–13.4** | **7,035** (vs 14,447) |
+| `geo` | 13,432 | `3,085.5 ms` (Phase 8.19) / `1,291.4 ms` (`single`) | **535.7** | **5.76×** vs Phase 8.19 / **2.41×** vs `single` | **15.3** (vs 232.4) | 14,814 |
+
+### Spark HBase HFile output (`tripatha.spark` + `tripatha.hbase.bulk`)
+
+- Added `HBaseHFiles` (`tableProperties`, `labelOrdinals`, executor-side `open`) and wired `--backend hbase` into `SparkBuild`, `Tasks`, and `Smoke`, capturing column-family settings and visibility-label ordinals once on the driver so executors write tagged HFiles without connecting to HBase.
+- Verified with `SparkBuildHBaseIT` on `MiniHBaseCluster` (`smoke`, `generate` matching `LoaderMain build` cell-for-cell across all 9 tables and 3 visibility levels `A,B`/`A`/`NONE`, `files` `.nq` with `--visibility`, `--distinct`, `--append`, and increment-mode counter refusal) plus `SparkBuildIT` smoke on Accumulo, and added `tripatha.spark` to CI's HBase job.
+
+### PGO native executable and WatDiv SF100 re-check (`tripatha.standalone`, RocksDB)
+
+- Rebuilt `tripatha.standalone/target/tripatha` on Oracle GraalVM 25 with PGO (`build-optimized.sh`, trained on the 1M join benchmark) at commit `ee5e7f3`; all `53/53` `smoke-test.sh` checks passed (including `text`, `geo` with `PreparedGeoFunction`, inference, RDF 1.2, auths, trace, and UI assets).
+- WatDiv v0.6 SF100 (`10,890,631` statements, `100/100` comparable queries, 3 warm-up + 10 timed HTTP runs, raw report `tripatha.loader/target/compare/compare-20261219-120725.md`): **Tripatha `2.9 ms`** geometric-mean p50 vs **QLever v0.7.0 `9.6 ms` (3.28×)** and **Oxigraph 0.5.14 `4.3 ms` (1.45×)** — by shape: Linear **`2.2`** vs `3.9` / `2.3`, Star **`1.4`** vs `6.0` / `2.0`, Snowflake `1.9` vs `15.5` / **`1.4`**, Complex **`57.6`** vs `58.2` / `397.7` ms (disk footprint `0.99 GB` with entity index + counters vs QLever `0.28 GB` / Oxigraph `1.22 GB`).
 
 ## Phase 8.19 HBase 2.6.6 10M validation, `HBaseBulkImport` (O10), `VisibilityController` overhead, O5 live `rebuild`, and writer/region-spread fixes
 
