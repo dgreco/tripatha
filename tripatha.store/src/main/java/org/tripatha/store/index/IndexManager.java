@@ -114,6 +114,17 @@ public final class IndexManager implements IndexCatalog {
      */
     public IndexManager(final Store store, final StoreRdfConfiguration conf, final CellWriter writer,
             final boolean storeCreated) throws Exception {
+        this(store, conf, writer, storeCreated, Map.of());
+    }
+
+    /**
+     * Opens the enabled indexes, creating their tables when needed with any pre-planned initial splits.
+     *
+     * @param storeCreated whether the statement tables were created just now (the store is empty)
+     * @param initialSplits optional initial split points keyed by table name
+     */
+    public IndexManager(final Store store, final StoreRdfConfiguration conf, final CellWriter writer,
+            final boolean storeCreated, final Map<String, java.util.SortedSet<byte[]>> initialSplits) throws Exception {
         this.store = store;
         this.conf = conf;
         this.tables = conf.getTableLayoutStrategy();
@@ -151,10 +162,10 @@ public final class IndexManager implements IndexCatalog {
             final IndexState stored = readState(store, tables, type);
             final IndexState state;
             if (!exists) {
-                ops.create(table, TableKind.INDEX);
+                ops.create(table, TableKind.INDEX, initialSplits.get(table));
                 if (type == IndexType.TEXT) {
                     // The counts start with the index: complete when the index is created with the store.
-                    ops.create(tables.getTextCount(), TableKind.COUNTERS);
+                    ops.create(tables.getTextCount(), TableKind.COUNTERS, initialSplits.get(tables.getTextCount()));
                     if (storeCreated) {
                         writeCountsFlag(index.definition());
                     }

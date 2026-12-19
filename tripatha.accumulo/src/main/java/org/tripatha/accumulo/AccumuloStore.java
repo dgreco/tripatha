@@ -550,9 +550,26 @@ public final class AccumuloStore implements Store {
 
     /** Initial table configuration: counter tables attach the summing combiner atomically on creation. */
     static org.apache.accumulo.core.client.admin.NewTableConfiguration newTableConfiguration(final TableKind kind) {
+        return newTableConfiguration(kind, null);
+    }
+
+    /** Initial table configuration with optional pre-split points. */
+    static org.apache.accumulo.core.client.admin.NewTableConfiguration newTableConfiguration(final TableKind kind,
+            final SortedSet<byte[]> splits) {
         final org.apache.accumulo.core.client.admin.NewTableConfiguration ntc = new org.apache.accumulo.core.client.admin.NewTableConfiguration();
         if (kind == TableKind.COUNTERS) {
             ntc.attachIterator(combinerSetting(), EnumSet.allOf(IteratorScope.class));
+        }
+        if (splits != null && !splits.isEmpty()) {
+            final SortedSet<Text> texts = new TreeSet<>();
+            for (final byte[] point : splits) {
+                if (point != null && point.length > 0) {
+                    texts.add(new Text(point));
+                }
+            }
+            if (!texts.isEmpty()) {
+                ntc.withSplits(texts);
+            }
         }
         return ntc;
     }
@@ -630,13 +647,19 @@ public final class AccumuloStore implements Store {
 
         @Override
         public boolean create(final String table, final TableKind kind) {
+            return create(table, kind, null);
+        }
+
+        @Override
+        public boolean create(final String table, final TableKind kind, final SortedSet<byte[]> splits) {
             final TableOperations ops = client.tableOperations();
             if (ops.exists(table)) {
                 return false;
             }
-            log.debug("Creating accumulo table: {}", table);
+            log.debug("Creating accumulo table: {} ({}, {} initial splits)", table, kind,
+                    splits == null ? 0 : splits.size());
             try {
-                ops.create(table, newTableConfiguration(kind));
+                ops.create(table, newTableConfiguration(kind, splits));
             } catch (final TableExistsException e) {
                 return false;
             } catch (final AccumuloException | AccumuloSecurityException e) {

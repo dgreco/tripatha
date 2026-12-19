@@ -787,6 +787,11 @@ public final class HBaseStore implements Store {
 
         @Override
         public boolean create(final String table, final TableKind kind) {
+            return create(table, kind, null);
+        }
+
+        @Override
+        public boolean create(final String table, final TableKind kind, final SortedSet<byte[]> splits) {
             if (kind == TableKind.COUNTERS) {
                 counterTables.add(table);
             }
@@ -794,7 +799,9 @@ public final class HBaseStore implements Store {
                 if (admin.tableExists(name(table))) {
                     return false;
                 }
-                log.debug("Creating HBase table {} ({})", table, kind);
+                final byte[][] splitKeys = encodeSplitKeys(splits);
+                log.debug("Creating HBase table {} ({}, {} initial splits)", table, kind,
+                        splitKeys == null ? 0 : splitKeys.length);
                 final boolean summed = kind == TableKind.COUNTERS && options.counters() == CounterMode.COPROCESSOR;
                 final TableDescriptorBuilder descriptor = TableDescriptorBuilder.newBuilder(name(table))
                         .setColumnFamily(ColumnFamilyDescriptorBuilder.newBuilder(HBaseCodec.FAMILY)
@@ -814,7 +821,7 @@ public final class HBaseStore implements Store {
                 }
                 try {
                     try {
-                        admin.createTable(descriptor.build());
+                        createTable(admin, descriptor.build(), splitKeys);
                     } catch (final org.apache.hadoop.hbase.DoNotRetryIOException e) {
                         if (endpoint == null || !String.valueOf(e.getMessage()).contains(endpoint)) {
                             throw e;
@@ -824,7 +831,7 @@ public final class HBaseStore implements Store {
                                 + "tripatha.hbase.coprocessor jar on the region servers to do it there.", endpoint, table,
                                 e.getMessage());
                         descriptor.removeCoprocessor(endpoint);
-                        admin.createTable(descriptor.build());
+                        createTable(admin, descriptor.build(), splitKeys);
                     }
                 } catch (final org.apache.hadoop.hbase.DoNotRetryIOException e) {
                     if (summed && String.valueOf(e.getMessage()).contains(COUNTER_COPROCESSOR)) {
@@ -843,6 +850,15 @@ public final class HBaseStore implements Store {
                 return false;
             } catch (final IOException e) {
                 throw new RyaDAOException(e);
+            }
+        }
+
+        private void createTable(final Admin admin, final org.apache.hadoop.hbase.client.TableDescriptor desc,
+                final byte[][] splitKeys) throws IOException {
+            if (splitKeys == null || splitKeys.length == 0) {
+                admin.createTable(desc);
+            } else {
+                admin.createTable(desc, splitKeys);
             }
         }
 
@@ -1180,6 +1196,24 @@ public final class HBaseStore implements Store {
                 throw new RyaDAOException(e);
             }
         }
+    }
+
+    /**
+     * Encodes and sorts split points for {@link Admin#createTable(org.apache.hadoop.hbase.client.TableDescriptor, byte[][])},
+     * deduplicating and omitting any empty row key (which HBase rejects as a split boundary).
+     */
+    static byte[][] encodeSplitKeys(final SortedSet<byte[]> splits) {
+        if (splits == null || splits.isEmpty()) {
+            return null;
+        }
+        final java.util.TreeSet<byte[]> sorted = new java.util.TreeSet<>(Bytes.BYTES_COMPARATOR);
+        for (final byte[] point : splits) {
+            if (point == null || point.length == 0) {
+                continue;
+            }
+            sorted.add(HBaseCodec.row(point));
+        }
+        return sorted.isEmpty() ? null : sorted.toArray(new byte[0][]);
     }
 
     /** A planned region move when spreading freshly split regions across servers. */
