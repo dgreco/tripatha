@@ -106,6 +106,74 @@ public class ValueRangesTest {
     }
 
     @Test
+    public void everyBoundedDateAFilterKeepsIsInItsRange() {
+        final List<Stored> values = new ArrayList<>();
+        for (final String v : List.of("2007-08-25", "2007-09-20", "2007-09-21", "2007-09-21-14:00", "2007-09-21+14:00",
+                "2007-09-22", "2007-09-22Z", "2007-09-22+05:30", "2007-09-22-14:00", "2007-10-05", "2007-10-19",
+                "2007-10-20", "2007-10-20Z", "2007-10-20+14:00", "2007-10-20-14:00", "2007-10-21+14:00", "2007-10-22",
+                "0001-01-01", "0001-01-05", "0500-06-15", "9999-12-25", "9999-12-31", "-0001-01-01", "10000-01-01")) {
+            values.add(Stored.of(XSD.DATE, v));
+        }
+        final List<Literal> constants = new ArrayList<>();
+        for (final String c : List.of("2007-09-22", "2007-09-22Z", "2007-09-22+14:00", "2007-09-22-14:00",
+                "2007-10-20", "2007-10-20Z", "2007-10-20+14:00", "2007-10-20-14:00",
+                "0001-01-01", "0001-01-05", "0500-06-15", "9999-12-25", "9999-12-31")) {
+            constants.add(VF.createLiteral(c, XSD.DATE));
+        }
+        // These bound nothing (year outside 1..9999 or ill-typed).
+        constants.add(VF.createLiteral("-0001-01-01", XSD.DATE));
+        constants.add(VF.createLiteral("10000-01-01", XSD.DATE));
+        constants.add(VF.createLiteral("not-a-date", XSD.DATE));
+        constants.add(VF.createLiteral("2007-09-22T00:00:00Z", XSD.DATETIME));
+
+        int matches = 0;
+        int narrowed = 0;
+        for (final Stored v : values) {
+            for (final Literal lo : constants) {
+                for (final Literal hi : constants) {
+                    final ValueRanges.Bounds b = bounds(CompareOp.GE, lo);
+                    b.add(CompareOp.LE, hi);
+                    if (keeps(v.seen(), CompareOp.GE, lo) && keeps(v.seen(), CompareOp.LE, hi)) {
+                        matches++;
+                        narrowed += assertInRange(v, b, ">= " + lo + " && <= " + hi);
+                    }
+                }
+            }
+            for (final Literal c : constants) {
+                final ValueRanges.Bounds eq = bounds(CompareOp.EQ, c);
+                if (keeps(v.seen(), CompareOp.EQ, c)) {
+                    matches++;
+                    narrowed += assertInRange(v, eq, "= " + c);
+                }
+            }
+        }
+        assertTrue(matches > 100, "date matches exercised: " + matches);
+        assertTrue(narrowed > matches / 3, "bounded dates narrowed: " + narrowed + " of " + matches);
+
+        // Single-sided date bounds must NOT narrow (negative / 5-digit years don't sort in UTF-8 order).
+        assertTrue(!bounds(CompareOp.GE, VF.createLiteral("2007-09-22", XSD.DATE)).bounded());
+        assertTrue(!bounds(CompareOp.LT, VF.createLiteral("2007-10-20", XSD.DATE)).bounded());
+
+        // Bounded date window narrows cleanly and contradicts when lo > hi + 1 day.
+        final ValueRanges.Bounds window = bounds(CompareOp.GE, VF.createLiteral("2007-09-22", XSD.DATE));
+        window.add(CompareOp.LT, VF.createLiteral("2007-10-20", XSD.DATE));
+        final RyaValueRange r = only(window.ranges(Set.of(XSD.DATE.stringValue())));
+        assertArrayEquals(utf8("2007-09-20"), r.getStartData());
+        assertArrayEquals(utf8("2007-10-23"), r.getStopData());
+        assertNull(window.ranges(Set.of(XSD.DATE.stringValue(), XSD.STRING.stringValue())));
+        assertNull(window.ranges(Set.of(XSD.DATETIME.stringValue())));
+
+        final ValueRanges.Bounds empty = bounds(CompareOp.GE, VF.createLiteral("2007-10-20", XSD.DATE));
+        empty.add(CompareOp.LE, VF.createLiteral("2007-09-22", XSD.DATE));
+        assertTrue(empty.ranges(Set.of(XSD.DATE.stringValue())).isEmpty());
+
+        // Bounds near year 1 or year 9999 widen outside 1..9999 -> fall back to full scan (null).
+        final ValueRanges.Bounds nearMin = bounds(CompareOp.GE, VF.createLiteral("0001-01-01", XSD.DATE));
+        nearMin.add(CompareOp.LE, VF.createLiteral("0001-02-01", XSD.DATE));
+        assertNull(nearMin.ranges(Set.of(XSD.DATE.stringValue())));
+    }
+
+    @Test
     public void boundsAreTightEnoughToNarrow() {
         final ValueRanges.Bounds above60 = bounds(CompareOp.GT, VF.createLiteral("60", XSD.INTEGER));
         final RyaValueRange ints = only(above60.ranges(Set.of(XSD.INT.stringValue())));

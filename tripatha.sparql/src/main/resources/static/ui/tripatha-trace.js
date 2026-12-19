@@ -134,6 +134,7 @@
         body.append(hint, notes, plans, ops, skippedNote, summary);
 
         let source = null;
+        let currentId = null;
         let ended = true;
         let clock = null;
         let startedAt = 0;
@@ -148,6 +149,7 @@
             body: body,
             scrollTop: 0,
             running: () => source !== null,
+            cancel: cancel,
             begin: begin,
             stop: stop,
         };
@@ -184,11 +186,23 @@
                 source.close();
                 source = null;
             }
+            currentId = null;
             if (clock) {
                 window.clearInterval(clock);
                 clock = null;
             }
             runningChanged(trace);
+        }
+
+        function cancel() {
+            if (!currentId || ended) {
+                return;
+            }
+            const id = currentId;
+            setStatus("cancelling…", "running");
+            fetch(new URL("sparql/cancel/" + id, window.location.href).href, { method: "POST" }).catch(() => {
+                // The SSE end event or HTTP abort updates the status.
+            });
         }
 
         /** While a query runs, the status shows for how long, so the panel never looks stuck. */
@@ -405,6 +419,7 @@
             setStatus("running", "running");
             startClock();
             const id = newId();
+            currentId = id;
             source = new EventSource(new URL("sparql/trace/" + id, window.location.href).href);
             listen("note", onNote);
             listen("plan", onPlan);
@@ -456,18 +471,25 @@
 
     const head = el("div", "tripatha-trace-head");
     const title = el("h2", "tripatha-trace-title", "Storage trace");
+    const cancelBtn = el("button", "tripatha-trace-cancel", "Cancel");
+    cancelBtn.type = "button";
+    cancelBtn.hidden = true;
+    cancelBtn.title = "Cancel the running query on the server";
+    cancelBtn.addEventListener("click", () => shown.cancel());
     const fold = el("button", "tripatha-trace-fold", "⟩");
     fold.type = "button";
     fold.title = "Fold the panel into a tab";
     fold.setAttribute("aria-label", "Fold the trace panel");
-    head.append(title, shown.status, fold, shown.totals);
+    head.append(title, shown.status, cancelBtn, fold, shown.totals);
     panel.append(head, shown.body);
     tab.replaceChildren(el("span", null, "Storage trace"));
 
     /** The folded tab blinks while the trace the panel would show is running. */
     function runningChanged(trace) {
         if (trace === shown) {
-            tab.classList.toggle("running", trace.running());
+            const active = trace.running();
+            tab.classList.toggle("running", active);
+            cancelBtn.hidden = !active;
         }
     }
 

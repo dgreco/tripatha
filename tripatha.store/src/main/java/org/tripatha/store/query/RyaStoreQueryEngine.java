@@ -50,6 +50,7 @@ import org.tripatha.api.query.strategy.ByteRange;
 import org.tripatha.api.query.strategy.TriplePatternStrategy;
 import org.tripatha.api.resolver.RyaContext;
 import org.tripatha.api.resolver.RyaTripleContext;
+import org.tripatha.api.resolver.impl.CustomDatatypeResolver;
 import org.tripatha.api.resolver.triple.TripleRowRegex;
 import org.tripatha.store.StoreRdfConfiguration;
 import org.tripatha.store.spi.Cell;
@@ -429,7 +430,11 @@ public class RyaStoreQueryEngine implements RyaQueryEngine<StoreRdfConfiguration
         final byte[] start = startData == null ? prefix : Bytes.concat(prefix, startData);
         final byte[] stop = stopData == null ? Bytes.concat(prefix, RdfCloudTripleStoreConstants.LAST_BYTES)
                 : Bytes.concat(prefix, stopData, RdfCloudTripleStoreConstants.DELIM_BYTES, RdfCloudTripleStoreConstants.LAST_BYTES);
-        final byte[] typeInfo = { RdfCloudTripleStoreConstants.TYPE_DELIM_BYTE, range.getMarker() };
+        final byte[] typeInfo = range.getMarker() == CustomDatatypeResolver.DT_LITERAL_MARKER
+                ? Bytes.concat(RdfCloudTripleStoreConstants.TYPE_DELIM_BYTES,
+                        range.getDataType().stringValue().getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                        RdfCloudTripleStoreConstants.TYPE_DELIM_BYTES, new byte[] { range.getMarker() })
+                : new byte[] { RdfCloudTripleStoreConstants.TYPE_DELIM_BYTE, range.getMarker() };
         final boolean typeOnly = conf.getRegexSubject() == null && conf.getRegexPredicate() == null
                 && conf.getRegexObject() == null;
         final TripleRowRegex regex = typeOnly ? null : ryaContext.retrieveStrategy(TABLE_LAYOUT.PO).buildRegex(
