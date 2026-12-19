@@ -42,6 +42,7 @@ import org.tripatha.api.RdfCloudTripleStoreConstants.TABLE_LAYOUT;
 import org.tripatha.api.domain.RyaStatement;
 import org.tripatha.api.resolver.RyaTripleContext;
 import org.tripatha.api.resolver.triple.TripleRow;
+import org.tripatha.hbase.HBaseHFiles;
 import org.tripatha.loader.BulkBuild;
 import org.tripatha.loader.bulk.CellKey;
 import org.tripatha.loader.gen.EntityGenerator;
@@ -434,8 +435,13 @@ final class Tasks {
         final BulkImport.BulkFile[] file = new BulkImport.BulkFile[1];
         final java.util.function.Supplier<BulkImport.BulkFile> open = () -> {
             if (file[0] == null) {
-                file[0] = AccumuloRFiles.open(spec.tableProperties.get(table), spec.hadoopConf(), spec.filesDir + "/" + table, name,
-                        spec.jobTime);
+                if ("hbase".equals(spec.backend)) {
+                    file[0] = HBaseHFiles.open(spec.tableProperties.get(table), spec.labelOrdinals, spec.hadoopConf(),
+                            spec.filesDir + "/" + table, name, spec.jobTime);
+                } else {
+                    file[0] = AccumuloRFiles.open(spec.tableProperties.get(table), spec.hadoopConf(), spec.filesDir + "/" + table, name,
+                            spec.jobTime);
+                }
             }
             return file[0];
         };

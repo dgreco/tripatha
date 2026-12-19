@@ -44,20 +44,20 @@
             <artifactId>tripatha.accumulo</artifactId>
         </dependency>
         <dependency>
+            <groupId>org.tripatha</groupId>
+            <artifactId>tripatha.hbase</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.tripatha</groupId>
+            <artifactId>tripatha.hbase.bulk</artifactId>
+        </dependency>
+        <dependency>
             <!-- The loader's classes (generator, options, checks, split planner), not its executable jar. -->
             <groupId>org.tripatha</groupId>
             <artifactId>tripatha.loader</artifactId>
             <version>${project.version}</version>
             <classifier>lib</classifier>
             <exclusions>
-                <exclusion>
-                    <groupId>org.tripatha</groupId>
-                    <artifactId>tripatha.hbase</artifactId>
-                </exclusion>
-                <exclusion>
-                    <groupId>org.tripatha</groupId>
-                    <artifactId>tripatha.hbase.bulk</artifactId>
-                </exclusion>
                 <exclusion>
                     <groupId>org.tripatha</groupId>
                     <artifactId>tripatha.rocksdb</artifactId>
