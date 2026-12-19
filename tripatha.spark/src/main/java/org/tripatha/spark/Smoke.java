@@ -31,19 +31,23 @@ import org.apache.spark.api.java.JavaSparkContext;
 
 import org.tripatha.accumulo.AccumuloRFiles;
 import org.tripatha.accumulo.AccumuloStore;
+import org.tripatha.hbase.HBaseHFiles;
+import org.tripatha.hbase.HBaseStore;
 import org.tripatha.store.spi.Auths;
 import org.tripatha.store.spi.BulkImport;
 import org.tripatha.store.spi.CellScanner;
 import org.tripatha.store.spi.KeyRange;
 import org.tripatha.store.spi.ScanSpec;
+import org.tripatha.store.spi.Store;
 import org.tripatha.store.spi.TableKind;
 
 /**
- * The cluster check to run before a build: every executor writes a small RFile under the work
- * directory with Tripatha's writer, the driver imports them into a scratch table and reads them
- * back, then drops the table. It shows the executors' Java and Hadoop versions and the work
- * directory's file system, and fails where a build would: executors that can't run the code,
- * write the files or reach the file system, or a directory Accumulo can't import from.
+ * The cluster check to run before a build: every executor writes a small bulk file (RFile on
+ * Accumulo, HFile on HBase) under the work directory with Tripatha's writer, the driver imports
+ * them into a scratch table and reads them back, then drops the table. It shows the executors' Java
+ * and Hadoop versions and the work directory's file system, and fails where a build would:
+ * executors that can't run the code, write the files or reach the file system, or a directory the
+ * store can't import from.
  */
 final class Smoke {
     static final int CELLS = 1_000;
@@ -62,12 +66,12 @@ final class Smoke {
     }
 
     private final JavaSparkContext sc;
-    private final AccumuloStore store;
+    private final Store store;
     private final WorkDir work;
     private final String table;
     private final PrintStream out;
 
-    Smoke(final JavaSparkContext sc, final AccumuloStore store, final WorkDir work, final String prefix, final PrintStream out) {
+    Smoke(final JavaSparkContext sc, final Store store, final WorkDir work, final String prefix, final PrintStream out) {
         this.sc = sc;
         this.store = store;
         this.work = work;
@@ -81,7 +85,10 @@ final class Smoke {
         }
         store.tables().create(table, TableKind.METADATA);
         try {
-            final HashMap<String, String> properties = new HashMap<>(AccumuloRFiles.tableProperties(store.client(), table));
+            final String backend = store.backend();
+            final HashMap<String, String> properties = new HashMap<>(
+                    store instanceof HBaseStore hs ? HBaseHFiles.tableProperties(hs, table)
+                            : AccumuloRFiles.tableProperties(((AccumuloStore) store).client(), table));
             final HashMap<String, String> hadoop = JobSpec.entries(sc.hadoopConfiguration());
             final String dir = work.uri() + "/smoke/" + table;
             work.delete("smoke");
@@ -93,8 +100,10 @@ final class Smoke {
                         final JobSpec spec = new JobSpec();
                         spec.hadoop = hadoop;
                         final org.apache.hadoop.conf.Configuration conf = spec.hadoopConf();
-                        final BulkImport.BulkFile f = AccumuloRFiles.open(properties, conf, dir, String.format(Locale.ROOT, "%06d", i),
-                                time);
+                        final String fileName = String.format(Locale.ROOT, "%06d", i);
+                        final BulkImport.BulkFile f = "hbase".equals(backend)
+                                ? HBaseHFiles.open(properties, null, conf, dir, fileName, time)
+                                : AccumuloRFiles.open(properties, conf, dir, fileName, time);
                         for (int c = 0; c < CELLS; c++) {
                             f.put(String.format(Locale.ROOT, "smoke-%06d-%06d", i, c).getBytes(StandardCharsets.UTF_8), new byte[0],
                                     new byte[0], new byte[0], time, Integer.toString(c).getBytes(StandardCharsets.UTF_8));

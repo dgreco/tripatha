@@ -1,11 +1,11 @@
 # The Spark build
 
-`tripatha.spark` loads a Tripatha store on Accumulo as a Spark job. It is the loader's bulk build (`run.sh build`, [ARCH.md 18.5](../ARCH.md#185-build-the-bulk-build)) spread over a cluster's executors instead of one machine's threads. It reads one of two inputs:
+`tripatha.spark` loads a Tripatha store on Accumulo (RFiles) or HBase (HFiles) as a Spark job. It is the loader's bulk build (`run.sh build`, [ARCH.md 18.5](../ARCH.md#185-build-the-bulk-build)) spread over a cluster's executors instead of one machine's threads. It reads one of two inputs:
 
 - **`generate`:** the loader's generated dataset (the same entities, triples and options as `run.sh load` and `build`), into a store that `run.sh prepare` prepared;
 - **`files`:** N-Triples and N-Quads files (`.nt`, `.nq`, `.ntriples`, `.nquads`, optionally `.gz` or `.bz2`; RDF 1.2 included), into a new store, or with `--append` into one that holds statements.
 
-It needs Spark 4.2 on Java 25 (Spark 4.2 runs on Hadoop 3.5, whose client works on Java 25) and Accumulo 2.1.
+It needs Spark 4.2 on Java 25 (Spark 4.2 runs on Hadoop 3.5, whose client works on Java 25) and Accumulo 2.1 or HBase 2.6+/3.0 (in coprocessor counter mode, the default; increment mode refuses bulk-imported counters). Pass `--backend hbase` with `--hbase-site` / `--hbase-properties` / `--hbase-conf` / `--hbase-user` to write and bulk-load HFiles (visibility label ordinals are captured once on the driver from `tripatha_labels`, so executors need no HBase connection).
 
 ## How it works
 

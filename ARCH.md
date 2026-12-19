@@ -2018,7 +2018,7 @@ On RocksDB only one process opens the store, so nothing else writes during the j
 
 ### 18.7 The Spark build
 
-`tripatha.spark` is the bulk build as a Spark job, for Accumulo (O28, [section 20.6.6](#2066-the-bulk-build-as-a-spark-job-o28)). It reads the generator's entities (into a store `prepare` made) or N-Triples and N-Quads files (into a new store, or one that holds statements with `--append`). It runs as `spark-submit --class org.tripatha.spark.SparkBuild` with the module's job jar, in two recorded phases, `write` and `import`:
+`tripatha.spark` is the bulk build as a Spark job, for Accumulo (RFiles) and HBase (HFiles) (O28, [section 20.6.6](#2066-the-bulk-build-as-a-spark-job-o28)). It reads the generator's entities (into a store `prepare` made) or N-Triples and N-Quads files (into a new store, or one that holds statements with `--append`). It runs as `spark-submit --class org.tripatha.spark.SparkBuild` with the module's job jar, in two recorded phases, `write` and `import`:
 
 ```mermaid
 flowchart LR
@@ -3016,7 +3016,7 @@ At 10^12 the gain is in the structure, not these ratios: one client thread makin
 - **The DAO's cells:** each task writes its statements through a DAO over a capturing, empty store with the real store's tables, which connects nowhere. So every cell is the one `load` writes, and the executors need no Accumulo access.
 - **Files fixed first:** the driver samples the input. Each table's file boundaries are its tablets' split rows, plus sample quantiles within each tablet, for files of about `--file-size`, and never more files per tablet than Accumulo compacts at.
 - **The shuffle only moves:** each task adds up its counters across write calls, the shuffle sends each cell to its file's partition, each reduce task sorts its partition in Accumulo's key order (20.6.8), and each file's writer adds up the cells of one key.
-- **The files** go to one of Accumulo's own volumes, since Accumulo imports only from those, and the driver imports them with load plans. The write phase can run again and writes the same cells; once an import starts, nothing is written again.
+- **The files** go to the store's shared file system (an Accumulo volume, or HBase's root FS such as HDFS/CephFS), and the driver imports them natively (`AccumuloBulkImport` load plans, or `HBaseBulkImport` via `BulkLoadHFiles`). On HBase (`--backend hbase`, coprocessor counter mode only), the driver captures each table's column-family settings and the visibility-label ordinals from `tripatha_labels` once (`HBaseHFiles`), so executors write tagged HFiles without connecting to HBase (`SparkBuildHBaseIT`). The write phase can run again and writes the same cells; once an import starts, nothing is written again.
 - **Input:** the generator, or N-Triples and N-Quads files read by line in parallel. A blank node's label is prefixed with its file's identity, so every split of a file agrees on it, and bad lines are counted and left out up to a limit.
 
 **Two changes made it fast:**
