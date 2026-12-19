@@ -186,9 +186,21 @@ Geometric means, in ms:
   - Its store is 0.99 GB, against 0.28 GB for QLever's index and 1.22 GB for Oxigraph.
 - **What it doesn't measure:** concurrent queries, writes while querying, a cold cache, or data larger than memory. Like any one benchmark on one machine, it is a guide, not a ranking.
 
+### BSBM v0.2 (Explore & Business Intelligence, 10.1M triples)
+
+WatDiv tests pure BGP join shapes; **BSBM** (`tripatha.loader/compare-bsbm.sh`, `-pc 28500`, `10,102,032` statements, seed `808080`) adds numeric and date range `FILTER`s, deep `OPTIONAL` chains, `UNION`, `ORDER BY`/`LIMIT`, `CONSTRUCT`, and heavy `GROUP BY` BI analytics. Measured on 2026-12-19 on the same 12-core macOS machine against QLever v0.7.0 and Oxigraph 0.5.14:
+
+| Suite | Comparable | Tripatha | Oxigraph 0.5.14 | QLever v0.7.0 |
+|---|---:|---:|---:|---:|
+| **BSBM Explore** (3 warm-up + 10 timed runs) | 55 / 60 | **1.5 ms** | 1.6 ms (1.09×) | 13.4 ms (8.97×) |
+| **BSBM BI** (1 warm-up + 3 timed runs, 30 s cap) | 15 / 24 | 901.8 ms (334 MB RSS) | 860.1 ms (478 MB RSS) | **47.2 ms** (414 MB RSS) |
+
+- On **BSBM Explore**, Tripatha finishes first overall (`1.5 ms`), fastest or tied on 5 of 11 comparable templates (`E01`, `E03`, `E04`, `E08`, `E11`) and 9.0× ahead of QLever.
+- On **BSBM BI**, QLever's columnar engine dominates full-graph aggregations (`47.2 ms`); between the two RocksDB stores, Tripatha matches Oxigraph with lower memory (`334` vs `478 MB` RSS) and beats Oxigraph on `B02` (2.3×), `B08` (1.6×), `B03` (1.08×), and `B04` (1.07×). Full per-template tables are in [PERFORMANCE-REVIEW.md](PERFORMANCE-REVIEW.md#phase-821-bsbm-10m-explore--bi-comparison-and-stale-union-filter-scope-cleanup).
+
 ### Run it yourself
 
-The comparison is one script, `tripatha.loader/compare.sh`. It needs macOS or Linux and about 3 GB of disk at the default scale. The first run takes 30 to 45 minutes; later runs, which reuse the data and the loaded stores, about 25.
+The WatDiv comparison is `tripatha.loader/compare.sh` (and BSBM is `tripatha.loader/compare-bsbm.sh --suite explore|bi|all`). It needs macOS or Linux and about 3 GB of disk at the default scale. The first run takes 30 to 45 minutes; later runs, which reuse the data and the loaded stores, about 25.
 1. **Install what it needs.** `tripatha.loader/compare.sh --check` lists anything still missing, with the command that installs it. [tripatha.loader/README.md](tripatha.loader/README.md) has the full list for macOS and for Linux:
    - a JDK 25 with GraalVM's `native-image`: Oracle GraalVM gives the profile-guided build measured here, GraalVM Community the default build;
    - Maven;
