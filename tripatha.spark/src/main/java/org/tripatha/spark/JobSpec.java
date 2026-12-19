@@ -58,8 +58,12 @@ final class JobSpec implements Serializable {
     /** Every file statement's label expression, or null. */
     byte[] visibility;
     long maxBadLines;
-    /** Each table's configuration, for its RFiles. */
+    /** Target backend: {@code accumulo} (RFiles) or {@code hbase} (HFiles). */
+    String backend;
+    /** Each table's configuration, for its RFiles or HFiles. */
     HashMap<String, HashMap<String, String>> tableProperties;
+    /** HBase visibility label ordinals captured on the driver; empty for Accumulo or unlabelled loads. */
+    HashMap<String, Integer> labelOrdinals;
     /** The driver's Hadoop configuration: the work directory's file system settings ({@code fs.s3a.*}). */
     HashMap<String, String> hadoop;
     /** Where the files go: one directory per table under it. */
