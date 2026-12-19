@@ -81,4 +81,13 @@ class SparkBuildOptionsTest {
         assertThrows(IllegalArgumentException.class, () -> parse("files", "--table-prefix", "t_", "--triples", "1M"));
         assertThrows(IllegalArgumentException.class, () -> parse("files", "--table-prefix", "t_", "--phase", "sort"));
     }
+
+    @Test
+    void hbaseBackendOptionsAreAccepted() {
+        final SparkBuild.Options o = parse("generate", "--backend", "hbase", "--hbase-user", "tripatha",
+                "--table-prefix", "h_", "--triples", "10K", "--work-dir", "/tmp/work");
+        assertEquals("hbase", o.loader.backend());
+        assertEquals("h_", o.loader.tablePrefix());
+        assertEquals("/tmp/work", o.loader.workDir());
+    }
 }
