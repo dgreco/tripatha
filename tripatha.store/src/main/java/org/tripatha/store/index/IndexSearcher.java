@@ -30,6 +30,7 @@ import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -218,12 +219,14 @@ public final class IndexSearcher {
             ahead.set(task);
             if (closed) {
                 ahead.compareAndSet(task, null);
+                task.cancel(false);
                 return;
             }
             try {
                 AHEAD_THREADS.execute(task);
             } catch (final RuntimeException e) {
                 ahead.compareAndSet(task, null);
+                task.cancel(false);
                 throw e;
             }
         }
@@ -268,7 +271,7 @@ public final class IndexSearcher {
                             break;
                         } catch (final InterruptedException e) {
                             interrupted = true;
-                        } catch (final ExecutionException ignored) {
+                        } catch (final ExecutionException | CancellationException ignored) {
                             break;
                         }
                     }
