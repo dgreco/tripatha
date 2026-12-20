@@ -1,5 +1,29 @@
 # Tripatha performance review
 
+## Phase 8.26 O48 BSBM BI analytics (1.53× speedup, 7.09× vs Oxigraph), W3C Graph Store Protocol, and deployment kit
+
+**20 December 2026 · Client `1.1.9-SNAPSHOT` (Oracle GraalVM 25 PGO native executable, RocksDB)**
+
+**O48 combines four general query and storage improvements — monotonic sorted-range RocksDB batch scans/counts with non-overlapping skip-seek (`O48a`), bounded query-scoped lookup caching across windows and subqueries (`O48b`), multi-seed connected join ordering (`O48c`), and subquery-scoped `CountedPattern` detection — cutting BSBM BI (`10.1M` triples) from `115.1` to `75.4 ms` geometric mean p50 across the 20 comparable queries (`1.53×` faster than O46, now `7.09×` faster than Oxigraph's `534.0 ms`), with every single BI template improving (`B01` `4.36×`, `B04` `2.19×` — now `1.33×` faster than QLever — `B05` `1.49×`, `B08` `1.21×`) and BSBM Explore holding `1.0 ms` across all 60 queries. Alongside O48, Tripatha adds W3C SPARQL 1.1 Graph Store Protocol (`/sparql/graph-store`), a YASGUI "Load RDF" file-upload dialog, a Kubernetes Helm chart (`deploy/helm/tripatha/`), and a Prometheus + Grafana monitoring stack (`deploy/monitoring/`).**
+
+### BSBM BI after O48 (`compare-20261220-042936.md`, 10.1M triples)
+
+Re-measured on the rebuilt Oracle GraalVM 25 PGO native executable (`10,102,032` statements, 1 warm-up + 3 timed runs, 30 s cap, compared against the saved QLever v0.7.0 and Oxigraph 0.5.14 runs on the same 12-core macOS machine; 0 row-count mismatches across all 39 succeeded Tripatha queries):
+
+| Template | Comparable | Tripatha O46 (ms) | Tripatha O48 (ms) | Oxigraph 0.5.14 (ms) | QLever v0.7.0 (ms) | O46 / O48 | Oxigraph / O48 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `B01` (multi-country reviews) | 3/3 | 2,177.0 | **498.8** | 1,771.2 | **15.4** | **4.36×** | **3.55×** |
+| `B02` (shared features) | 3/3 | 14.5 | **13.7** | 13,774.6 | 91.8 | 1.06× | **1,006.0×** (**6.70×** vs QLever) |
+| `B03` (bounded `xsd:date`) | 3/3 | 59.8 | **55.3** | 2,312.9 | **6.4** | 1.08× | **41.86×** |
+| `B04` (feature price ratio) | 2/3 | 363.2 | **165.9** | 621.6 | 220.2 | **2.19×** | **3.75×** (**1.33×** vs QLever) |
+| `B05` (country ratings) | 3/3 | 20.1 | **13.6** | 16.1 | 25.1 | **1.49×** | **1.18×** (**1.85×** vs QLever) |
+| `B06` (reviewer avg ratio) | 3/3 | 14.9 | **13.4** | **7.7** | 13.5 | 1.11× | 0.57× (tied QLever) |
+| `B08` (vendor price ratio) | 3/3 | 1,903.7 | **1,579.8** | 3,019.2 | **354.2** | **1.21×** | **1.91×** |
+| **Overall geo-mean p50** | **20/24** | 115.1 | **75.4** | 534.0 | **38.9** | **1.53×** | **7.09×** |
+
+- Across all 39 succeeded Tripatha BI queries (`B01`–`B08`, only `B04-03` timed out at 30 s across all 3 engines), geometric mean p50 dropped **`132.7 → 88.1 ms` (`1.51×`)**: `B01-01` `1,228.8 → 250.7 ms` (`4.90×`), `B01-03` `2,840.1 → 220.2 ms` (`12.90×`), `B04-01` `1,487.9 → 599.7 ms` (`2.48×`), `B04-04` `5,709.3 → 2,110.9 ms` (`2.70×`), `B04-05` `13,453.0 → 3,516.8 ms` (`3.83×`), and `B08-01` `149.6 → 85.2 ms` (`1.76×`).
+- **BSBM Explore (`compare-20261220-043058.md`):** **`1.0 ms`** geometric mean p50 across all `60/60` queries (`0.3–19.7 ms` per template; zero regression).
+
 ## Phase 8.25 O47 inferred join ordering (40.7× LUBM speedup), streaming HTTP bulk ingest, and parallel HBase CI
 
 **19 December 2026 · Client `1.1.8-SNAPSHOT` (Oracle GraalVM 25 PGO native executable, RocksDB)**

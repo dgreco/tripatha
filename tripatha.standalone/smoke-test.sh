@@ -60,6 +60,12 @@ chk "delete/insert" 204 "$(code -X POST $U --data-urlencode "update=DELETE { ?s 
 chk "clear graph" 204 "$(code -X POST $U --data-urlencode "update=CLEAR GRAPH <urn:ex:g1>")"
 chk "bulk ingest nt" 200 "$(code -X POST $U/data -H "Content-Type: application/n-triples" --data '<urn:ex:bulk1> <urn:ex:p> "streamed" .')"
 chk "bulk ingest ttl" 200 "$(code -X POST "$U/data?graph=urn:ex:gbulk" -H "Content-Type: text/turtle" --data '<urn:ex:bulk2> <urn:ex:p> "ttl" .')"
+chk "gsp put" 200 "$(code -X PUT "$U/graph-store?graph=urn:ex:gsp" -H "Content-Type: text/turtle" --data '<urn:ex:gs1> <urn:ex:p> "gsp" .')"
+chk "gsp head" 200 "$(code -I "$U/graph-store?graph=urn:ex:gsp")"
+chk "gsp get" 200 "$(code -H "Accept: application/n-triples" "$U/graph-store?graph=urn:ex:gsp")"
+chk "gsp post" 200 "$(code -X POST "$U/graph-store?graph=urn:ex:gsp" -H "Content-Type: application/n-triples" --data '<urn:ex:gs2> <urn:ex:p> "more" .')"
+chk "gsp delete" 204 "$(code -X DELETE "$U/graph-store?graph=urn:ex:gsp")"
+chk "gsp 404" 404 "$(code "$U/graph-store?graph=urn:ex:gsp")"
 chk "metrics" 200 "$(code $B/metrics)"
 chk "cancel 404" 404 "$(code -X POST $U/cancel/01234567-89ab-cdef-0123-456789abcdef)"
 for a in / /ui/tripatha-ui.js /ui/tripatha-sparql12.js /ui/tripatha-map.js /ui/tripatha-trace.js /ui/wkt.js /ui/tripatha-ui.css /ui/favicon.svg /ui/tripatha-mark.svg /vendor/yasgui/yasgui.min.js /vendor/yasgui/yasgui.min.css /vendor/leaflet/leaflet.js /vendor/leaflet/leaflet.css /vendor/THIRD-PARTY-NOTICES.txt; do chk "asset $a" 200 "$(code $B$a)"; done

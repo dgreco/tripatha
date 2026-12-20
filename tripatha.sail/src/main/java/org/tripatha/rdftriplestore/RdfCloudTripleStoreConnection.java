@@ -37,6 +37,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
@@ -44,8 +45,10 @@ import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
@@ -574,6 +577,11 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
         private final RyaDAO<C> ryaDAO;
         /** Statements and counts fetched ahead of time by batched joins; consulted before the store. */
         private final Deque<Batch> prefetched = new ConcurrentLinkedDeque<>();
+        /** Bounded query-scoped cache of completed batched lookups across windows and subqueries (O48b). */
+        private final ConcurrentHashMap<LookupKey, List<Statement>> queryStatements = new ConcurrentHashMap<>();
+        private final ConcurrentHashMap<LookupKey, Long> queryCounts = new ConcurrentHashMap<>();
+        private final AtomicLong cachedStatements = new AtomicLong();
+        private final long queryCacheLimit;
         private long prefetches;
         private long overflows;
         private long cacheHits;
@@ -582,6 +590,7 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
         public StoreTripleSource(final C conf, final RyaDAO<C> ryaDAO) {
             this.conf = conf;
             this.ryaDAO = ryaDAO;
+            this.queryCacheLimit = Math.max(0L, (long) conf.getJoinPrefetchLimit() * 2L);
         }
 
         public C getConf() {
@@ -647,22 +656,127 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
          * @return the statements per lookup, or {@code null} if the batch was too large to hold
          */
         public Batch fetch(final Collection<LookupKey> keys, final Collection<LookupKey> counted, final Supplier<String> reason) {
+            final long prefetchLimit = conf.getJoinPrefetchLimit();
+            // Consult the bounded query-scoped cache first so repeated keys across windows or
+            // subqueries (e.g. Cartesian products or shared subqueries) never re-scan the store (O48b).
+            Map<LookupKey, List<Statement>> cachedStmts = null;
+            List<LookupKey> missKeys = null;
+            long hitStatements = 0;
+            if (!keys.isEmpty()) {
+                for (final LookupKey key : keys) {
+                    final List<Statement> hit = queryStatements.get(key);
+                    if (hit != null) {
+                        if (cachedStmts == null) {
+                            cachedStmts = new HashMap<>();
+                        }
+                        if (cachedStmts.put(key, hit) == null) {
+                            hitStatements += hit.size();
+                            if (hitStatements > prefetchLimit) {
+                                return null;
+                            }
+                        }
+                    } else {
+                        if (missKeys == null) {
+                            missKeys = new ArrayList<>();
+                        }
+                        missKeys.add(key);
+                    }
+                }
+            }
+            Map<LookupKey, Long> cachedCnts = null;
+            List<LookupKey> missCounted = null;
+            if (!counted.isEmpty()) {
+                for (final LookupKey key : counted) {
+                    Long cnt = queryCounts.get(key);
+                    if (cnt == null) {
+                        final List<Statement> stmts = queryStatements.get(key);
+                        if (stmts != null) {
+                            cnt = (long) stmts.size();
+                        }
+                    }
+                    if (cnt != null) {
+                        if (cachedCnts == null) {
+                            cachedCnts = new HashMap<>();
+                        }
+                        cachedCnts.put(key, cnt);
+                    } else {
+                        if (missCounted == null) {
+                            missCounted = new ArrayList<>();
+                        }
+                        missCounted.add(key);
+                    }
+                }
+            }
+            if (missKeys == null && missCounted == null) {
+                return new Batch(cachedStmts == null ? Map.of() : cachedStmts,
+                        cachedCnts == null ? Map.of() : cachedCnts);
+            }
+
+            final Collection<LookupKey> reqKeys = missKeys == null ? List.of() : missKeys;
+            final Collection<LookupKey> reqCounted = missCounted == null ? List.of() : missCounted;
             // A store that would send the cells to count them (Accumulo's and HBase's, until their
             // servers count) reads the counted lookups with the others, in the same scans: a count
             // of its own would be a second round trip for the same cells. Their lists' sizes are
             // then the counts.
-            final boolean apart = !counted.isEmpty() && storeCounts();
-            final Collection<LookupKey> read = apart || counted.isEmpty() ? keys : union(keys, counted);
+            final boolean apart = !reqCounted.isEmpty() && storeCounts();
+            final Collection<LookupKey> read = apart || reqCounted.isEmpty() ? reqKeys : union(reqKeys, reqCounted);
+            final long remainingLimit = prefetchLimit - hitStatements;
             try (StoreTrace.Reason why = StoreTrace.reason(reason)) {
                 // The count and the reads at the same time: one more round trip, but not one more wait.
-                final BatchLookup.Fetched fetched = apart ? BatchLookup.fetchAndCount(ryaDAO, conf, read, counted, conf.getJoinPrefetchLimit())
-                        : new BatchLookup.Fetched(read.isEmpty() ? Map.of() : BatchLookup.fetch(ryaDAO, conf, read, conf.getJoinPrefetchLimit()),
+                final BatchLookup.Fetched fetched = apart ? BatchLookup.fetchAndCount(ryaDAO, conf, read, reqCounted, remainingLimit)
+                        : new BatchLookup.Fetched(read.isEmpty() ? Map.of() : BatchLookup.fetch(ryaDAO, conf, read, remainingLimit),
                                 Map.of());
                 if (fetched.statements() == null) {
                     return null;
                 }
+                if (queryCacheLimit > 0) {
+                    cacheFetched(fetched.statements(), fetched.counts());
+                }
+                final Map<LookupKey, List<Statement>> allStmts;
+                if (cachedStmts == null) {
+                    allStmts = fetched.statements();
+                } else if (fetched.statements().isEmpty()) {
+                    allStmts = cachedStmts;
+                } else {
+                    cachedStmts.putAll(fetched.statements());
+                    allStmts = cachedStmts;
+                }
+                final Map<LookupKey, Long> allCounts;
+                if (cachedCnts == null) {
+                    allCounts = fetched.counts();
+                } else if (fetched.counts().isEmpty()) {
+                    allCounts = cachedCnts;
+                } else {
+                    cachedCnts.putAll(fetched.counts());
+                    allCounts = cachedCnts;
+                }
                 // A count is a number: it never makes a batch too large to hold.
-                return new Batch(fetched.statements(), fetched.counts());
+                return new Batch(allStmts, allCounts);
+            }
+        }
+
+        private void cacheFetched(final Map<LookupKey, List<Statement>> statements, final Map<LookupKey, Long> counts) {
+            if (!statements.isEmpty() && cachedStatements.get() < queryCacheLimit && queryStatements.size() < queryCacheLimit) {
+                for (final Map.Entry<LookupKey, List<Statement>> entry : statements.entrySet()) {
+                    if (queryStatements.size() >= queryCacheLimit) {
+                        break;
+                    }
+                    final int size = entry.getValue().size();
+                    if (cachedStatements.get() + size > queryCacheLimit) {
+                        continue;
+                    }
+                    if (queryStatements.putIfAbsent(entry.getKey(), entry.getValue()) == null && size > 0) {
+                        cachedStatements.addAndGet(size);
+                    }
+                }
+            }
+            if (!counts.isEmpty() && queryCounts.size() < queryCacheLimit) {
+                for (final Map.Entry<LookupKey, Long> entry : counts.entrySet()) {
+                    if (queryCounts.size() >= queryCacheLimit) {
+                        break;
+                    }
+                    queryCounts.putIfAbsent(entry.getKey(), entry.getValue());
+                }
             }
         }
 
@@ -701,6 +815,16 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
                     cacheHits++;
                     return found.size();
                 }
+            }
+            final Long cachedCount = queryCounts.get(key);
+            if (cachedCount != null) {
+                cacheHits++;
+                return cachedCount;
+            }
+            final List<Statement> cachedList = queryStatements.get(key);
+            if (cachedList != null) {
+                cacheHits++;
+                return cachedList.size();
             }
             // A store that reads to count is no faster than the lookup.
             final Long counted = storeCounts() ? BatchLookup.count(ryaDAO, conf, List.of(key)).get(key) : null;
@@ -753,7 +877,7 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
         @Override
         public CloseableIteration<? extends Statement> getStatements(final Resource subject, final IRI predicate,
                 final Value object, final Resource... contexts) throws QueryEvaluationException {
-            if (!prefetched.isEmpty()) {
+            if (!prefetched.isEmpty() || !queryStatements.isEmpty()) {
                 final LookupKey key = LookupKey.of(subject, predicate, object, contexts);
                 for (final Batch batch : prefetched) {
                     final List<Statement> found = batch.statements().get(key);
@@ -761,6 +885,11 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
                         cacheHits++;
                         return new CloseableIteratorIteration<>(found.iterator());
                     }
+                }
+                final List<Statement> cached = queryStatements.get(key);
+                if (cached != null) {
+                    cacheHits++;
+                    return new CloseableIteratorIteration<>(cached.iterator());
                 }
             }
             storeLookups++;
