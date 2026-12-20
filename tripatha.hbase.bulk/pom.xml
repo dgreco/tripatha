@@ -19,7 +19,7 @@ limitations under the License.
     <parent>
         <groupId>org.tripatha</groupId>
         <artifactId>tripatha</artifactId>
-        <version>1.1.17-SNAPSHOT</version>
+        <version>1.1.17</version>
     </parent>
 
     <artifactId>tripatha.hbase.bulk</artifactId>
