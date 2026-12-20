@@ -1,0 +1,511 @@
+<!DOCTYPE html>
+<!--
+  Copyright 2026 David Greco
+
+  Licensed under the Apache License, Version 2.0 (the "License");
+  you may not use this file except in compliance with the License.
+  You may obtain a copy of the License at
+
+      http://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
+-->
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Tripatha HTTP API Reference</title>
+    <link rel="icon" href="ui/favicon.svg" type="image/svg+xml">
+    <style>
+        :root {
+            --bg: #f8fafc;
+            --surface: #ffffff;
+            --bar: #0f172a;
+            --bar-text: #e2e8f0;
+            --accent: #22d3ee;
+            --accent-strong: #0e7490;
+            --ink: #0f172a;
+            --muted: #475569;
+            --border: #cbd5e1;
+            --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        }
+        * { box-sizing: border-box; }
+        body {
+            margin: 0;
+            background: var(--bg);
+            color: var(--ink);
+            font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+            line-height: 1.5;
+        }
+        header {
+            position: sticky;
+            top: 0;
+            z-index: 10;
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            padding: 12px 24px;
+            background: var(--bar);
+            color: var(--bar-text);
+            box-shadow: 0 1px 4px rgba(15, 23, 42, 0.35);
+        }
+        .brand {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            text-decoration: none;
+            color: var(--bar-text);
+        }
+        .brand strong { font-size: 19px; letter-spacing: 0.02em; }
+        .pill {
+            padding: 2px 8px;
+            border: 1px solid var(--accent);
+            border-radius: 999px;
+            color: var(--accent);
+            font-size: 12px;
+            font-weight: 600;
+        }
+        .bar-actions {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 12px;
+        }
+        .bar-actions input {
+            padding: 6px 10px;
+            border: 1px solid #334155;
+            border-radius: 6px;
+            background: #1e293b;
+            color: var(--bar-text);
+            font-size: 13px;
+        }
+        .bar-actions a {
+            color: var(--accent);
+            font-family: var(--mono);
+            font-size: 13px;
+            text-decoration: none;
+        }
+        .bar-actions a:hover { text-decoration: underline; }
+        main {
+            max-width: 1020px;
+            margin: 24px auto 64px;
+            padding: 0 20px;
+        }
+        .hero {
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            padding: 20px 24px;
+            margin-bottom: 20px;
+        }
+        .hero h1 { margin: 0 0 6px; font-size: 24px; }
+        .hero p { margin: 0; color: var(--muted); font-size: 14px; }
+        .toolbar {
+            display: flex;
+            gap: 12px;
+            margin-bottom: 16px;
+        }
+        .toolbar input {
+            flex: 1;
+            padding: 8px 12px;
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            font-size: 14px;
+            background: var(--surface);
+        }
+        details.op {
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            margin-bottom: 10px;
+            overflow: hidden;
+        }
+        details.op[open] { box-shadow: 0 4px 14px rgba(15, 23, 42, 0.06); }
+        summary.op-head {
+            list-style: none;
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            padding: 12px 16px;
+            user-select: none;
+        }
+        summary.op-head::-webkit-details-marker { display: none; }
+        .method {
+            min-width: 66px;
+            text-align: center;
+            padding: 3px 8px;
+            border-radius: 5px;
+            font-family: var(--mono);
+            font-size: 12px;
+            font-weight: 700;
+            color: #fff;
+            text-transform: uppercase;
+        }
+        .m-get { background: #0284c7; }
+        .m-post { background: #16a34a; }
+        .m-put { background: #d97706; }
+        .m-delete { background: #dc2626; }
+        .m-head { background: #7c3aed; }
+        .path { font-family: var(--mono); font-size: 14px; font-weight: 600; }
+        .summary { color: var(--muted); font-size: 13px; margin-left: auto; }
+        .op-body {
+            border-top: 1px solid #e2e8f0;
+            padding: 14px 16px;
+            font-size: 13px;
+        }
+        .op-desc { margin: 0 0 12px; color: #334155; }
+        .sec-title {
+            margin: 12px 0 6px;
+            font-size: 12px;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+            color: var(--muted);
+        }
+        table { width: 100%; border-collapse: collapse; font-size: 13px; }
+        th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #e2e8f0; }
+        th { color: var(--muted); font-weight: 600; }
+        code { font-family: var(--mono); font-size: 12px; background: #f1f5f9; padding: 1px 5px; border-radius: 4px; }
+        .try-box {
+            margin-top: 12px;
+            padding: 10px 12px;
+            background: #f8fafc;
+            border: 1px solid #e2e8f0;
+            border-radius: 6px;
+        }
+        .try-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+        .try-row input {
+            flex: 1;
+            min-width: 240px;
+            padding: 6px 8px;
+            border: 1px solid var(--border);
+            border-radius: 5px;
+            font-family: var(--mono);
+            font-size: 12px;
+        }
+        .try-btn {
+            padding: 6px 12px;
+            border: 0;
+            border-radius: 5px;
+            background: var(--accent-strong);
+            color: #fff;
+            font-size: 13px;
+            font-weight: 600;
+            cursor: pointer;
+        }
+        .try-btn:disabled { opacity: 0.6; cursor: wait; }
+        pre.try-out {
+            margin: 8px 0 0;
+            padding: 10px;
+            max-height: 240px;
+            overflow: auto;
+            background: #0f172a;
+            color: #e2e8f0;
+            border-radius: 6px;
+            font-family: var(--mono);
+            font-size: 12px;
+            white-space: pre-wrap;
+        }
+        #error { color: #b91c1c; font-weight: 600; }
+    </style>
+</head>
+<body>
+<header>
+    <a class="brand" href="./">
+        <img src="ui/tripatha-mark.svg" alt="" width="26" height="26">
+        <strong>tripatha</strong>
+        <span class="pill" id="api-version">OpenAPI 3.1</span>
+    </a>
+    <div class="bar-actions">
+        <input id="docs-apikey" type="password" placeholder="X-API-Key (optional)" autocomplete="off" aria-label="Optional API key">
+        <a href="openapi.yaml">openapi.yaml</a>
+        <a href="./">SPARQL Workbench</a>
+    </div>
+</header>
+<main>
+    <section class="hero">
+        <h1 id="api-title">Tripatha HTTP API</h1>
+        <p id="api-desc">Loading OpenAPI 3.1 specification…</p>
+    </section>
+    <div class="toolbar">
+        <input id="filter" type="search" placeholder="Filter endpoints by path, method, or summary…" aria-label="Filter endpoints">
+    </div>
+    <div id="error" hidden></div>
+    <div id="endpoints"></div>
+</main>
+<script>
+(function () {
+    "use strict";
+    const apiKeyInput = document.getElementById("docs-apikey");
+    try {
+        const saved = window.sessionStorage.getItem("tripatha.apikey");
+        if (saved) apiKeyInput.value = saved;
+    } catch (e) {}
+    apiKeyInput.addEventListener("change", () => {
+        try {
+            const v = apiKeyInput.value.trim();
+            if (v) window.sessionStorage.setItem("tripatha.apikey", v);
+            else window.sessionStorage.removeItem("tripatha.apikey");
+        } catch (e) {}
+    });
+
+    function parseOpenApi(yaml) {
+        const lines = yaml.replace(/\r\n/g, "\n").split("\n");
+        const spec = { info: { title: "Tripatha HTTP API", version: "", description: "" }, operations: [] };
+        let section = "";
+        let curPath = null;
+        let curOp = null;
+        let sub = "";
+        let curParam = null;
+        let curResp = null;
+        let blockTarget = null;
+        let blockIndent = 0;
+
+        for (let i = 0; i < lines.length; i++) {
+            const raw = lines[i];
+            if (!raw.trim() || raw.trim().startsWith("#")) continue;
+            const indent = raw.search(/\S/);
+            const text = raw.trim();
+
+            if (blockTarget) {
+                if (indent > blockIndent) {
+                    blockTarget.obj[blockTarget.key] = (blockTarget.obj[blockTarget.key] ? blockTarget.obj[blockTarget.key] + " " : "") + text;
+                    continue;
+                }
+                blockTarget = null;
+            }
+
+            if (indent === 0) {
+                section = text.endsWith(":") ? text.slice(0, -1) : "";
+                curPath = null; curOp = null; sub = "";
+                continue;
+            }
+            if (section === "info" && indent === 2) {
+                const m = text.match(/^([a-zA-Z0-9_-]+):\s*(.*)$/);
+                if (m) {
+                    if (m[2] === ">" || m[2] === "|") {
+                        spec.info[m[1]] = "";
+                        blockTarget = { obj: spec.info, key: m[1] };
+                        blockIndent = indent;
+                    } else {
+                        spec.info[m[1]] = m[2].replace(/^['"]|['"]$/g, "");
+                    }
+                }
+            } else if (section === "paths") {
+                if (indent === 2 && text.endsWith(":")) {
+                    curPath = text.slice(0, -1);
+                    curOp = null; sub = "";
+                } else if (indent === 4 && text.endsWith(":") && curPath) {
+                    const method = text.slice(0, -1).toLowerCase();
+                    curOp = { method, path: curPath, summary: "", description: "", parameters: [], responses: [] };
+                    spec.operations.push(curOp);
+                    sub = ""; curParam = null; curResp = null;
+                } else if (indent === 6 && curOp) {
+                    const m = text.match(/^([a-zA-Z0-9_-]+):\s*(.*)$/);
+                    if (!m) continue;
+                    sub = m[1]; curParam = null; curResp = null;
+                    if (sub === "summary" || sub === "description") {
+                        if (m[2] === ">" || m[2] === "|") {
+                            curOp[sub] = "";
+                            blockTarget = { obj: curOp, key: sub };
+                            blockIndent = indent;
+                        } else {
+                            curOp[sub] = m[2].replace(/^['"]|['"]$/g, "");
+                        }
+                    }
+                } else if (indent >= 8 && curOp) {
+                    if (sub === "parameters") {
+                        if (indent === 8 && text.startsWith("- ")) {
+                            curParam = { name: "", in: "", description: "" };
+                            curOp.parameters.push(curParam);
+                            const rest = text.slice(2).trim();
+                            const pm = rest.match(/^name:\s*(.*)$/);
+                            if (pm) curParam.name = pm[1].replace(/^['"]|['"]$/g, "");
+                        } else if (curParam && indent === 10) {
+                            const pm = text.match(/^(in|description|required):\s*(.*)$/);
+                            if (pm) curParam[pm[1]] = pm[2].replace(/^['"]|['"]$/g, "");
+                        }
+                    } else if (sub === "responses") {
+                        if (indent === 8) {
+                            const rm = text.match(/^['"]?(\d{3})['"]?:\s*(.*)$/);
+                            if (rm) {
+                                let desc = "";
+                                const inline = rm[2].match(/description:\s*([^}]+)/);
+                                if (inline) desc = inline[1].trim().replace(/^['"]|['"]$/g, "");
+                                curResp = { code: rm[1], description: desc };
+                                curOp.responses.push(curResp);
+                            }
+                        } else if (curResp && indent === 10 && text.startsWith("description:")) {
+                            curResp.description = text.slice(12).trim().replace(/^['"]|['"]$/g, "");
+                        }
+                    }
+                }
+            }
+        }
+        return spec;
+    }
+
+    function defaultTryUrl(op) {
+        if (op.path === "/sparql") return "/sparql?query=ASK%20%7B%7D";
+        if (op.path === "/sparql/explain") return "/sparql/explain?query=SELECT%20*%20WHERE%20%7B%20%3Fs%20%3Fp%20%3Fo%20%7D%20LIMIT%205";
+        return op.path;
+    }
+
+    function render(spec, filterText) {
+        const container = document.getElementById("endpoints");
+        container.textContent = "";
+        const q = (filterText || "").trim().toLowerCase();
+        spec.operations.forEach((op) => {
+            const hay = (op.method + " " + op.path + " " + op.summary + " " + op.description).toLowerCase();
+            if (q && !hay.includes(q)) return;
+
+            const details = document.createElement("details");
+            details.className = "op";
+
+            const sum = document.createElement("summary");
+            sum.className = "op-head";
+            const badge = document.createElement("span");
+            badge.className = "method m-" + op.method;
+            badge.textContent = op.method;
+            const pathEl = document.createElement("span");
+            pathEl.className = "path";
+            pathEl.textContent = op.path;
+            const summaryEl = document.createElement("span");
+            summaryEl.className = "summary";
+            summaryEl.textContent = op.summary;
+            sum.append(badge, pathEl, summaryEl);
+            details.appendChild(sum);
+
+            const body = document.createElement("div");
+            body.className = "op-body";
+            if (op.description) {
+                const p = document.createElement("p");
+                p.className = "op-desc";
+                p.textContent = op.description;
+                body.appendChild(p);
+            }
+            if (op.parameters.length) {
+                const h = document.createElement("div");
+                h.className = "sec-title";
+                h.textContent = "Parameters";
+                body.appendChild(h);
+                const tbl = document.createElement("table");
+                const thead = document.createElement("thead");
+                thead.innerHTML = "<tr><th>Name</th><th>In</th><th>Description</th></tr>";
+                tbl.appendChild(thead);
+                const tb = document.createElement("tbody");
+                op.parameters.forEach((param) => {
+                    const tr = document.createElement("tr");
+                    const td1 = document.createElement("td");
+                    const code = document.createElement("code");
+                    code.textContent = param.name + (param.required === "true" ? " *" : "");
+                    td1.appendChild(code);
+                    const td2 = document.createElement("td");
+                    td2.textContent = param.in || "";
+                    const td3 = document.createElement("td");
+                    td3.textContent = param.description || "";
+                    tr.append(td1, td2, td3);
+                    tb.appendChild(tr);
+                });
+                tbl.appendChild(tb);
+                body.appendChild(tbl);
+            }
+            if (op.responses.length) {
+                const h = document.createElement("div");
+                h.className = "sec-title";
+                h.textContent = "Responses";
+                body.appendChild(h);
+                const tbl = document.createElement("table");
+                const tb = document.createElement("tbody");
+                op.responses.forEach((r) => {
+                    const tr = document.createElement("tr");
+                    const td1 = document.createElement("td");
+                    const code = document.createElement("code");
+                    code.textContent = r.code;
+                    td1.appendChild(code);
+                    const td2 = document.createElement("td");
+                    td2.textContent = r.description;
+                    tr.append(td1, td2);
+                    tb.appendChild(tr);
+                });
+                tbl.appendChild(tb);
+                body.appendChild(tbl);
+            }
+            if ((op.method === "get" || op.method === "head") && !op.path.includes("{")) {
+                const box = document.createElement("div");
+                box.className = "try-box";
+                const row = document.createElement("div");
+                row.className = "try-row";
+                const urlInput = document.createElement("input");
+                urlInput.type = "text";
+                urlInput.value = defaultTryUrl(op);
+                const btn = document.createElement("button");
+                btn.type = "button";
+                btn.className = "try-btn";
+                btn.textContent = "Try " + op.method.toUpperCase();
+                const out = document.createElement("pre");
+                out.className = "try-out";
+                out.hidden = true;
+                btn.addEventListener("click", async () => {
+                    btn.disabled = true;
+                    out.hidden = false;
+                    out.textContent = "Requesting…";
+                    const headers = {};
+                    const key = apiKeyInput.value.trim();
+                    if (key) headers["X-API-Key"] = key;
+                    try {
+                        const target = new URL(urlInput.value.replace(/^\//, ""), window.location.href);
+                        const resp = await window.fetch(target.href, { method: op.method.toUpperCase(), headers });
+                        const ct = resp.headers.get("Content-Type") || "";
+                        const cache = resp.headers.get("X-Tripatha-Cache");
+                        const txt = op.method === "head" ? "" : await resp.text();
+                        const hdr = "HTTP " + resp.status + " " + resp.statusText
+                            + (ct ? "  |  " + ct : "")
+                            + (cache ? "  |  X-Tripatha-Cache: " + cache : "");
+                        out.textContent = hdr + (txt ? "\n\n" + txt.slice(0, 8000) : "");
+                    } catch (err) {
+                        out.textContent = "Error: " + (err && err.message ? err.message : String(err));
+                    } finally {
+                        btn.disabled = false;
+                    }
+                });
+                row.append(urlInput, btn);
+                box.append(row, out);
+                body.appendChild(box);
+            }
+            details.appendChild(body);
+            container.appendChild(details);
+        });
+    }
+
+    window.fetch("openapi.yaml")
+        .then((r) => {
+            if (!r.ok) throw new Error("HTTP " + r.status);
+            return r.text();
+        })
+        .then((yaml) => {
+            const spec = parseOpenApi(yaml);
+            document.getElementById("api-title").textContent = spec.info.title;
+            document.getElementById("api-desc").textContent = spec.info.description;
+            if (spec.info.version) {
+                document.getElementById("api-version").textContent = "v" + spec.info.version;
+            }
+            render(spec, "");
+            document.getElementById("filter").addEventListener("input", (ev) => render(spec, ev.target.value));
+        })
+        .catch((err) => {
+            const el = document.getElementById("error");
+            el.hidden = false;
+            el.textContent = "Failed to load openapi.yaml: " + (err && err.message ? err.message : String(err));
+        });
+})();
+</script>
+</body>
+</html>

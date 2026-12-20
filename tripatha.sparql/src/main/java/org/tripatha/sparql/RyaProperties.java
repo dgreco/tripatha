@@ -212,6 +212,8 @@ public record RyaProperties(
      * @param maxConcurrentQueries optional cap on concurrently executing SPARQL queries ({@code 0} = unlimited; excess requests receive HTTP 503).
      * @param slowQueryThreshold optional duration threshold above which completed queries are logged as warnings ({@code 0s} = disabled).
      * @param resultCacheMb optional bounded write-invalidating SPARQL query result cache size in MiB ({@code 0} = disabled).
+     * @param allowFederation whether SPARQL 1.1 {@code SERVICE} federated queries to remote HTTP endpoints are enabled (default {@code false}).
+     * @param federationAllowedHosts optional allowlist of remote hostnames or {@code *.suffix} patterns permitted for {@code SERVICE} calls (when empty, private/local/metadata IPs are blocked).
      */
     public record Sparql(
             @DefaultValue List<String> authorizations,
@@ -227,10 +229,13 @@ public record RyaProperties(
             @DefaultValue("0") int backupRetain,
             @DefaultValue("0") int maxConcurrentQueries,
             @DefaultValue("0s") Duration slowQueryThreshold,
-            @DefaultValue("0") int resultCacheMb) {
+            @DefaultValue("0") int resultCacheMb,
+            @DefaultValue("false") boolean allowFederation,
+            @DefaultValue List<String> federationAllowedHosts) {
         public Sparql {
             authorizations = List.copyOf(authorizations);
             corsAllowedOrigins = corsAllowedOrigins == null ? List.of() : List.copyOf(corsAllowedOrigins);
+            federationAllowedHosts = federationAllowedHosts == null ? List.of() : List.copyOf(federationAllowedHosts);
             if (StringUtils.hasText(defaultVisibility)) {
                 try {
                     VisibilityExpression.parse(defaultVisibility);

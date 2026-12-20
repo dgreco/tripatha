@@ -264,8 +264,34 @@
 
     // A SPARQL 1.1 query can still return RDF 1.2 values. Its Turtle can't be shown, so the query
     // is remembered and run once more, in N-Triples. Fired before the tab holds the response.
+    const cacheBadge = document.getElementById("tripatha-cache-badge");
+    function updateCacheBadge(tab) {
+        if (!cacheBadge) return;
+        let hdr = null;
+        try {
+            const res = tab && tab.getYasr && tab.getYasr() && tab.getYasr().results;
+            const raw = res && res.getResponse ? res.getResponse() : (res && res.response);
+            const headers = raw && raw.headers;
+            if (headers) {
+                hdr = typeof headers.get === "function"
+                    ? headers.get("x-tripatha-cache")
+                    : (headers["x-tripatha-cache"] || headers["X-Tripatha-Cache"]);
+            }
+        } catch (e) {
+            // Ignored.
+        }
+        if (hdr === "HIT" || hdr === "MISS") {
+            cacheBadge.hidden = false;
+            cacheBadge.textContent = "Cache: " + hdr;
+            cacheBadge.className = "tripatha-cache-badge " + (hdr === "HIT" ? "tripatha-cache-hit" : "tripatha-cache-miss");
+        } else {
+            cacheBadge.hidden = true;
+        }
+    }
+
     yasgui.on("queryResponse", (instance, tab) => {
         window.setTimeout(() => {
+            updateCacheBadge(tab);
             const results = tab.getYasr() && tab.getYasr().results;
             const query = tab.getYasqe() ? tab.getYasqe().getValue() : "";
             if (results && !modernGraphQueries.has(query)
@@ -565,6 +591,120 @@
             } catch (err) {
                 explainStatus.className = "tripatha-upload-status tripatha-upload-error";
                 explainStatus.textContent = "Explain failed: " + (err && err.message ? err.message : String(err));
+            }
+        });
+    }
+
+    // ---- Online Backups dialog (GET /admin/backups & POST /admin/backup) ----
+
+    const backupDialog = document.getElementById("tripatha-backup-dialog");
+    const backupOpen = document.getElementById("tripatha-backup-open");
+    const backupClose = document.getElementById("tripatha-backup-close");
+    const backupCancel = document.getElementById("tripatha-backup-cancel");
+    const backupRefresh = document.getElementById("tripatha-backup-refresh");
+    const backupForm = document.getElementById("tripatha-backup-form");
+    const backupName = document.getElementById("tripatha-backup-name");
+    const backupMeta = document.getElementById("tripatha-backup-meta");
+    const backupStatus = document.getElementById("tripatha-backup-status");
+    const backupTable = document.getElementById("tripatha-backup-table");
+    const backupRows = document.getElementById("tripatha-backup-rows");
+    const backupSubmit = document.getElementById("tripatha-backup-submit");
+
+    function formatBytes(n) {
+        const bytes = Number(n || 0);
+        if (bytes < 1024) return bytes + " B";
+        if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KiB";
+        if (bytes < 1024 * 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(1) + " MiB";
+        return (bytes / (1024 * 1024 * 1024)).toFixed(2) + " GiB";
+    }
+
+    if (backupDialog && backupOpen) {
+        const closeBackup = () => {
+            if (backupDialog.open) backupDialog.close();
+        };
+        async function loadBackups() {
+            backupStatus.className = "tripatha-upload-status";
+            backupStatus.textContent = "Loading checkpoints…";
+            backupTable.hidden = true;
+            backupRows.textContent = "";
+            const headers = { "Accept": "application/json" };
+            const apiKey = currentApiKey();
+            if (apiKey) headers["X-API-Key"] = apiKey;
+            try {
+                const resp = await window.fetch(new URL("admin/backups", window.location.href).href, { headers });
+                const text = await resp.text();
+                if (!resp.ok) {
+                    backupMeta.textContent = "Unavailable";
+                    backupStatus.className = "tripatha-upload-status tripatha-upload-error";
+                    backupStatus.textContent = "HTTP " + resp.status + ": " + text.trim();
+                    return;
+                }
+                const data = JSON.parse(text);
+                const retain = Number(data.retain || 0);
+                backupMeta.textContent = (data.backupDir || "") + " (retain: " + (retain > 0 ? retain : "all") + ")";
+                const list = Array.isArray(data.backups) ? data.backups : [];
+                if (list.length === 0) {
+                    backupStatus.className = "tripatha-upload-status";
+                    backupStatus.textContent = "No checkpoints created yet.";
+                    return;
+                }
+                list.forEach((entry) => {
+                    const tr = document.createElement("tr");
+                    const tdName = document.createElement("td");
+                    tdName.textContent = entry.name || "";
+                    const tdCreated = document.createElement("td");
+                    tdCreated.textContent = entry.created || "";
+                    const tdSize = document.createElement("td");
+                    tdSize.textContent = formatBytes(entry.sizeBytes);
+                    tr.append(tdName, tdCreated, tdSize);
+                    backupRows.appendChild(tr);
+                });
+                backupTable.hidden = false;
+                backupStatus.className = "tripatha-upload-status tripatha-upload-ok";
+                backupStatus.textContent = list.length + " checkpoint" + (list.length === 1 ? "" : "s") + " available.";
+            } catch (err) {
+                backupStatus.className = "tripatha-upload-status tripatha-upload-error";
+                backupStatus.textContent = "Failed to list backups: " + (err && err.message ? err.message : String(err));
+            }
+        }
+        backupOpen.addEventListener("click", () => {
+            backupName.value = "";
+            backupDialog.showModal();
+            loadBackups();
+        });
+        backupClose.addEventListener("click", closeBackup);
+        backupCancel.addEventListener("click", closeBackup);
+        backupRefresh.addEventListener("click", loadBackups);
+        backupForm.addEventListener("submit", async (ev) => {
+            ev.preventDefault();
+            const url = new URL("admin/backup", window.location.href);
+            const name = backupName.value.trim();
+            if (name) url.searchParams.set("name", name);
+            const headers = { "Accept": "application/json" };
+            const apiKey = currentApiKey();
+            if (apiKey) headers["X-API-Key"] = apiKey;
+            backupSubmit.disabled = true;
+            backupStatus.className = "tripatha-upload-status";
+            backupStatus.textContent = "Creating online checkpoint…";
+            try {
+                const resp = await window.fetch(url.href, { method: "POST", headers });
+                const text = await resp.text();
+                if (!resp.ok) {
+                    backupStatus.className = "tripatha-upload-status tripatha-upload-error";
+                    backupStatus.textContent = "HTTP " + resp.status + ": " + text.trim();
+                    return;
+                }
+                const data = JSON.parse(text);
+                backupName.value = "";
+                await loadBackups();
+                backupStatus.className = "tripatha-upload-status tripatha-upload-ok";
+                backupStatus.textContent = "Checkpoint created in " + Number(data.elapsedMs || 0) + " ms"
+                    + (data.pruned ? " (pruned " + data.pruned + " old)." : ".");
+            } catch (err) {
+                backupStatus.className = "tripatha-upload-status tripatha-upload-error";
+                backupStatus.textContent = "Backup failed: " + (err && err.message ? err.message : String(err));
+            } finally {
+                backupSubmit.disabled = false;
             }
         });
     }

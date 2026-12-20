@@ -117,6 +117,46 @@ class TopKAndFastGroupTest {
     }
 
     @Test
+    void fastDecimalParsersMatchJdkBitForBit() {
+        final String[] edges = {
+                "0", "-0", "+0", "0.0", "-0.0", "+0.0", "000.000", ".5", "-.5", "+.25", "5.", "-5.",
+                "1", "12345.67", "99999.99", "0.0000001", "1234567", "1234567.0", "12345678",
+                "1.23456789012345", "-987654.321", "1e5", "-3.14E-2", "  42.75  ", "INF", "+INF", "-INF", "NaN"
+        };
+        for (final String s : edges) {
+            final float expectedF = switch (s.trim()) {
+                case "INF", "+INF" -> Float.POSITIVE_INFINITY;
+                case "-INF" -> Float.NEGATIVE_INFINITY;
+                case "NaN" -> Float.NaN;
+                default -> Float.parseFloat(s.trim());
+            };
+            assertEquals(Float.floatToRawIntBits(expectedF), Float.floatToRawIntBits(FastGroupStep.parseXsdFloat(s)),
+                    "float mismatch for " + s);
+            final double expectedD = switch (s.trim()) {
+                case "INF", "+INF" -> Double.POSITIVE_INFINITY;
+                case "-INF" -> Double.NEGATIVE_INFINITY;
+                case "NaN" -> Double.NaN;
+                default -> Double.parseDouble(s.trim());
+            };
+            assertEquals(Double.doubleToRawLongBits(expectedD), Double.doubleToRawLongBits(FastGroupStep.parseXsdDouble(s)),
+                    "double mismatch for " + s);
+        }
+        final java.util.Random rng = new java.util.Random(42L);
+        for (int i = 0; i < 20_000; i++) {
+            final int mantissa = rng.nextInt(10_000_000);
+            final int scale = rng.nextInt(8);
+            final boolean neg = rng.nextBoolean();
+            final String s = (neg ? "-" : "") + (scale == 0 ? Integer.toString(mantissa)
+                    : String.format(Locale.ROOT, "%d.%0" + scale + "d", mantissa / (int) Math.pow(10, scale),
+                            mantissa % (int) Math.pow(10, scale)));
+            assertEquals(Float.floatToRawIntBits(Float.parseFloat(s)),
+                    Float.floatToRawIntBits(FastGroupStep.parseXsdFloat(s)), "float mismatch for " + s);
+            assertEquals(Double.doubleToRawLongBits(Double.parseDouble(s)),
+                    Double.doubleToRawLongBits(FastGroupStep.parseXsdDouble(s)), "double mismatch for " + s);
+        }
+    }
+
+    @Test
     void lazyEvaluationRespectsCloseBeforeConsumption() {
         final Model m = new LinkedHashModel();
         m.add(VF.createIRI("urn:s1"), VF.createIRI("urn:g"), VF.createIRI("urn:g1"));
