@@ -265,6 +265,40 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
     private record Planned(TupleExpr optimized, QueryEvaluationStep step) {
     }
 
+    /**
+     * Returns {@code true} if {@code expr} has subqueries, {@code UNION}, {@code EXISTS}, or
+     * {@code MINUS} blocks that may re-probe the same lookups across blocks (ARCH.md 20.3.20, O52f).
+     */
+    private static boolean hasMultiBlockReuse(final TupleExpr expr) {
+        final boolean[] multi = {false};
+        final int[] projections = {0};
+        expr.visit(new org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor<RuntimeException>() {
+            @Override
+            public void meet(final org.eclipse.rdf4j.query.algebra.Projection node) {
+                if (++projections[0] > 1) {
+                    multi[0] = true;
+                }
+                super.meet(node);
+            }
+
+            @Override
+            public void meet(final org.eclipse.rdf4j.query.algebra.Union node) {
+                multi[0] = true;
+            }
+
+            @Override
+            public void meet(final org.eclipse.rdf4j.query.algebra.Exists node) {
+                multi[0] = true;
+            }
+
+            @Override
+            public void meet(final org.eclipse.rdf4j.query.algebra.Difference node) {
+                multi[0] = true;
+            }
+        });
+        return multi[0];
+    }
+
     private Planned plan(TupleExpr tupleExpr, final Dataset dataset, final BindingSet bindings,
             final boolean includeInferred) throws SailException {
         final C queryConf = queryConfiguration(bindings);
@@ -276,7 +310,7 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
             tupleExpr = new QueryRoot(tupleExpr);
         }
 
-        final TripleSource tripleSource = new StoreTripleSource<>(queryConf, ryaDAO);
+        final TripleSource tripleSource = new StoreTripleSource<>(queryConf, ryaDAO, hasMultiBlockReuse(tupleExpr));
         final EvaluationStatistics statistics = queryConf.isUseStats() && rdfEvalStatsDAO != null
                 ? new RdfCloudTripleStoreEvaluationStatistics<>(queryConf, rdfEvalStatsDAO)
                 : new RyaDefaultStatistics();
@@ -599,18 +633,29 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
         /** Statements and counts fetched ahead of time by batched joins; consulted before the store. */
         private final Deque<Batch> prefetched = new ConcurrentLinkedDeque<>();
         /** Bounded query-scoped cache of completed batched lookups across windows and subqueries (O48b). */
+        private static final int ADAPTIVE_PROBE_CAP = 4_096;
         private final ConcurrentHashMap<LookupKey, List<Statement>> queryStatements = new ConcurrentHashMap<>();
         private final ConcurrentHashMap<LookupKey, Long> queryCounts = new ConcurrentHashMap<>();
         private final AtomicLong cachedStatements = new AtomicLong();
+        private final AtomicLong stmtCacheHits = new AtomicLong();
+        private final AtomicLong countCacheHits = new AtomicLong();
         private final long queryCacheLimit;
+        private final boolean multiBlock;
+        private volatile boolean stmtCacheDisabled;
+        private volatile boolean countCacheDisabled;
         private long prefetches;
         private long overflows;
         private long cacheHits;
         private long storeLookups;
 
         public StoreTripleSource(final C conf, final RyaDAO<C> ryaDAO) {
+            this(conf, ryaDAO, true);
+        }
+
+        public StoreTripleSource(final C conf, final RyaDAO<C> ryaDAO, final boolean multiBlock) {
             this.conf = conf;
             this.ryaDAO = ryaDAO;
+            this.multiBlock = multiBlock;
             this.queryCacheLimit = Math.max(0L, (long) conf.getJoinPrefetchLimit() * 2L);
         }
 
@@ -684,13 +729,14 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
             Collection<LookupKey> reqKeys = List.of();
             long hitStatements = 0;
             if (!keys.isEmpty()) {
-                if (queryStatements.isEmpty()) {
+                if (stmtCacheDisabled || queryStatements.isEmpty()) {
                     reqKeys = keys;
                 } else {
                     List<LookupKey> missKeys = null;
                     for (final LookupKey key : keys) {
                         final List<Statement> hit = queryStatements.get(key);
                         if (hit != null) {
+                            stmtCacheHits.incrementAndGet();
                             if (cachedStmts == null) {
                                 cachedStmts = HashMap.newHashMap(keys.size());
                             }
@@ -713,19 +759,20 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
             Map<LookupKey, Long> cachedCnts = null;
             Collection<LookupKey> reqCounted = List.of();
             if (!counted.isEmpty()) {
-                if (queryCounts.isEmpty() && queryStatements.isEmpty()) {
+                if (countCacheDisabled || (queryCounts.isEmpty() && queryStatements.isEmpty())) {
                     reqCounted = counted;
                 } else {
                     List<LookupKey> missCounted = null;
                     for (final LookupKey key : counted) {
                         Long cnt = queryCounts.get(key);
-                        if (cnt == null) {
+                        if (cnt == null && !stmtCacheDisabled) {
                             final List<Statement> stmts = queryStatements.get(key);
                             if (stmts != null) {
                                 cnt = (long) stmts.size();
                             }
                         }
                         if (cnt != null) {
+                            countCacheHits.incrementAndGet();
                             if (cachedCnts == null) {
                                 cachedCnts = HashMap.newHashMap(counted.size());
                             }
@@ -786,26 +833,36 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
         }
 
         private void cacheFetched(final Map<LookupKey, List<Statement>> statements, final Map<LookupKey, Long> counts) {
-            if (!statements.isEmpty() && cachedStatements.get() < queryCacheLimit && queryStatements.size() < queryCacheLimit) {
-                for (final Map.Entry<LookupKey, List<Statement>> entry : statements.entrySet()) {
-                    if (queryStatements.size() >= queryCacheLimit) {
-                        break;
-                    }
-                    final int size = entry.getValue().size();
-                    if (cachedStatements.get() + size > queryCacheLimit) {
-                        continue;
-                    }
-                    if (queryStatements.putIfAbsent(entry.getKey(), entry.getValue()) == null && size > 0) {
-                        cachedStatements.addAndGet(size);
+            if (!stmtCacheDisabled && !statements.isEmpty()) {
+                if (!multiBlock && queryStatements.size() >= ADAPTIVE_PROBE_CAP && stmtCacheHits.get() == 0) {
+                    stmtCacheDisabled = true;
+                    queryStatements.clear();
+                } else if (cachedStatements.get() < queryCacheLimit && queryStatements.size() < queryCacheLimit) {
+                    for (final Map.Entry<LookupKey, List<Statement>> entry : statements.entrySet()) {
+                        if (queryStatements.size() >= queryCacheLimit) {
+                            break;
+                        }
+                        final int size = entry.getValue().size();
+                        if (cachedStatements.get() + size > queryCacheLimit) {
+                            continue;
+                        }
+                        if (queryStatements.putIfAbsent(entry.getKey(), entry.getValue()) == null && size > 0) {
+                            cachedStatements.addAndGet(size);
+                        }
                     }
                 }
             }
-            if (!counts.isEmpty() && queryCounts.size() < queryCacheLimit) {
-                for (final Map.Entry<LookupKey, Long> entry : counts.entrySet()) {
-                    if (queryCounts.size() >= queryCacheLimit) {
-                        break;
+            if (!countCacheDisabled && !counts.isEmpty()) {
+                if (!multiBlock && queryCounts.size() >= ADAPTIVE_PROBE_CAP && countCacheHits.get() == 0) {
+                    countCacheDisabled = true;
+                    queryCounts.clear();
+                } else if (queryCounts.size() < queryCacheLimit) {
+                    for (final Map.Entry<LookupKey, Long> entry : counts.entrySet()) {
+                        if (queryCounts.size() >= queryCacheLimit) {
+                            break;
+                        }
+                        queryCounts.putIfAbsent(entry.getKey(), entry.getValue());
                     }
-                    queryCounts.putIfAbsent(entry.getKey(), entry.getValue());
                 }
             }
         }

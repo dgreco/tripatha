@@ -48,7 +48,7 @@ public class RyaStatement {
 
 
     public RyaStatement(final RyaIRI subject, final RyaIRI predicate, final RyaType object, final RyaIRI context, final String qualifier) {
-        this(subject, predicate, object, context, qualifier, new StatementMetadata());
+        this(subject, predicate, object, context, qualifier, (byte[]) null, (byte[]) null);
     }
 
     public RyaStatement(final RyaIRI subject, final RyaIRI predicate, final RyaType object, final RyaIRI context, final String qualifier, final StatementMetadata metadata) {

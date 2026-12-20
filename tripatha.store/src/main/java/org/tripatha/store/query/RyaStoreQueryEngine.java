@@ -455,7 +455,7 @@ public class RyaStoreQueryEngine implements RyaQueryEngine<StoreRdfConfiguration
             conf = configuration;
         }
         try {
-            final Set<KeyRange> ranges = new LinkedHashSet<>();
+            final Set<KeyRange> ranges = LinkedHashSet.newLinkedHashSet(stmts.size());
             TABLE_LAYOUT layout = null;
             TriplePatternStrategy strategy = null;
             RyaIRI context = null;

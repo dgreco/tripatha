@@ -152,7 +152,10 @@ final class JoinSeedOptimizer implements QueryOptimizer {
 
         for (int i = 1; i < n; i++) {
             final Pat candidate = pats.get(i);
-            if (candidate.card > seedCutoff || candidate.vars.isEmpty() || candidate.vars.size() > 2) {
+            // Only re-seed from selective 1-variable anchors (constant object/subject); promoting a
+            // larger 2-variable predicate scan (e.g. WatDiv F4 ?v0 foaf:homepage ?v1) ahead of a
+            // selective 1-variable anchor balloons entity-prefetch lookups (ARCH.md 20.3.20, O52e).
+            if (candidate.card > seedCutoff || candidate.vars.size() != 1) {
                 continue;
             }
             final Result res = simulateFromSeed(pats, i);
