@@ -117,6 +117,137 @@ html, body {
     text-decoration: underline;
 }
 
+.tripatha-btn {
+    padding: 6px 12px;
+    border: 1px solid var(--tripatha-accent);
+    border-radius: 6px;
+    background: rgba(34, 211, 238, 0.14);
+    color: var(--tripatha-accent);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.tripatha-btn:hover:not(:disabled) {
+    background: rgba(34, 211, 238, 0.25);
+}
+
+.tripatha-btn:disabled {
+    opacity: 0.55;
+    cursor: wait;
+}
+
+.tripatha-btn-secondary {
+    padding: 6px 12px;
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+    background: #ffffff;
+    color: #334155;
+    font: inherit;
+    font-size: 13px;
+    cursor: pointer;
+}
+
+.tripatha-btn-secondary:hover {
+    background: #f1f5f9;
+}
+
+.tripatha-dialog {
+    width: min(480px, calc(100vw - 32px));
+    padding: 0;
+    border: 1px solid #cbd5e1;
+    border-radius: 10px;
+    background: #ffffff;
+    color: #0f172a;
+    box-shadow: 0 20px 45px rgba(15, 23, 42, 0.35);
+}
+
+.tripatha-dialog::backdrop {
+    background: rgba(15, 23, 42, 0.55);
+}
+
+.tripatha-dialog-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 14px 18px;
+    border-bottom: 1px solid #e2e8f0;
+}
+
+.tripatha-dialog-head h2 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 700;
+}
+
+.tripatha-dialog-x {
+    border: 0;
+    background: transparent;
+    color: #64748b;
+    font-size: 22px;
+    line-height: 1;
+    cursor: pointer;
+}
+
+.tripatha-dialog-body {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 16px 18px;
+}
+
+.tripatha-dialog-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 13px;
+    color: #334155;
+}
+
+.tripatha-dialog-field input,
+.tripatha-dialog-field select {
+    padding: 7px 10px;
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+    font: inherit;
+    font-size: 13px;
+    color: #0f172a;
+    background: #ffffff;
+}
+
+.tripatha-dialog-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    padding: 12px 18px;
+    border-top: 1px solid #e2e8f0;
+    background: #f8fafc;
+}
+
+.tripatha-dialog-actions .tripatha-btn {
+    background: var(--tripatha-accent-strong);
+    border-color: var(--tripatha-accent-strong);
+    color: #ffffff;
+}
+
+.tripatha-upload-status {
+    min-height: 18px;
+    font-size: 13px;
+    color: #475569;
+    word-break: break-word;
+}
+
+.tripatha-upload-ok {
+    color: #15803d;
+    font-weight: 600;
+}
+
+.tripatha-upload-error {
+    color: #b91c1c;
+    font-weight: 600;
+}
+
 #yasgui {
     padding: 12px 20px 40px;
 }

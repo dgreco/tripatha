@@ -2162,6 +2162,16 @@ sequenceDiagram
 - **Options:** `graph=<iri>` (default target graph for triple formats or default-graph quads), `base=<iri>` (defaults to `http://tripatha.org/ingest/`), and `visibility=<expr>` (validated with `VisibilityExpression.parse`, `403` when `tripatha.sparql.allow-request-visibility` is false).
 - **Response:** `200 OK` JSON `{"statements": N, "elapsedMs": M}`. On the RocksDB PGO native binary, streaming `2,909,377` gzipped N-Triples (`lubm-50/data.nt.gz`) completed in **`24.1 s` (`120.8k statements/s`)** writing all three statement tables (`spo`, `po`, `osp`), `eval` counters, and datatype markers online.
 
+### 17.8 W3C Graph Store Protocol (`/sparql/graph-store`) and UI upload
+
+`GraphStoreController` implements the W3C SPARQL 1.1 Graph Store HTTP Protocol over `/sparql/graph-store` with mutually exclusive `?default` or `?graph=<iri>` indirect graph identification (`400` if neither or both):
+
+- **`GET` / `HEAD`**: negotiates Turtle, N-Triples, N-Quads, JSON-LD, RDF/XML, or TriG (`406` otherwise), honours `auths=`, maps blank nodes via `BlankNodeOutput`, and returns `404` when a named graph has no visible statements (`200` for `?default`).
+- **`POST` / `PUT`**: streams plain or `Content-Encoding: gzip` RDF payloads through `SparqlOperations.ingest` (forcing the target graph; `PUT` clears the target graph first) with optional `visibility=` and `base=`, returning `200 OK` JSON `{"statements": N, "elapsedMs": M}`.
+- **`DELETE`**: clears the target graph under the request's authorizations (`204 No Content`, or `404` if a named graph has no visible statements).
+- **YASGUI upload dialog:** the query page header (`index.html`, `ui/tripatha-ui.js`) adds a **Load RDF** dialog with file-extension format/gzip detection and Append (`POST /sparql/data`) or Replace (`PUT /sparql/graph-store`) modes.
+- **Production deployment kit:** `deploy/helm/tripatha/` provides a Kubernetes Helm chart (RocksDB `StatefulSet` + PVC, or stateless Accumulo/HBase replicas, with optional Prometheus `ServiceMonitor`), and `deploy/monitoring/` provides a ready-to-run Docker Compose stack with Prometheus and a pre-provisioned Grafana dashboard.
+
 ---
 
 ## 18. The synthetic-data loader
@@ -2406,6 +2416,7 @@ Each optimization has a short tag, such as `O26`, by which the code, the commit 
 | 20.3.13 | Scoped-subquery compatible joins, IRI equality folding, and selective filter pushdown | O45 | [12.3](#123-the-optimizer-pipeline), [13.2](#132-batched-joins) |
 | 20.3.14 | Bounded `xsd:date` value ranges and batched correlated `EXISTS` filters | O46 | [12.9](#129-comparisons-as-value-ranges), [13.2](#132-batched-joins) |
 | 20.3.15 | Composite inferred cardinality and inference-aware join ordering | O47 | [11.2](#112-how-a-patterns-cardinality-is-estimated), [12.3](#123-the-optimizer-pipeline) |
+| 20.3.16 | Sorted RocksDB multi-range scans, query-scoped lookup caching, multi-seed join ordering, and subquery-scoped counted patterns | O48 | [12.3](#123-the-optimizer-pipeline), [13.2](#132-batched-joins), [20.5.1](#2051-the-rocksdb-backend) |
 | **20.4** | **Stars: merged, then intersected in the servers** | | |
 | 20.4.1 | Merge joins | O22 | [13.6](#136-merge-joins-a-stars-constant-patterns-intersected) |
 | 20.4.2 | Slices, and subjects only | O24 | [13.6](#136-merge-joins-a-stars-constant-patterns-intersected) |
@@ -3027,6 +3038,30 @@ With `query.join.mergeratio=35` (Accumulo's default `lookupCost`) on 10M RocksDB
 - **`I07`** (300k-student whole-store inferred `COUNT`): `198.2 ms` → **`152.8 ms`** (**`1.30×` faster**).
 
 **Verified:** `InferredJoinOrderIT`, `RdfCloudTripleStoreEvaluationStatisticsTest`, `InferenceIT`, `PlanningReadsIT`, `EntityIndexIT`, `SubjectMergeIT`, and full `tripatha.sail` RocksDB suite.
+
+#### 20.3.16 Sorted RocksDB multi-range scans, query-scoped lookup caching, multi-seed join ordering, and subquery-scoped counted patterns (O48)
+
+**The problem.** After O46, three BSBM BI analytical templates (`10.1M` triples) remained dominated by avoidable storage and planner work:
+1. **Unsorted RocksDB batch scans (`RocksScan`, `RocksCount`):** `BatchLookup` feeds ranges in arrival/stream order. `RocksScan` and `RocksCount` sought them in that unsorted order, jumping randomly across SST blocks and calling `iterator.seek` even when adjacent non-overlapping ranges landed on the current iterator key.
+2. **Repeated lookups across windows and subqueries (`B04`):** `B04`'s `withoutFeaturePrice` subquery evaluates a Cartesian product of `distinct(?feature)` × `?product a ProductType` followed by `?offer bsbm:product ?product` and `?offer bsbm:price ?price`. Because `StoreTripleSource` discarded prefetched batches after every 1,000-row window, the same `129` products (`B04-01`) and `2,680` offers were re-scanned across hundreds of windows (`301k+` redundant `spo` lookups).
+3. **1-step greedy join seed on low-selectivity hub anchors (`B01`):** `QueryJoinOptimizer` always started from `?productType a bsbm:ProductType` (`585` rows), whose only connected edge is `?product a ?productType` (`1,000,000` `rdf:type` triples, expanding to `114,000` rows before filtering `?producer bsbm:country <JP>`), rather than starting from `?producer bsbm:country <JP>` (`1,529` rows → `2,914` products).
+4. **Global variable counting in `CountedPatternOptimizer` (`B08`):** an unused object variable private to a `Projection` subquery (such as `?offer bsbm:vendor ?vendor` inside `B08`'s `avgPrice` subquery) was not marked `CountedPattern` when the outer query reused the variable name `?vendor`.
+
+**How it works:**
+- **O48a (`RocksScan`, `RocksCount`):** Sort multi-range batch bounds in unsigned byte order (`Store.batchScan` already permits arbitrary cell order; `RocksCount` sorts an index array and restores original output order). When consecutive sorted ranges are non-overlapping (`prevUpper <= lower`), skip `iterator.seek(lower)` whenever the iterator is already at or past `lower` (and terminate early if past the end of the column family).
+- **O48b (`StoreTripleSource`):** Maintain a bounded, thread-safe query-scoped lookup cache (`queryStatements`, `queryCounts`, capped at `2 × query.join.prefetchlimit`, default `200,000` statements) consulted before `BatchLookup` in `fetch(...)` and before store fallback in `getStatements(...)`/`count(...)`. Preserves per-batch overflow semantics and window halving.
+- **O48c (`JoinSeedOptimizer`):** After `QueryJoinOptimizer`, for each maximal connected conjunctive join of 3–12 plain `StatementPattern`s with no outer bindings, simulate connected left-deep greedy orderings from every selective anchor (`card <= 10 × minCard`) under a lookup-aware cost model (`LOOKUP_COST = 8`), replacing the join order only when an alternate seed beats the current order by at least `30%`.
+- **Subquery-scoped `CountedPatternOptimizer`:** Mark an unused object variable inside a `Projection` with `isVariableScopeChange()` when it is not exported in `ProjectionElemList` and occurs once within that subquery scope.
+
+**Measured (RocksDB PGO native executable, BSBM BI `10,102,032` triples, 1 warm-up + 3 timed runs, 30 s cap, 12-core macOS, exact row-count parity across all 39 succeeded queries, [Phase 8.26](PERFORMANCE-REVIEW.md#phase-826-o48-bsbm-bi-analytics-153-speedup-709-vs-oxigraph-w3c-graph-store-protocol-and-deployment-kit)):**
+- **Overall BSBM BI (20 comparable queries):** **`115.1 ms` → `75.4 ms`** (**`1.53×` faster than O46**, now **`7.09×` faster than Oxigraph `534.0 ms`**; all 39 succeeded Tripatha queries **`132.7 → 88.1 ms`**, `1.51×`).
+- **`B01` (3 comparable):** **`2,177.0 ms` → `498.8 ms`** (**`4.36×` faster**, flipping from `0.81×` to **`3.55×` faster than Oxigraph `1,771.2 ms`**; `B01-01`: `1,228.8 → 250.7 ms`, `B01-03`: `2,840.1 → 220.2 ms` `12.9×`).
+- **`B04` (2 comparable):** **`363.2 ms` → `165.9 ms`** (**`2.19×` faster**, now **`1.33×` faster than QLever `220.2 ms`** and **`3.75×` faster than Oxigraph `621.6 ms`**; `B04-01`: `1,487.9 → 599.7 ms`, `B04-04`: `5,709.3 → 2,110.9 ms`, `B04-05`: `13,453.0 → 3,516.8 ms` `3.83×`).
+- **`B05`:** **`20.1 → 13.6 ms`** (`1.49×` faster; **`1.85×` vs QLever**, **`1.18×` vs Oxigraph**).
+- **`B08`:** **`1,903.7 → 1,579.8 ms`** (`1.21×` faster; **`1.91×` vs Oxigraph**; `B08-01`: `149.6 → 85.2 ms`).
+- **BSBM Explore (60/60 queries):** **`1.0 ms`** geo-mean p50 (zero regression).
+
+**Verified:** `JoinSeedOptimizerTest`, `RocksStoreTest`, full `tripatha.rocksdb`, `tripatha.sail`, and `tripatha.sparql` RocksDB suites, plus native `smoke-test.sh` (`63/63`).
 
 ### 20.4 Stars: merged, then intersected in the servers
 
