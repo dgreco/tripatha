@@ -75,13 +75,18 @@ final class SparqlOperations {
     private final SailRepository repository;
     private final boolean adaptiveLookups;
     private final Semaphore queryPermits;
+    private final MetricsCollector metrics;
+    private final QueryResultCache resultCache;
     private final AtomicInteger activeQueries = new AtomicInteger();
 
-    SparqlOperations(final SailRepository repository, final RyaProperties properties) {
+    SparqlOperations(final SailRepository repository, final RyaProperties properties,
+            final MetricsCollector metrics, final QueryResultCache resultCache) {
         this.repository = repository;
         this.adaptiveLookups = properties.adaptiveLookups();
         final int max = properties.sparql().maxConcurrentQueries();
         this.queryPermits = max > 0 ? new Semaphore(max) : null;
+        this.metrics = metrics;
+        this.resultCache = resultCache;
     }
 
     void query(final String text, final SparqlRequest request, final SparqlResults results) throws IOException {
@@ -91,6 +96,7 @@ final class SparqlOperations {
     void query(final String text, final SparqlRequest request, final SparqlResults results, final TraceChannel channel)
             throws IOException {
         if (queryPermits != null && !queryPermits.tryAcquire()) {
+            metrics.queryRejected();
             throw new SparqlRequestException(HttpStatus.SERVICE_UNAVAILABLE,
                     "Too many concurrent SPARQL queries (tripatha.sparql.max-concurrent-queries)");
         }
@@ -161,6 +167,7 @@ final class SparqlOperations {
                 final Update update = conn.prepareUpdate(QueryLanguage.SPARQL, text);
                 configureOperation(update, request);
                 update.execute();
+                resultCache.invalidate();
             } finally {
                 if (channel != null) {
                     channel.clearCancelHook();
@@ -227,6 +234,7 @@ final class SparqlOperations {
         try {
             parser.parse(input, baseUri);
             dao.flush();
+            resultCache.invalidate();
             return count[0];
         } catch (final RDFParseException e) {
             throw new SparqlRequestException(HttpStatus.BAD_REQUEST, "Malformed " + format.getName() + ": " + e.getMessage());
@@ -287,6 +295,7 @@ final class SparqlOperations {
                 return false;
             }
             conn.clear(contexts);
+            resultCache.invalidate();
             return true;
         }
     }
@@ -298,6 +307,7 @@ final class SparqlOperations {
         try (SailRepositoryConnection conn = repository.getConnection()) {
             configureConnection(conn, request, true);
             conn.clear(contexts);
+            resultCache.invalidate();
         }
         return ingest(input, format, baseUri, graph, true, visibility);
     }

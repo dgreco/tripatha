@@ -53,10 +53,13 @@ public class AdminBackupController {
 
     private final SparqlOperations operations;
     private final RyaProperties.Sparql settings;
+    private final MetricsCollector metrics;
 
-    public AdminBackupController(final SparqlOperations operations, final RyaProperties props) {
+    public AdminBackupController(final SparqlOperations operations, final RyaProperties props,
+            final MetricsCollector metrics) {
         this.operations = operations;
         this.settings = props.sparql();
+        this.metrics = metrics;
     }
 
     @GetMapping(path = "/admin/backups", produces = MediaType.APPLICATION_JSON_VALUE)
@@ -97,14 +100,20 @@ public class AdminBackupController {
         try {
             supported = operations.backup(target);
         } catch (final IllegalArgumentException e) {
+            metrics.backupFinished(false);
             throw new SparqlRequestException(HttpStatus.CONFLICT, e.getMessage());
+        } catch (final RuntimeException e) {
+            metrics.backupFinished(false);
+            throw e;
         }
         if (!supported) {
+            metrics.backupFinished(false);
             return ResponseEntity.status(HttpStatus.NOT_IMPLEMENTED)
                     .contentType(MediaType.TEXT_PLAIN)
                     .body("Online checkpoint backup is not supported by this storage backend");
         }
         final int pruned = pruneOldBackups(baseDir, target);
+        metrics.backupFinished(true);
         final long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
         return ResponseEntity.ok()
                 .contentType(MediaType.APPLICATION_JSON)

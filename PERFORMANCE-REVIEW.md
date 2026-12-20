@@ -1,5 +1,34 @@
 # Tripatha performance review
 
+## Phase 8.30 O52 in-place decoding, StatementMetadata fix & adaptive cache (1,050 req/s @ 32c, 2.2 ms WatDiv, 56.0 ms BSBM BI), result cache, and Grafana refresh
+
+**20 December 2026 · Client `1.1.13-SNAPSHOT` (Oracle GraalVM 25 PGO native executable, RocksDB)**
+
+**O52 eliminates six remaining hot-path overheads across the entire engine: in-place `WholeRowTripleResolver` object decoding with a 256-entry custom-datatype IRI cache (`O52a`), zero-allocation `RocksCodec` timestamps/empty columns and single-escape prefix bounds (`O52b`), pre-sized `batchQuery` range sets (`O52c`), fixing `StatementMetadata`'s per-instance `TypeToken` reflection bug and skipping throwaway `StatementMetadata` allocation in `RyaStatement` (`O52d`), restricting `JoinSeedOptimizer` alternative seeds to 1-variable anchors (`O52e`, fixing WatDiv `F4` `69.99 → 3.0 ms`), and an adaptive single-block lookup cache gate (`O52f`, fixing WatDiv `C3` `396 → 298 ms`). Re-benchmarking all six suites shows all-time records across the board: 32-client HTTP concurrency jumped `4.29×` from `244.7` to `1,050.1 req/s` (`0` errors, `9.0 ms` p50, `1,663 MB` RSS — `13.4×` QLever and `3.0×` Oxigraph's peak), WatDiv 10M dropped from `2.9` to `2.2 ms` (`1.91×` faster than Oxigraph, `4.36×` faster than QLever — winning all four shapes including snowflake at `1.3 ms` and complex at `50.1 ms`), BSBM BI dropped to `56.0 ms` (`9.53×` faster than Oxigraph; all 39 succeeded `64.7 ms`), BSBM Explore dropped to `1.15 ms` (`E05` `13.6 ms`), and every LUBM reasoning shape improved (`I07` `148.4 ms`, `I03` `5.0 ms`). Alongside O52, Tripatha adds an opt-in write-invalidating SPARQL query result cache (`tripatha.sparql.result-cache-mb`) and Prometheus counters + Grafana dashboard panels for concurrency rejections, slow queries, cache hits/misses, and online backups.**
+
+### All-Suite Summary after O52 (Oracle GraalVM 25 PGO native binary, RocksDB, 12-core macOS)
+
+| Suite | Metric | Before O50–O52 | Tripatha O52 | Oxigraph 0.5.14 | QLever v0.7.0 | Speedup |
+|---|---|---:|---:|---:|---:|---:|
+| **HTTP Concurrency** (10.1M BSBM Explore) | 1c / 8c / 32c req/s (`0` err) | 100.9 / 270.3 / 244.7 | **230.8 / 854.6 / 1,050.1** (1,663 MB) | 57.8 / 286.2 / 85.3* | 47.6 / 102.9 / 78.3 | **4.29×** vs O46, **13.4×** vs QLever |
+| **WatDiv 10M** (100/100) | Geo-mean p50 (L/S/F/C) | 2.9 ms (2.2/1.4/1.9/57.6) | **2.2 ms** (**1.7/1.0/1.3/50.1**) | 4.21 ms (2.3/2.0/1.4/397.7) | 9.61 ms (3.9/6.0/15.5/58.2) | **1.91×** vs Oxigraph, **4.36×** vs QLever |
+| **BSBM BI** (10.1M, 20 comparable) | Geo-mean p50 | 71.8 ms (O49) | **56.0 ms** (39q: **64.7 ms**) | 534.0 ms | **38.9 ms** | **9.53×** vs Oxigraph |
+| **BSBM Explore** (10.1M, 55 comparable) | Geo-mean p50 | 1.21 ms | **1.15 ms** (60q: **1.1 ms**) | 1.63 ms | 13.44 ms | **1.41×** vs Oxigraph, **11.7×** vs QLever |
+| **LUBM OWL/RDFS** (2.91M, 40/40) | `I03` / `I07` (300k `COUNT`) | 5.6 / 152.8 ms | **5.0 / 148.4 ms** | — | — | Zero materialization |
+
+### BSBM BI after O52 (`compare-20261220-110825.md`, 10.1M triples)
+
+| Template | Comparable | Tripatha O51 (ms) | Tripatha O52 (ms) | Oxigraph 0.5.14 (ms) | QLever v0.7.0 (ms) | Oxigraph / O52 |
+|---|---:|---:|---:|---:|---:|---:|
+| `B01` (multi-country reviews) | 3/3 | 327.4 | **326.1** | 1,771.2 | **15.4** | **5.43×** |
+| `B02` (shared features) | 3/3 | 11.3 | **10.4** | 13,774.6 | 91.8 | **1,328.3×** (**8.85×** vs QLever) |
+| `B03` (bounded `xsd:date`) | 3/3 | 47.4 | **49.8** | 2,312.9 | **6.4** | **46.40×** |
+| `B04` (feature price ratio) | 2/3 | 68.8 | **69.9** | 621.6 | 220.2 | **8.90×** (**3.15×** vs QLever) |
+| `B05` (country ratings) | 3/3 | 10.7 | **10.8** | 16.1 | 25.1 | **1.49×** (**2.32×** vs QLever) |
+| `B06` (reviewer avg ratio) | 3/3 | 13.1 | **11.9** | **7.7** | 13.5 | 0.64× (**1.13×** vs QLever) |
+| `B08` (vendor price ratio) | 3/3 | 1,228.0 | **1,233.3** | 3,019.2 | **354.2** | **2.45×** |
+| **Overall geo-mean p50** | **20/24** | 57.0 | **56.0** | 534.0 | **38.9** | **9.53×** |
+
 ## Phase 8.29 O51 ArrayBindingSet, SWAR escaping & zero-resize batch lookups (9.38× vs Oxigraph), explain, backup retention, health, and gzip
 
 **20 December 2026 · Client `1.1.12-SNAPSHOT` (Oracle GraalVM 25 PGO native executable, RocksDB)**

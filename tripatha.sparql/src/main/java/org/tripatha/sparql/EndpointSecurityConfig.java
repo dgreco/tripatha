@@ -58,7 +58,7 @@ public class EndpointSecurityConfig {
                             .allowedOrigins(allowed)
                             .allowedMethods("GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS")
                             .allowedHeaders("*")
-                            .exposedHeaders("X-SHACL-Conforms");
+                            .exposedHeaders("X-SHACL-Conforms", "X-Tripatha-Cache");
                     registry.addMapping("/metrics")
                             .allowedOrigins(allowed)
                             .allowedMethods("GET", "OPTIONS");
