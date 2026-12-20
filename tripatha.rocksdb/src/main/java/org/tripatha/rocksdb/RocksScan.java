@@ -77,6 +77,20 @@ final class RocksScan implements CellScanner {
                 bounds.add(new byte[][] {RocksCodec.lowerBound(r), RocksCodec.upperBound(r)});
             }
         }
+        // Store.batchScan returns cells in no particular order: sorting ranges monotonically improves
+        // SST/block-cache locality and allows skipping redundant seeks across adjacent non-overlapping ranges (O48a).
+        if (bounds.size() > 1) {
+            bounds.sort((a, b) -> {
+                final int cmp = Arrays.compareUnsigned(a[0], b[0]);
+                if (cmp != 0) {
+                    return cmp;
+                }
+                if (a[1] == null) {
+                    return b[1] == null ? 0 : 1;
+                }
+                return b[1] == null ? -1 : Arrays.compareUnsigned(a[1], b[1]);
+            });
+        }
         this.rowRegex = spec.rowRegex() == null ? null : Pattern.compile(spec.rowRegex());
         this.rowSuffix = spec.rowSuffix();
         this.qualifierRegex = spec.qualifierRegex() == null ? null : Pattern.compile(spec.qualifierRegex());
@@ -108,9 +122,11 @@ final class RocksScan implements CellScanner {
     }
 
     private Cell advance() {
+        byte[] currentKey = null;
         while (true) {
             if (range >= 0 && iterator.isValid()) {
-                final byte[] key = iterator.key();
+                final byte[] key = currentKey != null ? currentKey : iterator.key();
+                currentKey = null;
                 if (upper == null || Arrays.compareUnsigned(key, upper) < 0) {
                     final Cell cell = RocksCodec.cell(key, iterator.value(), counters);
                     iterator.next();
@@ -119,12 +135,31 @@ final class RocksScan implements CellScanner {
                     }
                     continue;
                 }
+                currentKey = key;
             }
+            final byte[] prevUpper = range >= 0 ? upper : null;
+            final boolean hadRange = range >= 0;
             if (++range >= bounds.size()) {
                 return null;
             }
             final byte[] lower = bounds.get(range)[0];
             upper = bounds.get(range)[1];
+            final boolean nonOverlapping = hadRange && prevUpper != null && Arrays.compareUnsigned(prevUpper, lower) <= 0;
+            if (nonOverlapping) {
+                if (!iterator.isValid()) {
+                    // Monotonic sorted ranges: past the end of the column family means no later range can match.
+                    range = bounds.size();
+                    return null;
+                }
+                if (currentKey == null) {
+                    currentKey = iterator.key();
+                }
+                if (Arrays.compareUnsigned(currentKey, lower) >= 0) {
+                    // Iterator is already at or past lower; no seek needed.
+                    continue;
+                }
+            }
+            currentKey = null;
             if (lower.length == 0) {
                 iterator.seekToFirst();
             } else {

@@ -148,6 +148,7 @@ public class RyaQueryOptimizerPipeline implements QueryOptimizerPipeline {
         optimizers.addAll(List.of(
                 new SelectiveFilterOrderOptimizer(),
                 new QueryJoinOptimizer(statistics, strategy.isTrackResultSize(), tripleSource),
+                new JoinSeedOptimizer(statistics),
                 new ExistsJoinOptimizer(statistics, strategy.isTrackResultSize(), tripleSource),
                 TripleTermOptimizer.order(),
                 StandardQueryOptimizerPipeline.ITERATIVE_EVALUATION_OPTIMIZER,

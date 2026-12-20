@@ -1,0 +1,71 @@
+replicaCount: 1
+
+image:
+  repository: ghcr.io/dgreco/tripatha
+  tag: "" # Defaults to Chart appVersion
+  pullPolicy: IfNotPresent
+
+# Storage backend: "rocksdb" (embedded single-node), "accumulo", or "hbase"
+backend: rocksdb
+
+tripatha:
+  tablePrefix: "tripatha_"
+  inference: false
+  stats: true
+  entityIndex: true
+  textIndex: false
+  geoIndex: false
+  sparql:
+    authorizations: ""
+    allowRequestVisibility: false
+    queryTimeout: "60s"
+    maxQueryTimeout: "300s"
+  # Extra CLI arguments appended verbatim (e.g. --tripatha.join-batch-size=1000)
+  extraArgs: []
+
+# Native executable heap sizing (-Xms should equal -Xmx for Serial GC)
+heap: "1g"
+
+rocksdb:
+  path: "/data/tripatha"
+
+accumulo:
+  instance: ""
+  zookeepers: ""
+  user: ""
+  existingSecret: ""
+  passwordKey: "password"
+
+hbase:
+  zookeepers: ""
+  znodeParent: "/hbase"
+
+persistence:
+  enabled: true
+  storageClass: ""
+  accessModes:
+    - ReadWriteOnce
+  size: 20Gi
+
+service:
+  type: ClusterIP
+  port: 8080
+
+resources:
+  requests:
+    cpu: 500m
+    memory: 1536Mi
+  limits:
+    cpu: 4
+    memory: 2Gi
+
+serviceMonitor:
+  enabled: false
+  interval: 15s
+  scrapeTimeout: 10s
+  labels: {}
+
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
