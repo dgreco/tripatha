@@ -21,6 +21,8 @@ package org.tripatha.sparql;
 
 import java.io.IOException;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.tripatha.store.trace.StoreTrace;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
@@ -35,6 +37,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 
 /**
@@ -58,6 +61,7 @@ import jakarta.servlet.http.HttpServletResponse;
 @RestController
 @RequestMapping("/sparql")
 public class SparqlController {
+    private static final Logger log = LoggerFactory.getLogger(SparqlController.class);
     static final String SPARQL_QUERY = "application/sparql-query";
     static final String SPARQL_UPDATE = "application/sparql-update";
 
@@ -65,21 +69,28 @@ public class SparqlController {
     private final RyaProperties.Sparql settings;
     private final TraceHub traces;
     private final MetricsCollector metrics;
+    private final ServiceDescriptionController serviceDescription;
 
     public SparqlController(final SparqlOperations operations, final RyaProperties props, final TraceHub traces,
-            final MetricsCollector metrics) {
+            final MetricsCollector metrics, final ServiceDescriptionController serviceDescription) {
         this.operations = operations;
         this.settings = props.sparql();
         this.traces = traces;
         this.metrics = metrics;
+        this.serviceDescription = serviceDescription;
     }
 
     @GetMapping
-    public void get(@RequestParam final MultiValueMap<String, String> params,
+    public void get(final HttpServletRequest request,
+            @RequestParam final MultiValueMap<String, String> params,
             @RequestHeader(value = HttpHeaders.ACCEPT, required = false) final String accept,
             final HttpServletResponse response) throws IOException {
         if (params.containsKey("update")) {
             throw new SparqlRequestException(HttpStatus.BAD_REQUEST, "Updates must be sent with POST");
+        }
+        if (!params.containsKey("query") && ServiceDescriptionController.wantsRdf(accept)) {
+            serviceDescription.write(request, params, accept, response);
+            return;
         }
         query(SparqlRequest.single(params, "query"), params, accept, response);
     }
@@ -124,7 +135,15 @@ public class SparqlController {
             traced(params, "query", queryString, status, channel -> operations.query(queryString,
                     SparqlRequest.parse(params, settings, false), new SparqlResults(accept, response), channel));
         } finally {
-            metrics.queryFinished(status[0], System.nanoTime() - t0);
+            final long elapsedNanos = System.nanoTime() - t0;
+            metrics.queryFinished(status[0], elapsedNanos);
+            final long slowThresholdNanos = settings.slowQueryThreshold().toNanos();
+            if (slowThresholdNanos > 0 && elapsedNanos >= slowThresholdNanos) {
+                final String compact = queryString == null ? ""
+                        : queryString.replaceAll("\\s+", " ").trim();
+                final String snippet = compact.length() > 300 ? compact.substring(0, 300) + "..." : compact;
+                log.warn("Slow SPARQL query ({} ms, status={}): {}", elapsedNanos / 1_000_000L, status[0], snippet);
+            }
         }
     }
 

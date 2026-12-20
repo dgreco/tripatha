@@ -1,0 +1,38 @@
+{{- if .Values.backupCronJob.enabled }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "tripatha.fullname" . }}-backup
+  labels:
+    {{- include "tripatha.labels" . | nindent 4 }}
+spec:
+  schedule: {{ .Values.backupCronJob.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: {{ .Values.backupCronJob.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ .Values.backupCronJob.failedJobsHistoryLimit }}
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: backup
+              image: {{ .Values.backupCronJob.image }}
+              {{- if .Values.tripatha.sparql.existingApiKeySecret }}
+              env:
+                - name: TRIPATHA_API_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ .Values.tripatha.sparql.existingApiKeySecret }}
+                      key: {{ .Values.tripatha.sparql.apiKeySecretKey }}
+              {{- end }}
+              command:
+                - /bin/sh
+                - -ec
+                - |
+                  AUTH=""
+                  if [ -n "${TRIPATHA_API_KEY:-}" ]; then
+                    AUTH="-H X-API-Key:${TRIPATHA_API_KEY}"
+                  fi
+                  curl -sfS -X POST $AUTH "http://{{ include "tripatha.fullname" . }}:{{ .Values.service.port }}/admin/backup"
+{{- end }}

@@ -2181,6 +2181,16 @@ sequenceDiagram
   - `tripatha.sparql.cors-allowed-origins=...`: enables CORS for `/sparql/**` and `/metrics` (exposing `X-SHACL-Conforms`).
 - **Online hot-backup (`POST /admin/backup`, `AdminBackupController`, `Store.checkpoint`):** disabled by default until `tripatha.sparql.backup-dir` is configured (`403` when unset). Validates safe snapshot names (`[A-Za-z0-9._-]{1,64}`, no `..`), flushes pending writes, and creates a zero-downtime hard-linked RocksDB `Checkpoint` (`43 ms` on the native binary; returns `501` on distributed backends without local snapshots).
 
+### 17.10 Service Description, OpenAPI 3.1, query guardrails, Helm backup CronJob, and YASGUI SHACL/API-key UI
+
+- **W3C SPARQL 1.1 Service Description (`ServiceDescriptionController`):** `GET /sparql` without `query=` when `Accept` explicitly prefers an RDF media type (and `GET /sparql/service-description` unconditionally) emits an `sd:Service` graph describing the endpoint URL, supported SPARQL 1.1/1.2 languages, result/RDF formats, live named graphs (`SparqlOperations.namedGraphs`), and enabled Tripatha extensions (`text:matches`, `geof:*`, `stats:approx*`). Bare `GET /sparql` without an RDF `Accept` still returns `400 Bad Request`.
+- **OpenAPI 3.1 specification:** served statically at `GET /openapi.yaml` (`tripatha.sparql/src/main/resources/static/openapi.yaml`, included in GraalVM reachability metadata) covering `/sparql`, `/sparql/data`, `/sparql/graph-store`, `/sparql/validate`, `/sparql/service-description`, `/sparql/trace/{id}`, `/sparql/cancel/{id}`, `/admin/backup`, and `/metrics`.
+- **Production query guardrails (`RyaProperties.Sparql`, `SparqlOperations`, `SparqlController`):**
+  - `tripatha.sparql.max-concurrent-queries` (default `0`, unlimited): enforces a non-blocking `Semaphore` around query execution, immediately returning `503 Service Unavailable` when saturated.
+  - `tripatha.sparql.slow-query-threshold` (default `0`, disabled): logs a structured `WARN` with query kind, elapsed milliseconds, status, and a truncated query preview whenever a request meets or exceeds the threshold.
+- **Helm backup CronJob & API-key Secret (`deploy/helm/tripatha/`):** optional `backup.cronjob` renders a Kubernetes `CronJob` (`templates/backup-cronjob.yaml`) invoking `POST /admin/backup?name=scheduled-<timestamp>` against the headless service; `security.existingApiKeySecret` wires `TRIPATHA_SPARQL_API_KEY` into both the `StatefulSet` and `CronJob` without storing keys in Helm values.
+- **YASGUI UI (`static/index.html`, `ui/tripatha-ui.js`, `ui/tripatha-ui.css`):** adds a **Validate SHACL** dialog calling `POST /sparql/validate` (displaying `Conforms: true|false` and the Turtle report), a session-scoped (`sessionStorage`) **API Key** input that attaches `X-API-Key` to YASGUI queries, Load RDF uploads, and SHACL validation calls, and an **API** link to `/openapi.yaml`.
+
 ---
 
 ## 18. The synthetic-data loader
@@ -2427,6 +2437,7 @@ Each optimization has a short tag, such as `O26`, by which the code, the commit 
 | 20.3.15 | Composite inferred cardinality and inference-aware join ordering | O47 | [11.2](#112-how-a-patterns-cardinality-is-estimated), [12.3](#123-the-optimizer-pipeline) |
 | 20.3.16 | Sorted RocksDB multi-range scans, query-scoped lookup caching, multi-seed join ordering, and subquery-scoped counted patterns | O48 | [12.3](#123-the-optimizer-pipeline), [13.2](#132-batched-joins), [20.5.1](#2051-the-rocksdb-backend) |
 | 20.3.17 | Calibrated multi-seed join selectivity and skewed reverse-lookup fan-out | O49 | [12.3](#123-the-optimizer-pipeline) |
+| 20.3.18 | Bounded top-K `ORDER BY ... LIMIT` heap and low-allocation single-key `GROUP BY` | O50 | [12.4](#124-evaluation-of-the-plan) |
 | **20.4** | **Stars: merged, then intersected in the servers** | | |
 | 20.4.1 | Merge joins | O22 | [13.6](#136-merge-joins-a-stars-constant-patterns-intersected) |
 | 20.4.2 | Slices, and subjects only | O24 | [13.6](#136-merge-joins-a-stars-constant-patterns-intersected) |
@@ -3087,6 +3098,22 @@ With `query.join.mergeratio=35` (Accumulo's default `lookupCost`) on 10M RocksDB
 - **Overall BSBM BI (20 comparable):** **`75.4 → 71.8 ms`** (**`7.44×` faster than Oxigraph `534.0 ms`**; all 39 succeeded Tripatha queries **`88.1 → 83.0 ms`**).
 
 **Verified:** `JoinSeedOptimizerTest` (including asymmetric two-country and `25×` anchor tests), full `tripatha.sail` RocksDB suite, and native `smoke-test.sh` (`65/65`).
+
+#### 20.3.18 Bounded top-K `ORDER BY ... LIMIT` heap and low-allocation single-key `GROUP BY` (O50)
+
+**The problem.** On analytical BI queries such as BSBM `B04` and `B08`, hundreds of thousands of rows stream into single-key `GROUP BY` aggregates (`AVG(xsd:float(xsd:string(?price)))`, `COUNT(?x)`, `SUM(?x)`) followed by `ORDER BY ... LIMIT 10`. Stock RDF4J `GroupIterator` wraps each row in a `Key` object, allocates intermediate `xsd:string` and `xsd:float` literals per row, and boxes every addition through `MathUtil.compute`; stock `OrderIterator` buffers and sorts all `N` rows (`O(N log N)`) even when `LIMIT 10` needs only the top `K`.
+
+**How it works (`RyaEvaluationStrategy`, `TopKOrderStep`, `FastGroupStep`):**
+- **`TopKOrderStep` (`O50a`):** intercepts `Slice(Order)` and `Slice(Projection(Order))` when `offset + limit <= 10,000` (and result-size/time tracking is off), retaining at most `offset + limit` rows in a bounded max-heap (`O(N log K)` time, `O(K)` memory) with a single-key fast path that compares against `heap.peek()` before allocating a `Row`.
+- **`FastGroupStep` (`O50b`):** intercepts single-key `GROUP BY ?g` with non-distinct `COUNT`/`SUM`/`AVG` aggregates (including fused `xsd:float(xsd:string(?v))` and `xsd:double(xsd:string(?v))` casts, plus fused casts in `prepare(FunctionCall)`), accumulating primitive `long`/`float`/`double` totals directly in a `LinkedHashMap` (single-aggregate fast path avoids `Acc[]` wrappers) while preserving exact SPARQL 1.1 numeric promotion, empty-group, unbound-key, and cast-error-skip semantics.
+- **Lazy materialization & cross-thread cancellation:** both steps return lazy `CloseableIteration`s that materialize on first `hasNext()`, check `volatile boolean closed` and `Thread.isInterrupted()` inside the loop, and immediately close their active input iteration on `close()`, so outer `TimeLimitIteration` timeouts cancel cleanly without leaking work.
+
+**Measured (RocksDB PGO native executable, BSBM BI `10,102,032` triples, 1 warm-up + 3 timed runs, 30 s cap, 12-core macOS, 0 row-count mismatches across all 39 succeeded queries, [Phase 8.28](PERFORMANCE-REVIEW.md#phase-828-o50-top-k-order-heap--fastgroupstep-793-vs-oxigraph-service-description-openapi-31-guardrails-and-ui-polish)):**
+- **`B04` (2 comparable):** **`164.9 → 94.9 ms`** (`1.74×` faster than O49, **`6.55×` faster than Oxigraph `621.6 ms`**, **`2.32×` faster than QLever `220.2 ms`**; all 4 succeeded `B04` instances **`654.4 → 383.2 ms`**, `1.71×`: `B04-01` `592.0 → 346.3 ms`, `B04-02` `45.9 → 26.0 ms`, `B04-04` `2,026.0 → 1,160.6 ms`, `B04-05` `3,342.7 → 2,063.4 ms`).
+- **`B03` / `B07` / `B08`:** `B03` `56.3 → 52.4 ms` (`1.07×`), `B07` (5 instances) `134.8 → 126.5 ms` (`1.07×`), `B08` `1,545.1 → 1,457.5 ms` (`1.06×`; `B08-02` `6,416.8 → 5,866.0 ms`, `B08-03` `6,796.4 → 6,201.7 ms`, `B08-04` `1,793.7 → 1,575.6 ms`).
+- **Overall BSBM BI (20 comparable):** **`71.8 → 67.3 ms`** (**`7.93×` faster than Oxigraph `534.0 ms`**; all 39 succeeded Tripatha queries **`83.0 → 77.7 ms`**). BSBM Explore (60/60) held at **`1.2 ms`**.
+
+**Verified:** `TopKAndFastGroupTest` (exact parity against stock `DefaultEvaluationStrategy`, cast-error handling, and lazy `close()` cancellation), full `tripatha.sail` & `tripatha.sparql` RocksDB suites, and native `smoke-test.sh` (`68/68`).
 
 ### 20.4 Stars: merged, then intersected in the servers
 

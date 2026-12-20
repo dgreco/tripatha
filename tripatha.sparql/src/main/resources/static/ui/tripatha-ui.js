@@ -150,6 +150,32 @@
 
     const authsInput = rememberedInput("tripatha-auths", "tripatha.auths");
     const timeoutInput = rememberedInput("tripatha-timeout", "tripatha.timeout");
+    const apiKeyInput = document.getElementById("tripatha-apikey");
+    if (apiKeyInput) {
+        try {
+            const savedKey = window.sessionStorage.getItem("tripatha.apikey");
+            if (savedKey) {
+                apiKeyInput.value = savedKey;
+            }
+        } catch (e) {
+            // Session storage unavailable.
+        }
+        apiKeyInput.addEventListener("change", () => {
+            try {
+                const v = apiKeyInput.value.trim();
+                if (v) {
+                    window.sessionStorage.setItem("tripatha.apikey", v);
+                } else {
+                    window.sessionStorage.removeItem("tripatha.apikey");
+                }
+            } catch (e) {
+                // Ignored.
+            }
+        });
+    }
+    function currentApiKey() {
+        return apiKeyInput ? apiKeyInput.value.trim() : "";
+    }
 
     // The Trace switch: when on, the trace panel (or its tab) is shown on the right, and each
     // query streams its storage operations to it.
@@ -222,7 +248,18 @@
         // remembered from an earlier version follow too.
         const query = tab.getYasqe() ? tab.getYasqe().getValue() : "";
         const modern = modernGraphQueries.has(query) || window.RyaSparql12.scan(query).modern;
-        tab.setRequestConfig({ args: args, acceptHeaderGraph: modern ? window.RyaSparql12.GRAPH_RESULTS : "text/turtle" });
+        const headers = Object.assign({}, tab.getRequestConfig().headers || {});
+        const apiKey = currentApiKey();
+        if (apiKey) {
+            headers["X-API-Key"] = apiKey;
+        } else {
+            delete headers["X-API-Key"];
+        }
+        tab.setRequestConfig({
+            args: args,
+            headers: headers,
+            acceptHeaderGraph: modern ? window.RyaSparql12.GRAPH_RESULTS : "text/turtle",
+        });
     });
 
     // A SPARQL 1.1 query can still return RDF 1.2 values. Its Turtle can't be shown, so the query
@@ -354,6 +391,10 @@
             if (info.gzip) {
                 headers["Content-Encoding"] = "gzip";
             }
+            const apiKey = currentApiKey();
+            if (apiKey) {
+                headers["X-API-Key"] = apiKey;
+            }
             uploadSubmit.disabled = true;
             uploadStatus.className = "tripatha-upload-status";
             uploadStatus.textContent = "Uploading " + file.name + "…";
@@ -375,6 +416,82 @@
                 uploadStatus.textContent = "Upload failed: " + (err && err.message ? err.message : String(err));
             } finally {
                 uploadSubmit.disabled = false;
+            }
+        });
+    }
+
+    // ---- Validate SHACL dialog ----
+
+    const shaclDialog = document.getElementById("tripatha-shacl-dialog");
+    const shaclOpen = document.getElementById("tripatha-shacl-open");
+    const shaclClose = document.getElementById("tripatha-shacl-close");
+    const shaclCancel = document.getElementById("tripatha-shacl-cancel");
+    const shaclForm = document.getElementById("tripatha-shacl-form");
+    const shaclShapes = document.getElementById("tripatha-shacl-shapes");
+    const shaclFormat = document.getElementById("tripatha-shacl-format");
+    const shaclGraph = document.getElementById("tripatha-shacl-graph");
+    const shaclSubmit = document.getElementById("tripatha-shacl-submit");
+    const shaclStatus = document.getElementById("tripatha-shacl-status");
+    const shaclReport = document.getElementById("tripatha-shacl-report");
+
+    if (shaclDialog && shaclOpen) {
+        const closeShacl = () => shaclDialog.close();
+        shaclOpen.addEventListener("click", () => {
+            shaclStatus.textContent = "";
+            shaclStatus.className = "tripatha-upload-status";
+            shaclReport.hidden = true;
+            shaclReport.textContent = "";
+            shaclDialog.showModal();
+        });
+        shaclClose.addEventListener("click", closeShacl);
+        shaclCancel.addEventListener("click", closeShacl);
+        shaclForm.addEventListener("submit", async (ev) => {
+            ev.preventDefault();
+            const shapes = shaclShapes.value.trim();
+            if (!shapes) {
+                shaclStatus.className = "tripatha-upload-status tripatha-upload-error";
+                shaclStatus.textContent = "Paste a SHACL shapes graph first.";
+                return;
+            }
+            const url = new URL("sparql/validate", window.location.href);
+            const graph = shaclGraph.value.trim();
+            if (graph) {
+                url.searchParams.set("graph", graph);
+            }
+            const labels = authsInput.value.split(",").map((s) => s.trim()).filter(Boolean);
+            if (labels.length) {
+                url.searchParams.set("auths", labels.join(","));
+            }
+            const headers = {
+                "Content-Type": shaclFormat.value,
+                "Accept": "text/turtle",
+            };
+            const apiKey = currentApiKey();
+            if (apiKey) {
+                headers["X-API-Key"] = apiKey;
+            }
+            shaclSubmit.disabled = true;
+            shaclStatus.className = "tripatha-upload-status";
+            shaclStatus.textContent = "Validating…";
+            shaclReport.hidden = true;
+            try {
+                const resp = await window.fetch(url.href, { method: "POST", headers: headers, body: shapes });
+                const text = await resp.text();
+                if (!resp.ok) {
+                    shaclStatus.className = "tripatha-upload-status tripatha-upload-error";
+                    shaclStatus.textContent = "HTTP " + resp.status + ": " + text.trim();
+                    return;
+                }
+                const conforms = resp.headers.get("X-SHACL-Conforms") === "true";
+                shaclStatus.className = "tripatha-upload-status " + (conforms ? "tripatha-upload-ok" : "tripatha-upload-error");
+                shaclStatus.textContent = conforms ? "Conforms: true (no violations)." : "Conforms: false (violations found).";
+                shaclReport.textContent = text.trim();
+                shaclReport.hidden = false;
+            } catch (err) {
+                shaclStatus.className = "tripatha-upload-status tripatha-upload-error";
+                shaclStatus.textContent = "Validation failed: " + (err && err.message ? err.message : String(err));
+            } finally {
+                shaclSubmit.disabled = false;
             }
         });
     }
