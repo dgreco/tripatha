@@ -27,13 +27,21 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
+import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.RDF;
+import org.eclipse.rdf4j.model.vocabulary.XMLSchema;
 import org.tripatha.api.RdfCloudTripleStoreConstants.TABLE_LAYOUT;
 import org.tripatha.api.domain.RyaStatement;
 import org.tripatha.api.domain.RyaType;
 import org.tripatha.api.domain.RyaIRI;
 import org.tripatha.api.resolver.RyaContext;
 import org.tripatha.api.resolver.RyaTypeResolverException;
+import org.tripatha.api.resolver.impl.CustomDatatypeResolver;
+import org.tripatha.api.resolver.impl.RyaIRIResolver;
+import org.tripatha.api.resolver.impl.RyaTypeResolverImpl;
 import org.tripatha.api.resolver.triple.TripleRow;
 import org.tripatha.api.resolver.triple.TripleRowResolver;
 import org.tripatha.api.resolver.triple.TripleRowResolverException;
@@ -46,6 +54,8 @@ import com.google.common.primitives.Bytes;
  * Time: 8:51 AM
  */
 public class WholeRowTripleResolver implements TripleRowResolver {
+    private static final int MAX_CACHED_DATATYPES = 256;
+    private static final ConcurrentHashMap<String, IRI> DATATYPE_CACHE = new ConcurrentHashMap<>();
 
     @Override
     public Map<TABLE_LAYOUT, TripleRow> serialize(final RyaStatement stmt) throws TripleRowResolverException {
@@ -120,29 +130,26 @@ public class WholeRowTripleResolver implements TripleRowResolver {
             switch (table_layout) {
                 case SPO: {
                     // s 00 p 00 o 01 type: the object and its type are the row's last run.
-                    final byte[] obj = Arrays.copyOfRange(row, secondIndex + 1, row.length);
                     return new RyaStatement(
                             new RyaIRI(new String(row, 0, firstIndex, StandardCharsets.UTF_8)),
                             new RyaIRI(new String(row, firstIndex + 1, secondIndex - firstIndex - 1, StandardCharsets.UTF_8)),
-                            RyaContext.getInstance().deserialize(obj),
+                            deserializeObject(row, secondIndex + 1, typeIndex, typeIndex),
                             context, qualifier, columnVisibility, value, timestamp);
                 }
                 case PO: {
                     // p 00 o 00 s 01 type
-                    final byte[] obj = joined(row, firstIndex + 1, secondIndex, typeIndex);
                     return new RyaStatement(
                             new RyaIRI(new String(row, secondIndex + 1, typeIndex - secondIndex - 1, StandardCharsets.UTF_8)),
                             new RyaIRI(new String(row, 0, firstIndex, StandardCharsets.UTF_8)),
-                            RyaContext.getInstance().deserialize(obj),
+                            deserializeObject(row, firstIndex + 1, secondIndex, typeIndex),
                             context, qualifier, columnVisibility, value, timestamp);
                 }
                 case OSP: {
                     // o 00 s 00 p 01 type
-                    final byte[] obj = joined(row, 0, firstIndex, typeIndex);
                     return new RyaStatement(
                             new RyaIRI(new String(row, firstIndex + 1, secondIndex - firstIndex - 1, StandardCharsets.UTF_8)),
                             new RyaIRI(new String(row, secondIndex + 1, typeIndex - secondIndex - 1, StandardCharsets.UTF_8)),
-                            RyaContext.getInstance().deserialize(obj),
+                            deserializeObject(row, 0, firstIndex, typeIndex),
                             context, qualifier, columnVisibility, value, timestamp);
                 }
             }
@@ -150,6 +157,47 @@ public class WholeRowTripleResolver implements TripleRowResolver {
             throw new TripleRowResolverException(e);
         }
         throw new TripleRowResolverException("TripleRow[" + tripleRow + "] with Table layout[" + table_layout + "] is not deserializable");
+    }
+
+    /**
+     * Decodes common object types (IRIs, plain strings, and non-language custom datatypes) directly
+     * from {@code row} without allocating an intermediate {@code byte[]} copy (ARCH.md 20.3.20, O52a).
+     */
+    private static RyaType deserializeObject(final byte[] row, final int dataStart, final int dataEnd,
+            final int typeIndex) throws RyaTypeResolverException {
+        final int len = row.length;
+        if (typeIndex == len - 2) {
+            final byte marker = row[len - 1];
+            if (marker == RyaIRIResolver.URI_MARKER) {
+                return new RyaIRI(new String(row, dataStart, dataEnd - dataStart, StandardCharsets.UTF_8));
+            }
+            if (marker == RyaTypeResolverImpl.PLAIN_LITERAL_MARKER) {
+                return new RyaType(XMLSchema.STRING, new String(row, dataStart, dataEnd - dataStart, StandardCharsets.UTF_8));
+            }
+        } else if (typeIndex < len - 3 && row[len - 2] == TYPE_DELIM_BYTE
+                && row[len - 1] == CustomDatatypeResolver.DT_LITERAL_MARKER && dataEnd > dataStart) {
+            final String dtStr = new String(row, typeIndex + 1, len - typeIndex - 3, StandardCharsets.UTF_8);
+            final IRI dt = cachedDatatype(dtStr);
+            if (!RDF.LANGSTRING.equals(dt) && !RDF.DIRLANGSTRING.equals(dt)) {
+                return new RyaType(dt, new String(row, dataStart, dataEnd - dataStart, StandardCharsets.UTF_8));
+            }
+        }
+        final byte[] obj = dataEnd == typeIndex
+                ? Arrays.copyOfRange(row, dataStart, len)
+                : joined(row, dataStart, dataEnd, typeIndex);
+        return RyaContext.getInstance().deserialize(obj);
+    }
+
+    private static IRI cachedDatatype(final String iri) {
+        IRI cached = DATATYPE_CACHE.get(iri);
+        if (cached != null) {
+            return cached;
+        }
+        cached = SimpleValueFactory.getInstance().createIRI(iri);
+        if (DATATYPE_CACHE.size() < MAX_CACHED_DATATYPES) {
+            DATATYPE_CACHE.putIfAbsent(iri, cached);
+        }
+        return cached;
     }
 
     /** {@code row[from, to)} followed by the type, {@code row[typeIndex, end)}: an object and its type, apart in the row. */

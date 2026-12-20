@@ -52,7 +52,8 @@ class SparqlOperationsTest {
         final var two = connection(second, query);
         final var three = connection(third, query);
         when(repository.getConnection()).thenReturn(one, two, three);
-        final var endpoint = new SparqlOperations(repository, properties);
+        final var endpoint = new SparqlOperations(repository, properties, new MetricsCollector(properties),
+                new QueryResultCache(properties));
         final var stream = mock(SparqlResults.class);
         final var other = mock(SparqlResults.class);
         doAnswer(invocation -> {

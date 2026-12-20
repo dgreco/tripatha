@@ -46,6 +46,7 @@ final class RocksCodec {
     private static final byte[] EMPTY = new byte[0];
     private static final int TIMESTAMP_BYTES = Long.BYTES;
     private static final VarHandle LONG_LE = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
+    private static final VarHandle LONG_BE = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.BIG_ENDIAN);
     private static final long LO_BITS = 0x0101010101010101L;
     private static final long HI_BITS = 0x8080808080808080L;
 
@@ -207,19 +208,21 @@ final class RocksCodec {
 
     /** The timestamp in a stored value. */
     static long timestamp(final byte[] stored) {
-        return ByteBuffer.wrap(stored).getLong();
+        return (long) LONG_BE.get(stored, 0);
     }
 
     /** A counter delta, and a counter's sum, as RocksDB's 64-bit add operator reads and writes them. */
     static byte[] counter(final long value) {
-        return ByteBuffer.allocate(Long.BYTES).order(ByteOrder.LITTLE_ENDIAN).putLong(value).array();
+        final byte[] out = new byte[Long.BYTES];
+        LONG_LE.set(out, 0, value);
+        return out;
     }
 
     static long counter(final byte[] stored) {
         if (stored.length != Long.BYTES) {
             throw new IllegalArgumentException("Not a RocksDB counter value: " + stored.length + " bytes");
         }
-        return ByteBuffer.wrap(stored).order(ByteOrder.LITTLE_ENDIAN).getLong();
+        return (long) LONG_LE.get(stored, 0);
     }
 
     /**
@@ -259,9 +262,9 @@ final class RocksCodec {
         final int i = end + 2;
         final int familyEnd = indexOfZero(key, i);
         final int qualifierEnd = indexOfZero(key, familyEnd + 1);
-        final byte[] family = Arrays.copyOfRange(key, i, familyEnd);
-        final byte[] qualifier = Arrays.copyOfRange(key, familyEnd + 1, qualifierEnd);
-        final byte[] visibility = Arrays.copyOfRange(key, qualifierEnd + 1, key.length);
+        final byte[] family = familyEnd == i ? EMPTY : Arrays.copyOfRange(key, i, familyEnd);
+        final byte[] qualifier = qualifierEnd == familyEnd + 1 ? EMPTY : Arrays.copyOfRange(key, familyEnd + 1, qualifierEnd);
+        final byte[] visibility = qualifierEnd + 1 == key.length ? EMPTY : Arrays.copyOfRange(key, qualifierEnd + 1, key.length);
         if (counter) {
             return new Cell(row, family, qualifier, visibility, 0, stored);
         }
@@ -323,6 +326,36 @@ final class RocksCodec {
             }
         }
         throw new IllegalArgumentException("Not a Tripatha key: " + key.length + " bytes");
+    }
+
+    /**
+     * Computes {@code {lowerBound, upperBound}} for {@code range}, escaping the shared prefix only
+     * once for the common prefix-range shapes {@code [start, start + suffixByte]} and
+     * {@code [start, start + suffixByte)} (ARCH.md 20.3.20, O52b).
+     */
+    static byte[][] bounds(final KeyRange range) {
+        if (range.kind() == KeyRange.Kind.ROWS && range.start() != null && range.end() != null
+                && range.startInclusive()) {
+            final byte[] s = range.start();
+            final byte[] e = range.end();
+            if (e.length == s.length + 1 && e[s.length] != 0
+                    && Arrays.equals(s, 0, s.length, e, 0, s.length)) {
+                final byte[] lower = escaped(s);
+                final byte last = e[s.length];
+                final byte[] upper;
+                if (range.endInclusive()) {
+                    upper = Arrays.copyOf(lower, lower.length + 3);
+                    upper[lower.length] = last;
+                    upper[lower.length + 1] = 0;
+                    upper[lower.length + 2] = 2;
+                } else {
+                    upper = Arrays.copyOf(lower, lower.length + 1);
+                    upper[lower.length] = last;
+                }
+                return new byte[][] {lower, upper};
+            }
+        }
+        return new byte[][] {lowerBound(range), upperBound(range)};
     }
 
     /** The first key of a range, included; empty for the first key of the table. */

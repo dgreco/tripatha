@@ -211,6 +211,7 @@ public record RyaProperties(
      * @param backupRetain maximum number of checkpoint subdirectories to retain under {@code backup-dir} ({@code 0} = keep all).
      * @param maxConcurrentQueries optional cap on concurrently executing SPARQL queries ({@code 0} = unlimited; excess requests receive HTTP 503).
      * @param slowQueryThreshold optional duration threshold above which completed queries are logged as warnings ({@code 0s} = disabled).
+     * @param resultCacheMb optional bounded write-invalidating SPARQL query result cache size in MiB ({@code 0} = disabled).
      */
     public record Sparql(
             @DefaultValue List<String> authorizations,
@@ -225,7 +226,8 @@ public record RyaProperties(
             @DefaultValue("") String backupDir,
             @DefaultValue("0") int backupRetain,
             @DefaultValue("0") int maxConcurrentQueries,
-            @DefaultValue("0s") Duration slowQueryThreshold) {
+            @DefaultValue("0s") Duration slowQueryThreshold,
+            @DefaultValue("0") int resultCacheMb) {
         public Sparql {
             authorizations = List.copyOf(authorizations);
             corsAllowedOrigins = corsAllowedOrigins == null ? List.of() : List.copyOf(corsAllowedOrigins);
@@ -242,6 +244,7 @@ public record RyaProperties(
             Assert.isTrue(maxConcurrentQueries >= 0, "tripatha.sparql.max-concurrent-queries must be nonnegative");
             Assert.isTrue(slowQueryThreshold != null && !slowQueryThreshold.isNegative(),
                     "tripatha.sparql.slow-query-threshold must be nonnegative");
+            Assert.isTrue(resultCacheMb >= 0, "tripatha.sparql.result-cache-mb must be nonnegative");
         }
 
         private static void checkTimeout(final String name, final Duration duration) {

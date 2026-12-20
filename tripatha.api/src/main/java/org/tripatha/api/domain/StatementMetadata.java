@@ -41,13 +41,12 @@ import com.google.gson.JsonSerializer;
 
 public class StatementMetadata {
 
+    private static final Type TYPE = new TypeToken<Map<RyaIRI, RyaType>>(){}.getType();
     private static Gson gson = new GsonBuilder().enableComplexMapKeySerialization()
     .registerTypeHierarchyAdapter(RyaType.class, new RyaTypeAdapter()).create();
     public static StatementMetadata EMPTY_METADATA = new StatementMetadata();
 
     private Map<RyaIRI, RyaType> metadataMap = new HashMap<>();
-    @SuppressWarnings("serial")
-    private Type type = new TypeToken<Map<RyaIRI, RyaType>>(){}.getType();
 
     public StatementMetadata() {}
 
@@ -59,7 +58,7 @@ public class StatementMetadata {
                 // try to convert back to a json string and then back to the
                 // map.
                 String metadataString = new String(value, "UTF8");
-                metadataMap = gson.fromJson(metadataString, type);
+                metadataMap = gson.fromJson(metadataString, TYPE);
                 if (metadataMap == null) {
                     metadataMap = new HashMap<>();
                 }
@@ -71,7 +70,7 @@ public class StatementMetadata {
 
     public StatementMetadata(String statementMetadata) {
         try {
-            metadataMap = gson.fromJson(statementMetadata, type);
+            metadataMap = gson.fromJson(statementMetadata, TYPE);
         } catch (Exception e) {
             throw new RdfDAOException(e);
         }
@@ -86,7 +85,7 @@ public class StatementMetadata {
     }
 
     public String toString() {
-        return gson.toJson(metadataMap, type);
+        return gson.toJson(metadataMap, TYPE);
     }
 
     public byte[] toBytes() {

@@ -51,6 +51,7 @@ class ServiceDescriptionAndGuardrailsIT {
         registry.add("tripatha.table-prefix", () -> PREFIX);
         registry.add("tripatha.sparql.max-concurrent-queries", () -> "4");
         registry.add("tripatha.sparql.slow-query-threshold", () -> "1ms");
+        registry.add("tripatha.sparql.result-cache-mb", () -> "4");
     }
 
     @Test
@@ -110,5 +111,46 @@ class ServiceDescriptionAndGuardrailsIT {
         final HttpResponse<String> ready = http.send(HttpRequest.newBuilder(URI.create(base + "/ready"))
                 .GET().build(), HttpResponse.BodyHandlers.ofString());
         assertEquals(200, ready.statusCode(), ready.body());
+
+        // Write-invalidating SPARQL query result cache: MISS -> HIT -> write -> MISS with updated data
+        final String qUrl = base + "/sparql?query=SELECT%20%3Fs%20WHERE%20%7B%20%3Fs%20%3Curn:c:p%3E%20%22v%22%20%7D";
+        final HttpResponse<String> r1 = http.send(HttpRequest.newBuilder(URI.create(qUrl))
+                .header("Accept", "text/tab-separated-values").GET().build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, r1.statusCode());
+        assertEquals("MISS", r1.headers().firstValue("X-Tripatha-Cache").orElse(""));
+        assertTrue(!r1.body().contains("urn:c:s1"), r1.body());
+
+        final HttpResponse<String> r2 = http.send(HttpRequest.newBuilder(URI.create(qUrl))
+                .header("Accept", "text/tab-separated-values").GET().build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, r2.statusCode());
+        assertEquals("HIT", r2.headers().firstValue("X-Tripatha-Cache").orElse(""));
+
+        // Non-deterministic NOW() bypasses cache (no X-Tripatha-Cache header)
+        final HttpResponse<String> nowRes = http.send(HttpRequest.newBuilder(
+                URI.create(base + "/sparql?query=SELECT%20(NOW()%20AS%20%3Ft)%20WHERE%20%7B%7D"))
+                .GET().build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, nowRes.statusCode());
+        assertTrue(nowRes.headers().firstValue("X-Tripatha-Cache").isEmpty());
+
+        // Mutation invalidates the cache immediately
+        assertEquals(204, http.send(HttpRequest.newBuilder(URI.create(base + "/sparql"))
+                .header("Content-Type", "application/sparql-update")
+                .POST(HttpRequest.BodyPublishers.ofString("INSERT DATA { <urn:c:s1> <urn:c:p> \"v\" }"))
+                .build(), HttpResponse.BodyHandlers.ofString()).statusCode());
+
+        final HttpResponse<String> r3 = http.send(HttpRequest.newBuilder(URI.create(qUrl))
+                .header("Accept", "text/tab-separated-values").GET().build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, r3.statusCode());
+        assertEquals("MISS", r3.headers().firstValue("X-Tripatha-Cache").orElse(""));
+        assertTrue(r3.body().contains("urn:c:s1"), r3.body());
+
+        // Prometheus metrics expose guardrail, cache, and backup counters
+        final HttpResponse<String> metrics = http.send(HttpRequest.newBuilder(URI.create(base + "/metrics"))
+                .GET().build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, metrics.statusCode());
+        assertTrue(metrics.body().contains("tripatha_queries_rejected_total "), metrics.body());
+        assertTrue(metrics.body().contains("tripatha_slow_queries_total "), metrics.body());
+        assertTrue(metrics.body().contains("tripatha_backups_total{status=\"ok\"} "), metrics.body());
+        assertTrue(metrics.body().contains("tripatha_result_cache_requests_total{outcome=\"hit\"} 1"), metrics.body());
     }
 }
