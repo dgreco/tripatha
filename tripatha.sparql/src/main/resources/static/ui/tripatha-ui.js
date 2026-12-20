@@ -495,4 +495,77 @@
             }
         });
     }
+
+    // ---- Query Plan Explain dialog (POST /sparql/explain) ----
+
+    const explainDialog = document.getElementById("tripatha-explain-dialog");
+    const explainOpen = document.getElementById("tripatha-explain-open");
+    const explainClose = document.getElementById("tripatha-explain-close");
+    const explainCancel = document.getElementById("tripatha-explain-cancel");
+    const explainCopy = document.getElementById("tripatha-explain-copy");
+    const explainStatus = document.getElementById("tripatha-explain-status");
+    const explainPlan = document.getElementById("tripatha-explain-plan");
+
+    if (explainDialog && explainOpen) {
+        const closeExplain = () => {
+            if (explainDialog.open) {
+                explainDialog.close();
+            }
+        };
+        explainClose.addEventListener("click", closeExplain);
+        explainCancel.addEventListener("click", closeExplain);
+        explainCopy.addEventListener("click", () => {
+            if (explainPlan.textContent && navigator.clipboard) {
+                navigator.clipboard.writeText(explainPlan.textContent).then(() => {
+                    explainStatus.textContent = "Plan copied to clipboard.";
+                }).catch(() => {});
+            }
+        });
+        explainOpen.addEventListener("click", async () => {
+            const tab = yasgui.getTab();
+            const query = tab && tab.getYasqe() ? tab.getYasqe().getValue().trim() : "";
+            explainPlan.hidden = true;
+            explainPlan.textContent = "";
+            if (!query) {
+                explainStatus.className = "tripatha-upload-status tripatha-upload-error";
+                explainStatus.textContent = "Enter a SPARQL query in the active tab first.";
+                explainDialog.showModal();
+                return;
+            }
+            explainStatus.className = "tripatha-upload-status";
+            explainStatus.textContent = "Planning query…";
+            explainDialog.showModal();
+            const url = new URL("sparql/explain", window.location.href);
+            const labels = authsInput.value.split(",").map((s) => s.trim()).filter(Boolean);
+            if (labels.length) {
+                url.searchParams.set("auths", labels.join(","));
+            }
+            const headers = {
+                "Content-Type": "application/sparql-query",
+                "Accept": "text/plain",
+            };
+            const apiKey = currentApiKey();
+            if (apiKey) {
+                headers["X-API-Key"] = apiKey;
+            }
+            try {
+                const t0 = performance.now();
+                const resp = await window.fetch(url.href, { method: "POST", headers: headers, body: query });
+                const text = await resp.text();
+                if (!resp.ok) {
+                    explainStatus.className = "tripatha-upload-status tripatha-upload-error";
+                    explainStatus.textContent = "HTTP " + resp.status + ": " + text.trim();
+                    return;
+                }
+                const ms = Math.round(performance.now() - t0);
+                explainStatus.className = "tripatha-upload-status tripatha-upload-ok";
+                explainStatus.textContent = "Optimized plan computed in " + ms + " ms (no data scanned).";
+                explainPlan.textContent = text.trim();
+                explainPlan.hidden = false;
+            } catch (err) {
+                explainStatus.className = "tripatha-upload-status tripatha-upload-error";
+                explainStatus.textContent = "Explain failed: " + (err && err.message ? err.message : String(err));
+            }
+        });
+    }
 })();

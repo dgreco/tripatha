@@ -23,6 +23,7 @@ tripatha:
     apiKeySecretKey: "api-key"
     corsAllowedOrigins: []
     backupDir: ""
+    backupRetain: 7
     maxConcurrentQueries: 0
     slowQueryThreshold: "0s"
     queryTimeout: "60s"

@@ -25,6 +25,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 
 import org.tripatha.rdftriplestore.RdfCloudTripleStoreConnection.StoreTripleSource;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
@@ -39,6 +40,7 @@ import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 
 /**
  * A nested-loop join (same results and order as RDF4J's {@code JoinIterator}) whose right-hand
@@ -53,14 +55,17 @@ final class BatchedJoinStep implements QueryEvaluationStep {
     private final QueryEvaluationStep left;
     private final QueryEvaluationStep right;
     private final StatementPattern rightPattern;
+    private final LookupExtractor extractor;
     private final StoreTripleSource<?> source;
     private final JoinWindow windows;
 
     BatchedJoinStep(final QueryEvaluationStep left, final QueryEvaluationStep right,
-            final StatementPattern rightPattern, final StoreTripleSource<?> source, final JoinWindow windows) {
+            final StatementPattern rightPattern, final StoreTripleSource<?> source, final JoinWindow windows,
+            final QueryEvaluationContext context) {
         this.left = left;
         this.right = right;
         this.rightPattern = rightPattern;
+        this.extractor = new LookupExtractor(rightPattern, context);
         this.source = source;
         this.windows = windows;
     }
@@ -108,6 +113,77 @@ final class BatchedJoinStep implements QueryEvaluationStep {
         }
     }
 
+    /**
+     * Precompiled slot-based {@link LookupKey} extractor for one {@link StatementPattern}: uses
+     * {@link QueryEvaluationContext#getValue(String)} so {@code ArrayBindingSet} rows are read by
+     * integer slot instead of linear variable-name lookup (ARCH.md 20.3.19, O51d).
+     */
+    static final class LookupExtractor {
+        private final boolean countedPattern;
+        private final Value sConst;
+        private final Value pConst;
+        private final Value oConst;
+        private final Value cConst;
+        private final boolean hasContextVar;
+        private final Function<BindingSet, Value> sGet;
+        private final Function<BindingSet, Value> pGet;
+        private final Function<BindingSet, Value> oGet;
+        private final Function<BindingSet, Value> cGet;
+
+        LookupExtractor(final StatementPattern sp, final QueryEvaluationContext context) {
+            this.countedPattern = sp instanceof CountedPattern;
+            final Var sv = sp.getSubjectVar();
+            final Var pv = sp.getPredicateVar();
+            final Var ov = sp.getObjectVar();
+            final Var cv = sp.getContextVar();
+            this.sConst = sv != null && sv.hasValue() ? sv.getValue() : null;
+            this.pConst = pv != null && pv.hasValue() ? pv.getValue() : null;
+            this.oConst = ov != null && ov.hasValue() ? ov.getValue() : null;
+            this.cConst = cv != null && cv.hasValue() ? cv.getValue() : null;
+            this.hasContextVar = cv != null;
+            this.sGet = sv != null && !sv.hasValue() ? getter(sv, context) : null;
+            this.pGet = pv != null && !pv.hasValue() ? getter(pv, context) : null;
+            this.oGet = ov != null && !ov.hasValue() ? getter(ov, context) : null;
+            this.cGet = cv != null && !cv.hasValue() ? getter(cv, context) : null;
+        }
+
+        private static Function<BindingSet, Value> getter(final Var var, final QueryEvaluationContext context) {
+            return context != null ? context.getValue(var.getName()) : bs -> bs.getValue(var.getName());
+        }
+
+        void addKey(final BindingSet row, final Set<LookupKey> keys, final Set<LookupKey> counted,
+                final boolean requireSubjectOrObject) {
+            final Value s = sConst != null ? sConst : (sGet != null ? sGet.apply(row) : null);
+            final Value p = pConst != null ? pConst : (pGet != null ? pGet.apply(row) : null);
+            final Value o = oConst != null ? oConst : (oGet != null ? oGet.apply(row) : null);
+            if ((s != null && !(s instanceof Resource)) || (p != null && !(p instanceof IRI))) {
+                return;
+            }
+            final Value c = cConst != null ? cConst : (cGet != null ? cGet.apply(row) : null);
+            final LookupKey key;
+            final boolean defaultGraphOnly;
+            if (c == null) {
+                key = LookupKey.of((Resource) s, (IRI) p, o);
+                defaultGraphOnly = false;
+            } else if (RDF4J.NIL.equals(c) || SESAME.NIL.equals(c)) {
+                key = LookupKey.of((Resource) s, (IRI) p, o, (Resource) null);
+                defaultGraphOnly = true;
+            } else if (c instanceof Resource r) {
+                key = LookupKey.of((Resource) s, (IRI) p, o, r);
+                defaultGraphOnly = false;
+            } else {
+                return;
+            }
+            if (countedPattern && o == null && s != null && p != null && (!hasContextVar || c != null) && !defaultGraphOnly) {
+                counted.add(key);
+                return;
+            }
+            if (!requireSubjectOrObject || s != null || o != null) {
+                keys.add(key);
+            }
+        }
+    }
+
     private static Value value(final Var var, final BindingSet bindings) {
         return var == null ? null : DefaultEvaluationStrategy.getVarValue(var, bindings);
     }
@@ -151,12 +227,13 @@ final class BatchedJoinStep implements QueryEvaluationStep {
                     return null;
                 }
                 final List<BindingSet> rows = new ArrayList<>(window);
-                final Set<LookupKey> keys = new LinkedHashSet<>();
-                final Set<LookupKey> counted = new LinkedHashSet<>();
+                final boolean isCounted = rightPattern instanceof CountedPattern;
+                final Set<LookupKey> keys = isCounted ? LinkedHashSet.newLinkedHashSet(1) : LinkedHashSet.newLinkedHashSet(window);
+                final Set<LookupKey> counted = isCounted ? LinkedHashSet.newLinkedHashSet(window) : LinkedHashSet.newLinkedHashSet(1);
                 while (rows.size() < window && !closed && leftRows.hasNext()) {
                     final BindingSet row = leftRows.next();
                     rows.add(row);
-                    addKey(rightPattern, row, keys, counted);
+                    extractor.addKey(row, keys, counted, false);
                 }
                 if (closed) {
                     return null;

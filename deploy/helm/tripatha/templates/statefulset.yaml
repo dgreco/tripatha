@@ -46,6 +46,7 @@ spec:
             {{- end }}
             {{- if .Values.tripatha.sparql.backupDir }}
             - "--tripatha.sparql.backup-dir={{ .Values.tripatha.sparql.backupDir }}"
+            - "--tripatha.sparql.backup-retain={{ .Values.tripatha.sparql.backupRetain }}"
             {{- end }}
             - "--tripatha.sparql.max-concurrent-queries={{ .Values.tripatha.sparql.maxConcurrentQueries }}"
             - "--tripatha.sparql.slow-query-threshold={{ .Values.tripatha.sparql.slowQueryThreshold }}"
@@ -85,13 +86,13 @@ spec:
               protocol: TCP
           readinessProbe:
             httpGet:
-              path: /sparql?query=ASK%20%7B%7D
+              path: /ready
               port: http
             initialDelaySeconds: 2
             periodSeconds: 10
           livenessProbe:
             httpGet:
-              path: /sparql?query=ASK%20%7B%7D
+              path: /health
               port: http
             initialDelaySeconds: 5
             periodSeconds: 20

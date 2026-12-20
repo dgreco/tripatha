@@ -178,14 +178,55 @@ paths:
       responses:
         '200': { description: Request cancelled }
         '404': { description: No active request with this trace ID }
+  /sparql/explain:
+    get:
+      summary: Explain optimized Tripatha query plan without executing scans
+      parameters:
+        - name: query
+          in: query
+          required: true
+          schema: { type: string }
+        - name: auths
+          in: query
+          schema: { type: string }
+      responses:
+        '200':
+          description: Optimized query plan (text/plain or application/json)
+        '400': { description: Missing or malformed SPARQL query }
+    post:
+      summary: Explain optimized Tripatha query plan (POST body or query param)
+      requestBody:
+        content:
+          application/sparql-query:
+            schema: { type: string }
+      responses:
+        '200':
+          description: Optimized query plan (text/plain or application/json)
+        '400': { description: Missing or malformed SPARQL query }
+  /health:
+    get:
+      summary: Lightweight liveness probe (no API key required, no store scans)
+      responses:
+        '200': { description: Endpoint health status JSON }
+  /ready:
+    get:
+      summary: Lightweight readiness probe (no API key required, no store scans)
+      responses:
+        '200': { description: Endpoint readiness status JSON }
   /metrics:
     get:
       summary: Prometheus text exposition metrics
       responses:
         '200': { description: Prometheus metrics text/plain }
+  /admin/backups:
+    get:
+      summary: List existing RocksDB checkpoint backups with timestamps and sizes
+      responses:
+        '200': { description: JSON backup list }
+        '403': { description: Online backup disabled (tripatha.sparql.backup-dir unset) }
   /admin/backup:
     post:
-      summary: Create an online zero-downtime RocksDB checkpoint backup
+      summary: Create an online zero-downtime RocksDB checkpoint backup (with optional retention pruning)
       parameters:
         - name: name
           in: query
@@ -201,6 +242,7 @@ paths:
                 properties:
                   path: { type: string }
                   elapsedMs: { type: integer }
+                  pruned: { type: integer }
         '403': { description: Online backup disabled (tripatha.sparql.backup-dir unset) }
         '409': { description: Snapshot directory already exists }
         '501': { description: Backend does not support local checkpoints }
