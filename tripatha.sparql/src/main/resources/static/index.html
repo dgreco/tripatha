@@ -58,7 +58,9 @@
         <button id="tripatha-load-open" class="tripatha-btn" type="button" title="Stream an RDF file (plain or .gz) into the store">Load RDF</button>
         <button id="tripatha-shacl-open" class="tripatha-btn" type="button" title="Validate stored data against a SHACL shapes graph">Validate SHACL</button>
         <button id="tripatha-explain-open" class="tripatha-btn" type="button" title="Show the optimized Tripatha query plan without running scans">Explain</button>
-        <a class="tripatha-link" href="openapi.yaml" title="OpenAPI 3.1 HTTP specification">API</a>
+        <button id="tripatha-backup-open" class="tripatha-btn" type="button" title="Inspect and trigger online RocksDB checkpoint backups">Backups</button>
+        <span id="tripatha-cache-badge" class="tripatha-cache-badge" title="SPARQL query result cache status (X-Tripatha-Cache)" hidden></span>
+        <a class="tripatha-link" href="docs" title="Interactive OpenAPI 3.1 API documentation">API Docs</a>
         <a class="tripatha-link" href="sparql?query=ASK%7B%7D" title="The SPARQL Protocol endpoint">/sparql</a>
     </div>
 </header>
@@ -151,6 +153,36 @@
         <button id="tripatha-explain-copy" class="tripatha-btn-secondary" type="button">Copy Plan</button>
         <button id="tripatha-explain-cancel" class="tripatha-btn" type="button">Close</button>
     </div>
+</dialog>
+<dialog id="tripatha-backup-dialog" class="tripatha-dialog tripatha-dialog-wide" aria-labelledby="tripatha-backup-title">
+    <form id="tripatha-backup-form" method="dialog">
+        <div class="tripatha-dialog-head">
+            <h2 id="tripatha-backup-title">Online Checkpoints &amp; Backups</h2>
+            <button id="tripatha-backup-close" class="tripatha-dialog-x" type="button" aria-label="Close">&times;</button>
+        </div>
+        <div class="tripatha-dialog-body">
+            <div class="tripatha-dialog-row">
+                <label class="tripatha-dialog-field">
+                    <span>Optional checkpoint name ([A-Za-z0-9._-])</span>
+                    <input id="tripatha-backup-name" type="text" placeholder="backup-YYYYMMDD-HHMMSS" spellcheck="false" autocomplete="off">
+                </label>
+                <div class="tripatha-dialog-field">
+                    <span>Backup policy</span>
+                    <div id="tripatha-backup-meta" class="tripatha-backup-meta">—</div>
+                </div>
+            </div>
+            <div id="tripatha-backup-status" class="tripatha-upload-status" role="status" aria-live="polite"></div>
+            <table id="tripatha-backup-table" class="tripatha-backup-table" hidden>
+                <thead><tr><th>Snapshot</th><th>Created (UTC)</th><th>Size</th></tr></thead>
+                <tbody id="tripatha-backup-rows"></tbody>
+            </table>
+        </div>
+        <div class="tripatha-dialog-actions">
+            <button id="tripatha-backup-refresh" class="tripatha-btn-secondary" type="button">Refresh</button>
+            <button id="tripatha-backup-cancel" class="tripatha-btn-secondary" type="button">Close</button>
+            <button id="tripatha-backup-submit" class="tripatha-btn" type="submit">Create Backup</button>
+        </div>
+    </form>
 </dialog>
 <div class="tripatha-workspace">
     <main id="yasgui"></main>

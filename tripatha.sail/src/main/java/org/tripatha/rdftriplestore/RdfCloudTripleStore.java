@@ -28,6 +28,8 @@ import org.tripatha.rdftriplestore.inference.InferenceEngine;
 import org.tripatha.rdftriplestore.namespace.NamespaceManager;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceResolver;
+import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceResolverClient;
 import org.eclipse.rdf4j.sail.SailConnection;
 import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.helpers.AbstractSail;
@@ -39,7 +41,8 @@ import org.eclipse.rdf4j.sail.helpers.AbstractSail;
  * {@link InferenceEngine} (query-time OWL/RDFS inference) before initializing. Shutting the
  * sail down shuts them down too. See {@link RyaAccumuloSailFactory} for a ready-made setup.
  */
-public class RdfCloudTripleStore<C extends RdfCloudTripleStoreConfiguration> extends AbstractSail {
+public class RdfCloudTripleStore<C extends RdfCloudTripleStoreConfiguration> extends AbstractSail
+        implements FederatedServiceResolverClient {
     private static final ValueFactory VF = SimpleValueFactory.getInstance();
 
     private C conf;
@@ -47,6 +50,7 @@ public class RdfCloudTripleStore<C extends RdfCloudTripleStoreConfiguration> ext
     private InferenceEngine inferenceEngine;
     private RdfEvalStatsDAO<C> rdfEvalStatsDAO;
     private NamespaceManager namespaceManager;
+    private FederatedServiceResolver federatedServiceResolver;
 
     @Override
     protected SailConnection getConnectionInternal() throws SailException {
@@ -148,5 +152,15 @@ public class RdfCloudTripleStore<C extends RdfCloudTripleStoreConfiguration> ext
 
     public void setNamespaceManager(final NamespaceManager namespaceManager) {
         this.namespaceManager = namespaceManager;
+    }
+
+    @Override
+    public synchronized FederatedServiceResolver getFederatedServiceResolver() {
+        return federatedServiceResolver;
+    }
+
+    @Override
+    public synchronized void setFederatedServiceResolver(final FederatedServiceResolver resolver) {
+        this.federatedServiceResolver = resolver;
     }
 }

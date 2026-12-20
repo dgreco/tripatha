@@ -26,6 +26,7 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.util.StringUtils;
 import org.springframework.web.filter.OncePerRequestFilter;
 import org.springframework.web.servlet.config.annotation.CorsRegistry;
+import org.springframework.web.servlet.config.annotation.ViewControllerRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 
 import jakarta.servlet.FilterChain;
@@ -63,6 +64,11 @@ public class EndpointSecurityConfig {
                             .allowedOrigins(allowed)
                             .allowedMethods("GET", "OPTIONS");
                 }
+            }
+
+            @Override
+            public void addViewControllers(final ViewControllerRegistry registry) {
+                registry.addViewController("/docs").setViewName("forward:/docs.html");
             }
         };
     }

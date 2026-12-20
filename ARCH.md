@@ -2200,8 +2200,14 @@ sequenceDiagram
 
 ### 17.12 Write-invalidating SPARQL query result cache & guardrail/backup observability
 
-- **Opt-in SPARQL query result cache (`QueryResultCache`, `tripatha.sparql.result-cache-mb`, default `0` = disabled):** bounded LRU cache keyed by `(query, Accept, authorizations, defaultGraphs, namedGraphs)` that tee-streams responses up to `min(maxBytes/4, 4 MiB)` without delaying streaming (`X-Tripatha-Cache: HIT|MISS`). Automatically bypasses traced requests and non-deterministic functions (`NOW()`, `RAND()`, `UUID()`, `STRUUID()`, `BNODE(`). Every mutation (`update`, `ingest`, `dropGraph`, `replaceGraph`) advances an atomic generation counter and clears the cache so concurrent queries cannot repopulate stale data.
+- **Opt-in SPARQL query result cache (`QueryResultCache`, `tripatha.sparql.result-cache-mb`, default `0` = disabled):** bounded LRU cache keyed by `(query, Accept, authorizations, defaultGraphs, namedGraphs)` that tee-streams responses up to `min(maxBytes/4, 4 MiB)` without delaying streaming (`X-Tripatha-Cache: HIT|MISS`). Automatically bypasses traced requests, federated `SERVICE` queries, and non-deterministic functions (`NOW()`, `RAND()`, `UUID()`, `STRUUID()`, `BNODE(`). Every mutation (`update`, `ingest`, `dropGraph`, `replaceGraph`) advances an atomic generation counter and clears the cache so concurrent queries cannot repopulate stale data.
 - **Prometheus guardrail, cache & backup metrics (`MetricsCollector`, `deploy/monitoring/grafana/dashboards/tripatha.json`):** exposes `tripatha_queries_rejected_total`, `tripatha_slow_queries_total`, `tripatha_backups_total{status="ok|error"}`, and `tripatha_result_cache_requests_total{outcome="hit|miss"}` with matching panels in the bundled Grafana dashboard.
+
+### 17.13 SPARQL 1.1 Federated Query (`SERVICE` / `SERVICE SILENT`), interactive `/docs`, and YASGUI cache/backup UI
+
+- **SSRF-hardened `SERVICE` federation (`SafeFederatedServiceResolver`, `RdfCloudTripleStore` implementing `FederatedServiceResolverClient`):** disabled by default (`tripatha.sparql.allow-federation=false`). When enabled, uses JDK `HttpClient` (`Redirect.NEVER`) and RDF4J's JSON result parsers (zero extra runtime dependencies, GraalVM native friendly) with batched `VALUES` bound joins (50 rows/batch). Rejects non-`http(s)` schemes and blocks loopback, link-local (`169.254.169.254`, `fe80::/10`), RFC-1918 private, CGNAT, ULA, and multicast addresses unless explicitly permitted in `tripatha.sparql.federation-allowed-hosts` (exact or `*.suffix`). `SERVICE SILENT` preserves outer bindings on blocked or failing remote endpoints; Service Description advertises `sd:BasicFederatedQuery` when enabled.
+- **Self-hosted interactive API reference (`GET /docs` → `static/docs.html`):** zero-external-CDN OpenAPI 3.1 explorer parsing `/openapi.yaml` live with endpoint search, method badges, session `X-API-Key` support, and interactive `GET`/`HEAD` "Try it" execution (registered in `reachability-metadata.json`).
+- **YASGUI cache badge & Backups dialog (`static/index.html`, `ui/tripatha-ui.js`):** surfaces live `X-Tripatha-Cache: HIT|MISS` pills on query responses and adds a **Backups** modal calling `GET /admin/backups` and `POST /admin/backup`.
 
 ---
 
@@ -2452,6 +2458,7 @@ Each optimization has a short tag, such as `O26`, by which the code, the commit 
 | 20.3.18 | Bounded top-K `ORDER BY ... LIMIT` heap and low-allocation single-key `GROUP BY` | O50 | [12.4](#124-evaluation-of-the-plan) |
 | 20.3.19 | Array-backed bindings, SWAR key escaping, zero-resize batch lookups, and multi-key/MIN/MAX `FastGroupStep` | O51 | [12.4](#124-evaluation-of-the-plan) |
 | 20.3.20 | In-place row decoding, zero-alloc RocksDB cells/prefix bounds, `StatementMetadata` fix, 1-var join seeds, and adaptive lookup cache | O52 | [12.4](#124-evaluation-of-the-plan) |
+| 20.3.21 | Direct prefetched join & `StoreStatementPatternStep`, exact fast decimal parser, IRI `BatchLookup` keys, and zero-copy cache hits | O53 | [12.4](#124-evaluation-of-the-plan) |
 | **20.4** | **Stars: merged, then intersected in the servers** | | |
 | 20.4.1 | Merge joins | O22 | [13.6](#136-merge-joins-a-stars-constant-patterns-intersected) |
 | 20.4.2 | Slices, and subjects only | O24 | [13.6](#136-merge-joins-a-stars-constant-patterns-intersected) |
@@ -3175,6 +3182,29 @@ With `query.join.mergeratio=35` (Accumulo's default `lookupCost`) on 10M RocksDB
 - **LUBM 2.91M OWL/RDFS (40/40):** all 8 reasoning shapes improved (`I07` `152.8 → 148.4 ms`, `I03` `5.6 → 5.0 ms`, `I02` `1.5 → 1.4 ms`, `I08` `1.4 → 1.2 ms`).
 
 **Verified:** full `tripatha.api`, `tripatha.store`, `tripatha.rocksdb`, `tripatha.sail`, and `tripatha.sparql` suites, `ServiceDescriptionAndGuardrailsIT` (result cache HIT/MISS/invalidation/`NOW()` bypass + Prometheus metrics), and native `smoke-test.sh` (`73/73`).
+
+#### 20.3.21 Direct prefetched join & `StoreStatementPatternStep`, exact fast decimal parser, IRI `BatchLookup` keys, and zero-copy cache hits (O53)
+
+**The problem.** JFR profiles of BSBM `B01-02`, `B04-01`, and `B08-02` under O52 showed four remaining hot-path costs:
+1. RDF4J 6's `StatementPatternQueryEvaluationStep` allocated a `DirectLookupKey` and probed its own internal map on every right-hand row (`11%` of `B01-02` CPU, `9%` of `B04-01` CPU), while `BatchedJoinStep` discarded each window's `LookupKey`s and let `StatementPatternQueryEvaluationStep` rebuild and re-hash them on every row.
+2. `FastGroupStep.parseXsdFloat`/`parseXsdDouble` routed every short ASCII decimal literal (e.g. `"4512.34"`) through `jdk.internal.math.FloatingDecimal.readJavaFormatString` (`13%` of `B04-01` CPU).
+3. `BatchLookup.scan`/`scanPart` called `RyaContext.serializeType(stored.getObject())` + `ByteBuffer.wrap` + `ByteBuffer.hashCode` on every cell of object-bound lookups like `?offer bsbm:product ?product`, even when the object was a plain `RyaIRI` (`6%` of `B08-02` CPU).
+4. `StoreTripleSource.cacheFetched` called `ConcurrentHashMap.size()` inside its per-entry insert loop (summing striped counters on every cell), and `fetch` copied 100%-cached windows into a fresh `HashMap`.
+
+**How it works (`O53a`–`O53d`):**
+- **`O53a` (`StoreStatementPatternStep`, `BatchedJoinStep`, `RyaEvaluationStrategy`):** replace RDF4J's `StatementPatternQueryEvaluationStep` for plain default-graph `StatementPattern`s with a lightweight slot-compiled `StoreStatementPatternStep` that reads `StoreTripleSource.getCachedStatements` directly (reusing the input `BindingSet` without allocation when all terms are bound). `BatchedJoinStep` keeps each window's `LookupKey[]` and binds matching statements straight out of `fetchDirect` without per-row iterations or key re-hashing.
+- **`O53b` (`FastGroupStep`):** exact IEEE-754 fast path for short ASCII decimals (≤ 7 significant digits / scale ≤ 7 for `float`, ≤ 15 / 15 for `double`, where both mantissa and `10^scale` are exact in IEEE-754 so one division is bit-identical to `Float.parseFloat`/`Double.parseDouble`), verified on 20,000 random decimals + edge cases in `TopKAndFastGroupTest`.
+- **`O53c` (`BatchLookup`):** use `RyaIRI.getData()` (`String`, JVM-cached `hashCode`) directly in `Projection`/`CellId` instead of serializing IRIs to `ByteBuffer`, and hoist the single-shape fast path out of the cell loop.
+- **`O53d` (`RdfCloudTripleStoreConnection.StoreTripleSource`):** track cache key counts in `AtomicLong` (eliminating `ConcurrentHashMap.size()` in hot loops) and return `queryStatements` directly without copying on 100%-cached windows (safe once `stmtCacheHits > 0`, keeping the `2 × prefetchLimit` cap to avoid native Serial GC old-gen pressure).
+
+**Measured (RocksDB PGO native executable, 12-core macOS, 0 row-count mismatches across all suites, [Phase 8.31](PERFORMANCE-REVIEW.md#phase-831-o53-direct-prefetched-joins-fast-decimal-parser--iri-batchlookup-1170-reqs-32c-20-ms-watdiv-510-ms-bsbm-bi-1047-vs-oxigraph-service-federation-and-docs)):**
+- **BSBM BI (10.1M, 20 comparable):** **`56.0 → 50.98 ms`** (**`10.47×` faster than Oxigraph `534.0 ms`**, `0.76×` of QLever `38.9 ms`; all 39 succeeded **`64.7 → 59.9 ms`**). `B04` dropped **`69.9 → 46.4 ms`** (**`-33.6%`**, `4.75×` vs QLever, `13.40×` vs Oxigraph), `B02` **`10.4 → 8.6 ms`** (**`10.67×` vs QLever**, **`1,602×` vs Oxigraph**), `B05` **`10.8 → 9.9 ms`** (`2.54×` vs QLever), `B01` **`326.1 → 305.9 ms`**, `B03` **`49.8 → 47.3 ms`**, `B08` **`1,233.3 → 1,146.3 ms`**.
+- **HTTP Concurrency (10.1M BSBM Explore, 0 errors):** `1c` **`230.8 → 241.2 req/s`**, `8c` **`854.6 → 937.4 req/s`** (`+9.7%`, `3.28×` Oxigraph peak), `32c` **`1,050.1 → 1,169.8 req/s`** (**`+11.4%`**, `7.9 ms` p50, `0` errors, **`14.94×` QLever `78.3 req/s`**).
+- **WatDiv 10M (100/100):** **`2.2 → 2.0 ms`** (**`2.10×` faster than Oxigraph `4.21 ms`**, **`4.81×` faster than QLever `9.61 ms`**), winning all four shapes — linear **`1.6 ms`**, star **`0.9 ms`**, snowflake **`1.2 ms`**, complex **`47.9 ms`** (`1.22×` vs QLever `58.2 ms`, `8.30×` vs Oxigraph `397.7 ms`; `C3` `298 → 287 ms`).
+- **RDF 1.2 (3.9M, 40/40):** **`0.81 → 0.65 ms`** (**`245.1×` faster than Oxigraph `160.1 ms`**).
+- **LUBM 2.91M OWL/RDFS (40/40):** `I07` 300k-student inferred `COUNT` **`148.4 → 139.5 ms`**.
+
+**Verified:** `TopKAndFastGroupTest`, full `tripatha.sail` (194 ITs) & `tripatha.sparql` (46 ITs including `FederatedQueryIT` & `SparqlUiIT`) on RocksDB, and native `smoke-test.sh` (`74/74`).
 
 ### 20.4 Stars: merged, then intersected in the servers
 

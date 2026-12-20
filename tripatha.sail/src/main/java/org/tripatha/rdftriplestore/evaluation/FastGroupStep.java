@@ -371,8 +371,75 @@ final class FastGroupStep implements QueryEvaluationStep {
         }
     }
 
+    private static final float[] POW10_F = {
+            1f, 10f, 100f, 1_000f, 10_000f, 100_000f, 1_000_000f, 10_000_000f
+    };
+    private static final double[] POW10_D = {
+            1d, 1e1d, 1e2d, 1e3d, 1e4d, 1e5d, 1e6d, 1e7d, 1e8d, 1e9d, 1e10d, 1e11d, 1e12d, 1e13d, 1e14d, 1e15d
+    };
+
+    /**
+     * Exact fast path for short ASCII decimal literals (ARCH.md 20.3.21, O53b): when mantissa has
+     * &lt;= 7 digits and fractional scale &lt;= 7, both {@code (float) mantissa} and
+     * {@code POW10_F[scale]} are exact in IEEE-754 binary32, so one float division is bit-identical
+     * to {@link Float#parseFloat(String)} without {@code FloatingDecimal} allocation.
+     */
     static float parseXsdFloat(final String raw) throws NumberFormatException {
-        final String s = raw.trim();
+        final int len = raw.length();
+        int i = 0;
+        int end = len;
+        while (i < end && raw.charAt(i) <= ' ') {
+            i++;
+        }
+        while (end > i && raw.charAt(end - 1) <= ' ') {
+            end--;
+        }
+        if (i == end) {
+            throw new NumberFormatException("Empty float string");
+        }
+        final char first = raw.charAt(i);
+        boolean neg = false;
+        int p = i;
+        if (first == '-') {
+            neg = true;
+            p++;
+        } else if (first == '+') {
+            p++;
+        }
+        int mantissa = 0;
+        int digits = 0;
+        int sigDigits = 0;
+        int fracDigits = 0;
+        boolean seenDot = false;
+        boolean fastOk = p < end;
+        while (p < end) {
+            final char c = raw.charAt(p++);
+            if (c >= '0' && c <= '9') {
+                final int d = c - '0';
+                digits++;
+                if (seenDot) {
+                    fracDigits++;
+                }
+                if (sigDigits > 0 || d != 0) {
+                    sigDigits++;
+                    if (sigDigits > 7) {
+                        fastOk = false;
+                        break;
+                    }
+                    mantissa = mantissa * 10 + d;
+                }
+            } else if (c == '.' && !seenDot) {
+                seenDot = true;
+            } else {
+                fastOk = false;
+                break;
+            }
+        }
+        if (fastOk && digits > 0 && fracDigits <= 7) {
+            final float val = fracDigits == 0 ? (float) mantissa : ((float) mantissa) / POW10_F[fracDigits];
+            return neg ? -val : val;
+        }
+        final String s = (i == 0 && end == len) ? raw : raw.substring(i, end);
         if ("INF".equals(s) || "+INF".equals(s)) {
             return Float.POSITIVE_INFINITY;
         }
@@ -385,8 +452,67 @@ final class FastGroupStep implements QueryEvaluationStep {
         return Float.parseFloat(s);
     }
 
+    /**
+     * Exact fast path for short ASCII decimal literals into IEEE-754 binary64 (O53b): when mantissa
+     * has &lt;= 15 significant digits and fractional scale &lt;= 15, both operands are exact in
+     * {@code double} so one division is bit-identical to {@link Double#parseDouble(String)}.
+     */
     static double parseXsdDouble(final String raw) throws NumberFormatException {
-        final String s = raw.trim();
+        final int len = raw.length();
+        int i = 0;
+        int end = len;
+        while (i < end && raw.charAt(i) <= ' ') {
+            i++;
+        }
+        while (end > i && raw.charAt(end - 1) <= ' ') {
+            end--;
+        }
+        if (i == end) {
+            throw new NumberFormatException("Empty double string");
+        }
+        final char first = raw.charAt(i);
+        boolean neg = false;
+        int p = i;
+        if (first == '-') {
+            neg = true;
+            p++;
+        } else if (first == '+') {
+            p++;
+        }
+        long mantissa = 0L;
+        int digits = 0;
+        int sigDigits = 0;
+        int fracDigits = 0;
+        boolean seenDot = false;
+        boolean fastOk = p < end;
+        while (p < end) {
+            final char c = raw.charAt(p++);
+            if (c >= '0' && c <= '9') {
+                final int d = c - '0';
+                digits++;
+                if (seenDot) {
+                    fracDigits++;
+                }
+                if (sigDigits > 0 || d != 0) {
+                    sigDigits++;
+                    if (sigDigits > 15) {
+                        fastOk = false;
+                        break;
+                    }
+                    mantissa = mantissa * 10L + d;
+                }
+            } else if (c == '.' && !seenDot) {
+                seenDot = true;
+            } else {
+                fastOk = false;
+                break;
+            }
+        }
+        if (fastOk && digits > 0 && fracDigits <= 15) {
+            final double val = fracDigits == 0 ? (double) mantissa : ((double) mantissa) / POW10_D[fracDigits];
+            return neg ? -val : val;
+        }
+        final String s = (i == 0 && end == len) ? raw : raw.substring(i, end);
         if ("INF".equals(s) || "+INF".equals(s)) {
             return Double.POSITIVE_INFINITY;
         }

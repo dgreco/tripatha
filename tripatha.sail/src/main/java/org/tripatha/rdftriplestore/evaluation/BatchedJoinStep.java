@@ -23,6 +23,7 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
@@ -32,6 +33,7 @@ import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.LookAheadIteration;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Resource;
+import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.vocabulary.RDF4J;
 import org.eclipse.rdf4j.model.vocabulary.SESAME;
@@ -54,6 +56,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 final class BatchedJoinStep implements QueryEvaluationStep {
     private final QueryEvaluationStep left;
     private final QueryEvaluationStep right;
+    private final StoreStatementPatternStep directRight;
     private final StatementPattern rightPattern;
     private final LookupExtractor extractor;
     private final StoreTripleSource<?> source;
@@ -64,6 +67,7 @@ final class BatchedJoinStep implements QueryEvaluationStep {
             final QueryEvaluationContext context) {
         this.left = left;
         this.right = right;
+        this.directRight = right instanceof StoreStatementPatternStep direct ? direct : null;
         this.rightPattern = rightPattern;
         this.extractor = new LookupExtractor(rightPattern, context);
         this.source = source;
@@ -72,7 +76,9 @@ final class BatchedJoinStep implements QueryEvaluationStep {
 
     @Override
     public CloseableIteration<BindingSet> evaluate(final BindingSet bindings) {
-        return new BatchedJoinIteration(left.evaluate(bindings));
+        return directRight != null
+                ? new DirectBatchedJoinIteration(left.evaluate(bindings))
+                : new BatchedJoinIteration(left.evaluate(bindings));
     }
 
     /** @return the lookup RDF4J's statement-pattern step will make for these bindings, or null for none. */
@@ -278,6 +284,141 @@ final class BatchedJoinStep implements QueryEvaluationStep {
                 } finally {
                     releasePrefetch();
                 }
+            } finally {
+                leftRows.close();
+            }
+        }
+    }
+
+    /**
+     * Direct batched join for a plain default-graph {@link StoreStatementPatternStep} right-hand
+     * side (ARCH.md 20.3.21, O53a): keeps each row's {@link LookupKey} alongside the window and
+     * binds statements straight out of the fetched batch map without re-hashing keys or wrapping
+     * per-row iterations. Falls back to {@code directRight.evaluate(row)} on batch overflow,
+     * single-row windows, or unbatched keys (e.g. full scans).
+     */
+    private final class DirectBatchedJoinIteration extends LookAheadIteration<BindingSet> {
+        private final CloseableIteration<BindingSet> leftRows;
+        private int window = windows.first();
+        private List<BindingSet> rows;
+        private LookupKey[] rowKeys;
+        private Map<LookupKey, List<Statement>> batchMap;
+        private int rowIdx;
+        private BindingSet currentLeft;
+        private LookupKey currentKey;
+        private List<Statement> currentStmts;
+        private int stmtIdx;
+        private final AtomicReference<CloseableIteration<BindingSet>> fallback = new AtomicReference<>();
+        private volatile boolean closed;
+
+        DirectBatchedJoinIteration(final CloseableIteration<BindingSet> leftRows) {
+            this.leftRows = leftRows;
+        }
+
+        @Override
+        protected BindingSet getNextElement() {
+            while (!closed) {
+                final CloseableIteration<BindingSet> fb = fallback.get();
+                if (fb != null) {
+                    if (fb.hasNext()) {
+                        return fb.next();
+                    }
+                    closeFallback();
+                }
+                if (currentStmts != null) {
+                    final int size = currentStmts.size();
+                    while (stmtIdx < size) {
+                        final BindingSet bound = directRight.bindForKey(currentLeft, currentKey, currentStmts.get(stmtIdx++));
+                        if (bound != null) {
+                            return bound;
+                        }
+                    }
+                    currentStmts = null;
+                }
+                if (closed) {
+                    return null;
+                }
+                if (rows != null && rowIdx < rows.size()) {
+                    final BindingSet leftRow = rows.get(rowIdx);
+                    final LookupKey key = rowKeys[rowIdx++];
+                    if (key == null) {
+                        continue; // incompatible term kind (e.g. literal in subject position)
+                    }
+                    if (batchMap != null) {
+                        final List<Statement> stmts = batchMap.get(key);
+                        if (stmts != null) {
+                            source.recordCacheHit();
+                            if (stmts.isEmpty()) {
+                                continue;
+                            }
+                            currentLeft = leftRow;
+                            currentKey = key;
+                            currentStmts = stmts;
+                            stmtIdx = 0;
+                            continue;
+                        }
+                    }
+                    final CloseableIteration<BindingSet> nextRight = directRight.evaluate(leftRow);
+                    fallback.set(nextRight);
+                    if (closed) {
+                        closeFallback();
+                        return null;
+                    }
+                    continue;
+                }
+                rows = null;
+                rowKeys = null;
+                batchMap = null;
+                if (closed || !leftRows.hasNext()) {
+                    return null;
+                }
+                final List<BindingSet> nextRows = new ArrayList<>(window);
+                final LookupKey[] nextKeys = new LookupKey[window];
+                final Set<LookupKey> uniqueKeys = LinkedHashSet.newLinkedHashSet(window);
+                int count = 0;
+                while (count < window && !closed && leftRows.hasNext()) {
+                    final BindingSet row = leftRows.next();
+                    nextRows.add(row);
+                    final LookupKey key = directRight.lookupKey(row);
+                    nextKeys[count++] = key;
+                    if (key != null) {
+                        uniqueKeys.add(key);
+                    }
+                }
+                if (closed) {
+                    return null;
+                }
+                if (!uniqueKeys.isEmpty() && count > 1) {
+                    final StoreTripleSource.Batch fetched = source.fetchDirect(uniqueKeys);
+                    if (closed) {
+                        return null;
+                    }
+                    batchMap = fetched == null ? null : fetched.statements();
+                }
+                window = windows.grow(window);
+                rows = nextRows;
+                rowKeys = nextKeys;
+                rowIdx = 0;
+            }
+            return null;
+        }
+
+        private void closeFallback() {
+            final CloseableIteration<BindingSet> fb = fallback.getAndSet(null);
+            if (fb != null) {
+                fb.close();
+            }
+        }
+
+        @Override
+        protected void handleClose() {
+            closed = true;
+            currentStmts = null;
+            rows = null;
+            rowKeys = null;
+            batchMap = null;
+            try {
+                closeFallback();
             } finally {
                 leftRows.close();
             }

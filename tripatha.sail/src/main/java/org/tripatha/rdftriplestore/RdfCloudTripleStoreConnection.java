@@ -315,7 +315,8 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
                 ? new RdfCloudTripleStoreEvaluationStatistics<>(queryConf, rdfEvalStatsDAO)
                 : new RyaDefaultStatistics();
         final InferenceEngine ontology = queryConf.isInfer() && inferenceEngine != null ? inferenceEngine.snapshot() : null;
-        final RyaEvaluationStrategy strategy = new RyaEvaluationStrategy(tripleSource, dataset, ontology, statistics);
+        final RyaEvaluationStrategy strategy = new RyaEvaluationStrategy(tripleSource, dataset, ontology, statistics,
+                store.getFederatedServiceResolver());
         final IndexCatalog indexes = ryaDAO instanceof RyaStoreDAO accumulo ? accumulo.getIndexCatalog() : IndexCatalog.NONE;
         // The datatypes of a predicate's objects (the markers) and the counts of value ranges,
         // read with this query's labels.
@@ -634,9 +635,11 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
         private final Deque<Batch> prefetched = new ConcurrentLinkedDeque<>();
         /** Bounded query-scoped cache of completed batched lookups across windows and subqueries (O48b). */
         private static final int ADAPTIVE_PROBE_CAP = 4_096;
-        private final ConcurrentHashMap<LookupKey, List<Statement>> queryStatements = new ConcurrentHashMap<>();
+        private final ConcurrentHashMap<LookupKey, List<Statement>> queryStatements;
         private final ConcurrentHashMap<LookupKey, Long> queryCounts = new ConcurrentHashMap<>();
         private final AtomicLong cachedStatements = new AtomicLong();
+        private final AtomicLong cachedStatementKeys = new AtomicLong();
+        private final AtomicLong cachedCountKeys = new AtomicLong();
         private final AtomicLong stmtCacheHits = new AtomicLong();
         private final AtomicLong countCacheHits = new AtomicLong();
         private final long queryCacheLimit;
@@ -656,6 +659,7 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
             this.conf = conf;
             this.ryaDAO = ryaDAO;
             this.multiBlock = multiBlock;
+            this.queryStatements = new ConcurrentHashMap<>(multiBlock ? 4096 : 256);
             this.queryCacheLimit = Math.max(0L, (long) conf.getJoinPrefetchLimit() * 2L);
         }
 
@@ -728,41 +732,70 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
             Map<LookupKey, List<Statement>> cachedStmts = null;
             Collection<LookupKey> reqKeys = List.of();
             long hitStatements = 0;
+            boolean allStmtsFromCache = false;
             if (!keys.isEmpty()) {
-                if (stmtCacheDisabled || queryStatements.isEmpty()) {
+                if (stmtCacheDisabled || cachedStatementKeys.get() == 0) {
                     reqKeys = keys;
                 } else {
                     List<LookupKey> missKeys = null;
+                    int hits = 0;
                     for (final LookupKey key : keys) {
                         final List<Statement> hit = queryStatements.get(key);
                         if (hit != null) {
-                            stmtCacheHits.incrementAndGet();
-                            if (cachedStmts == null) {
-                                cachedStmts = HashMap.newHashMap(keys.size());
+                            hits++;
+                            hitStatements += hit.size();
+                            if (hitStatements > prefetchLimit) {
+                                return null;
                             }
-                            if (cachedStmts.put(key, hit) == null) {
-                                hitStatements += hit.size();
-                                if (hitStatements > prefetchLimit) {
-                                    return null;
+                            if (missKeys != null) {
+                                if (cachedStmts == null) {
+                                    cachedStmts = HashMap.newHashMap(keys.size());
                                 }
+                                cachedStmts.put(key, hit);
                             }
                         } else {
                             if (missKeys == null) {
                                 missKeys = new ArrayList<>(keys.size());
+                                if (hits > 0) {
+                                    // Backfill earlier hits now that we know this batch is a partial hit.
+                                    cachedStmts = HashMap.newHashMap(keys.size());
+                                    int copied = 0;
+                                    for (final LookupKey prev : keys) {
+                                        if (copied >= hits) {
+                                            break;
+                                        }
+                                        final List<Statement> prevHit = queryStatements.get(prev);
+                                        if (prevHit != null) {
+                                            cachedStmts.put(prev, prevHit);
+                                        }
+                                        copied++;
+                                    }
+                                }
                             }
                             missKeys.add(key);
                         }
                     }
-                    reqKeys = cachedStmts == null ? keys : (missKeys == null ? List.of() : missKeys);
+                    if (hits > 0) {
+                        stmtCacheHits.addAndGet(hits);
+                    }
+                    if (missKeys == null) {
+                        // 100% cache hit: queryStatements can never be cleared once stmtCacheHits > 0,
+                        // so expose it directly without copying keys into a new HashMap (O53d).
+                        allStmtsFromCache = true;
+                        reqKeys = List.of();
+                    } else {
+                        reqKeys = hits == 0 ? keys : missKeys;
+                    }
                 }
             }
             Map<LookupKey, Long> cachedCnts = null;
             Collection<LookupKey> reqCounted = List.of();
             if (!counted.isEmpty()) {
-                if (countCacheDisabled || (queryCounts.isEmpty() && queryStatements.isEmpty())) {
+                if (countCacheDisabled || (cachedCountKeys.get() == 0 && cachedStatementKeys.get() == 0)) {
                     reqCounted = counted;
                 } else {
                     List<LookupKey> missCounted = null;
+                    int cHits = 0;
                     for (final LookupKey key : counted) {
                         Long cnt = queryCounts.get(key);
                         if (cnt == null && !stmtCacheDisabled) {
@@ -772,7 +805,7 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
                             }
                         }
                         if (cnt != null) {
-                            countCacheHits.incrementAndGet();
+                            cHits++;
                             if (cachedCnts == null) {
                                 cachedCnts = HashMap.newHashMap(counted.size());
                             }
@@ -784,11 +817,14 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
                             missCounted.add(key);
                         }
                     }
+                    if (cHits > 0) {
+                        countCacheHits.addAndGet(cHits);
+                    }
                     reqCounted = cachedCnts == null ? counted : (missCounted == null ? List.of() : missCounted);
                 }
             }
             if (reqKeys.isEmpty() && reqCounted.isEmpty()) {
-                return new Batch(cachedStmts == null ? Map.of() : cachedStmts,
+                return new Batch(allStmtsFromCache ? queryStatements : (cachedStmts == null ? Map.of() : cachedStmts),
                         cachedCnts == null ? Map.of() : cachedCnts);
             }
             // A store that would send the cells to count them (Accumulo's and HBase's, until their
@@ -810,7 +846,9 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
                     cacheFetched(fetched.statements(), fetched.counts());
                 }
                 final Map<LookupKey, List<Statement>> allStmts;
-                if (cachedStmts == null) {
+                if (allStmtsFromCache) {
+                    allStmts = queryStatements;
+                } else if (cachedStmts == null) {
                     allStmts = fetched.statements();
                 } else if (fetched.statements().isEmpty()) {
                     allStmts = cachedStmts;
@@ -834,34 +872,54 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
 
         private void cacheFetched(final Map<LookupKey, List<Statement>> statements, final Map<LookupKey, Long> counts) {
             if (!stmtCacheDisabled && !statements.isEmpty()) {
-                if (!multiBlock && queryStatements.size() >= ADAPTIVE_PROBE_CAP && stmtCacheHits.get() == 0) {
+                long keyCount = cachedStatementKeys.get();
+                if (!multiBlock && keyCount >= ADAPTIVE_PROBE_CAP && stmtCacheHits.get() == 0) {
                     stmtCacheDisabled = true;
                     queryStatements.clear();
-                } else if (cachedStatements.get() < queryCacheLimit && queryStatements.size() < queryCacheLimit) {
+                    cachedStatementKeys.set(0L);
+                } else if (cachedStatements.get() < queryCacheLimit && keyCount < queryCacheLimit) {
+                    long addedKeys = 0L;
+                    long addedStmts = 0L;
+                    long stmtsNow = cachedStatements.get();
                     for (final Map.Entry<LookupKey, List<Statement>> entry : statements.entrySet()) {
-                        if (queryStatements.size() >= queryCacheLimit) {
+                        if (keyCount + addedKeys >= queryCacheLimit) {
                             break;
                         }
                         final int size = entry.getValue().size();
-                        if (cachedStatements.get() + size > queryCacheLimit) {
+                        if (stmtsNow + addedStmts + size > queryCacheLimit) {
                             continue;
                         }
-                        if (queryStatements.putIfAbsent(entry.getKey(), entry.getValue()) == null && size > 0) {
-                            cachedStatements.addAndGet(size);
+                        if (queryStatements.putIfAbsent(entry.getKey(), entry.getValue()) == null) {
+                            addedKeys++;
+                            addedStmts += size;
                         }
+                    }
+                    if (addedKeys > 0L) {
+                        cachedStatementKeys.addAndGet(addedKeys);
+                    }
+                    if (addedStmts > 0L) {
+                        cachedStatements.addAndGet(addedStmts);
                     }
                 }
             }
             if (!countCacheDisabled && !counts.isEmpty()) {
-                if (!multiBlock && queryCounts.size() >= ADAPTIVE_PROBE_CAP && countCacheHits.get() == 0) {
+                long cKeyCount = cachedCountKeys.get();
+                if (!multiBlock && cKeyCount >= ADAPTIVE_PROBE_CAP && countCacheHits.get() == 0) {
                     countCacheDisabled = true;
                     queryCounts.clear();
-                } else if (queryCounts.size() < queryCacheLimit) {
+                    cachedCountKeys.set(0L);
+                } else if (cKeyCount < queryCacheLimit) {
+                    long addedKeys = 0L;
                     for (final Map.Entry<LookupKey, Long> entry : counts.entrySet()) {
-                        if (queryCounts.size() >= queryCacheLimit) {
+                        if (cKeyCount + addedKeys >= queryCacheLimit) {
                             break;
                         }
-                        queryCounts.putIfAbsent(entry.getKey(), entry.getValue());
+                        if (queryCounts.putIfAbsent(entry.getKey(), entry.getValue()) == null) {
+                            addedKeys++;
+                        }
+                    }
+                    if (addedKeys > 0L) {
+                        cachedCountKeys.addAndGet(addedKeys);
                     }
                 }
             }
@@ -939,6 +997,53 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
             prefetches++;
             prefetched.push(fetched);
             return new Prefetch(fetched, false);
+        }
+
+        /**
+         * Fetches statements for a direct {@link BatchedJoinStep} window without pushing onto the
+         * {@code prefetched} stack, updating prefetch/overflow metrics consistently (O53a).
+         */
+        public Batch fetchDirect(final Collection<LookupKey> keys) {
+            final int n = keys.size();
+            final Batch fetched = fetch(keys, List.of(), () -> "batched join: " + n
+                    + " right-hand lookup" + (n == 1 ? "" : "s") + " fetched together");
+            if (fetched == null) {
+                overflows++;
+            } else if (!fetched.statements().isEmpty() || !fetched.counts().isEmpty()) {
+                prefetches++;
+            }
+            return fetched;
+        }
+
+        /** Records one cache hit served directly from a {@link #fetchDirect} batch (O53a). */
+        public void recordCacheHit() {
+            cacheHits++;
+        }
+
+        /**
+         * Returns the backing list of statements if {@code (subject, predicate, object)} (all graphs)
+         * is already held in a prefetched batch or the query-scoped cache, else {@code null} (O53a).
+         */
+        public List<Statement> getCachedStatements(final Resource subject, final IRI predicate, final Value object) {
+            if (prefetched.isEmpty() && cachedStatementKeys.get() == 0) {
+                return null;
+            }
+            final LookupKey key = LookupKey.of(subject, predicate, object);
+            for (final Batch batch : prefetched) {
+                final List<Statement> found = batch.statements().get(key);
+                if (found != null) {
+                    cacheHits++;
+                    return found;
+                }
+            }
+            if (cachedStatementKeys.get() > 0) {
+                final List<Statement> cached = queryStatements.get(key);
+                if (cached != null) {
+                    cacheHits++;
+                    return cached;
+                }
+            }
+            return null;
         }
 
         /** @return how many batches were prefetched. */

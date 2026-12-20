@@ -20,6 +20,7 @@ package org.tripatha.rdftriplestore.evaluation;
  */
 
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -381,14 +382,34 @@ public final class BatchLookup {
         final boolean disjoint = patterns == group.patterns && group.disjoint();
         final boolean objects = !disjoint || group.index.keySet().stream().anyMatch(Shape::object);
         final Set<CellId> seen = disjoint ? null : new HashSet<>();
+        final boolean singleShape = group.index.size() == 1;
+        final Shape onlyShape = singleShape ? group.index.keySet().iterator().next() : null;
+        final Map<Projection, List<LookupKey>> onlyMap = singleShape ? group.index.get(onlyShape) : null;
         try (CloseableIteration<RyaStatement> found = dao.getQueryEngine().batchQuery(patterns, conf)) {
             while (found.hasNext()) {
                 final RyaStatement stored = found.next();
                 if (++read > budget) {
                     return OVER_BUDGET;
                 }
-                final ByteBuffer object = objects ? encode(stored.getObject()) : null;
+                final Object object = objects ? objectKey(stored.getObject()) : null;
                 if (objects && object == null || !disjoint && !seen.add(CellId.of(stored, object))) {
+                    continue;
+                }
+                if (singleShape) {
+                    if (onlyShape.defaultGraphOnly && stored.getContext() != null) {
+                        continue;
+                    }
+                    final List<LookupKey> matching = onlyMap.get(Projection.of(onlyShape, stored, object));
+                    if (matching == null) {
+                        continue;
+                    }
+                    final Statement converted = RyaToRdfConversions.convertStatement(stored);
+                    for (int i = 0, n = matching.size(); i < n; i++) {
+                        results.get(matching.get(i)).add(converted);
+                        if (++held > limit) {
+                            return OVER_LIMIT;
+                        }
+                    }
                     continue;
                 }
                 Statement converted = null;
@@ -404,8 +425,8 @@ public final class BatchLookup {
                     if (converted == null) {
                         converted = RyaToRdfConversions.convertStatement(stored);
                     }
-                    for (final LookupKey key : matching) {
-                        results.get(key).add(converted);
+                    for (int i = 0, n = matching.size(); i < n; i++) {
+                        results.get(matching.get(i)).add(converted);
                         if (++held > limit) {
                             return OVER_LIMIT;
                         }
@@ -503,11 +524,32 @@ public final class BatchLookup {
             final List<RyaStatement> patterns, final Map<LookupKey, List<Statement>> part, final AtomicLong held, final long limit,
             final AtomicBoolean stop) {
         final boolean objects = group.index.keySet().stream().anyMatch(Shape::object);
+        final boolean singleShape = group.index.size() == 1;
+        final Shape onlyShape = singleShape ? group.index.keySet().iterator().next() : null;
+        final Map<Projection, List<LookupKey>> onlyMap = singleShape ? group.index.get(onlyShape) : null;
         try (CloseableIteration<RyaStatement> found = dao.getQueryEngine().batchQuery(patterns, conf)) {
             while (!stop.get() && found.hasNext()) {
                 final RyaStatement stored = found.next();
-                final ByteBuffer object = objects ? encode(stored.getObject()) : null;
+                final Object object = objects ? objectKey(stored.getObject()) : null;
                 if (objects && object == null) {
+                    continue;
+                }
+                if (singleShape) {
+                    if (onlyShape.defaultGraphOnly && stored.getContext() != null) {
+                        continue;
+                    }
+                    final List<LookupKey> matching = onlyMap.get(Projection.of(onlyShape, stored, object));
+                    if (matching == null) {
+                        continue;
+                    }
+                    final Statement converted = RyaToRdfConversions.convertStatement(stored);
+                    for (int i = 0, n = matching.size(); i < n; i++) {
+                        part.computeIfAbsent(matching.get(i), k -> new ArrayList<>(2)).add(converted);
+                        if (held.incrementAndGet() > limit) {
+                            stop.set(true);
+                            return;
+                        }
+                    }
                     continue;
                 }
                 Statement converted = null;
@@ -523,8 +565,8 @@ public final class BatchLookup {
                     if (converted == null) {
                         converted = RyaToRdfConversions.convertStatement(stored);
                     }
-                    for (final LookupKey key : matching) {
-                        part.computeIfAbsent(key, k -> new ArrayList<>(2)).add(converted);
+                    for (int i = 0, n = matching.size(); i < n; i++) {
+                        part.computeIfAbsent(matching.get(i), k -> new ArrayList<>(2)).add(converted);
                         if (held.incrementAndGet() > limit) {
                             stop.set(true);
                             return;
@@ -555,6 +597,25 @@ public final class BatchLookup {
     private static TABLE_LAYOUT layoutOf(final RyaTripleContext tripleContext, final RyaStatement pattern) {
         final TriplePatternStrategy strategy = tripleContext.retrieveStrategy(pattern);
         return strategy == null ? null : strategy.getLayout();
+    }
+
+    /**
+     * Fast object equality key for {@link Projection} and {@link CellId} (ARCH.md 20.3.21, O53c):
+     * {@link RyaIRI} objects use their {@code String} IRI directly (cached {@code hashCode}, zero
+     * serialization/ByteBuffer allocation), while non-IRI literals keep exact serialized bytes.
+     * {@code String} and {@code ByteBuffer} are disjoint types so keys never collide.
+     */
+    private static Object objectKey(final RyaType value) {
+        if (value == null) {
+            return null;
+        }
+        if (value instanceof RyaIRI iri) {
+            return iri.getData();
+        }
+        if (org.eclipse.rdf4j.model.vocabulary.XSD.ANYURI.equals(value.getDataType())) {
+            return value.getData();
+        }
+        return encode(value);
     }
 
     private static ByteBuffer encode(final RyaType value) {
@@ -603,15 +664,27 @@ public final class BatchLookup {
             if (s == null && p == null && o == null) {
                 return null; // a full scan; nothing to gain from batching
             }
-            final byte[][] parts = serialized(o);
-            if (o != null && parts == null) {
-                return null;
+            final Object projObject;
+            final ByteBuffer objData;
+            if (o == null) {
+                projObject = null;
+                objData = null;
+            } else if (o instanceof RyaIRI iri) {
+                projObject = iri.getData();
+                objData = ByteBuffer.wrap(iri.getData().getBytes(StandardCharsets.UTF_8));
+            } else {
+                final byte[][] parts = serialized(o);
+                if (parts == null) {
+                    return null;
+                }
+                projObject = org.eclipse.rdf4j.model.vocabulary.XSD.ANYURI.equals(o.getDataType())
+                        ? o.getData() : joined(parts);
+                objData = ByteBuffer.wrap(parts[0]);
             }
             final Shape shape = new Shape(s != null, p != null, o != null, defaultGraphOnly);
             final Projection projection = new Projection(s == null ? null : s.getData(), p == null ? null : p.getData(),
-                    parts == null ? null : joined(parts));
-            return new Target(new RyaStatement(s, p, o, c), shape, projection, c == null ? null : c.getData(),
-                    parts == null ? null : ByteBuffer.wrap(parts[0]));
+                    projObject);
+            return new Target(new RyaStatement(s, p, o, c), shape, projection, c == null ? null : c.getData(), objData);
         }
     }
 
@@ -620,8 +693,8 @@ public final class BatchLookup {
     }
 
     /** The bound parts of a key, or of a stored statement seen through a key's shape. */
-    private record Projection(String subject, String predicate, ByteBuffer object) {
-        static Projection of(final Shape shape, final RyaStatement stored, final ByteBuffer object) {
+    private record Projection(String subject, String predicate, Object object) {
+        static Projection of(final Shape shape, final RyaStatement stored, final Object object) {
             return new Projection(shape.subject ? stored.getSubject().getData() : null,
                     shape.predicate ? stored.getPredicate().getData() : null,
                     shape.object ? object : null);
@@ -641,9 +714,9 @@ public final class BatchLookup {
     }
 
     /** The full identity of a stored cell. */
-    private record CellId(String subject, String predicate, ByteBuffer object, String context, String qualifier,
+    private record CellId(String subject, String predicate, Object object, String context, String qualifier,
             ByteBuffer visibility, Long timestamp) {
-        static CellId of(final RyaStatement st, final ByteBuffer object) {
+        static CellId of(final RyaStatement st, final Object object) {
             final byte[] cv = st.getColumnVisibility();
             return new CellId(st.getSubject().getData(), st.getPredicate().getData(), object,
                     st.getContext() == null ? null : st.getContext().getData(), st.getQualifer(),

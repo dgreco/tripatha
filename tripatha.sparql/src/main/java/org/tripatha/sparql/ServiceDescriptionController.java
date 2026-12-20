@@ -109,6 +109,9 @@ public class ServiceDescriptionController {
         // Standard and Tripatha capabilities
         m.add(service, vf.createIRI(SD, "feature"), vf.createIRI(SD, "UnionDefaultGraph"));
         m.add(service, vf.createIRI(SD, "feature"), vf.createIRI(SD, "EmptyGraphs"));
+        if (props.sparql().allowFederation()) {
+            m.add(service, vf.createIRI(SD, "feature"), vf.createIRI(SD, "BasicFederatedQuery"));
+        }
         m.add(service, vf.createIRI(SD, "feature"), vf.createIRI(TRIPATHA, "SPARQL12"));
         m.add(service, vf.createIRI(SD, "feature"), vf.createIRI(TRIPATHA, "GraphStoreProtocol"));
         m.add(service, vf.createIRI(SD, "feature"), vf.createIRI(TRIPATHA, "ShaclValidation"));
