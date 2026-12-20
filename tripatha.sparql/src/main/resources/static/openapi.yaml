@@ -1,12 +1,14 @@
 openapi: 3.1.0
 info:
   title: Tripatha SPARQL 1.1 / 1.2 HTTP API
-  version: 1.1.14
+  version: 1.1.15
   description: >
     RDF 1.1 / 1.2 triple store HTTP API supporting SPARQL 1.1/1.2 Protocol (including optional
     SSRF-hardened SERVICE federation), W3C Graph Store Protocol, streaming bulk RDF ingest,
     W3C SHACL validation, query plan explain, live storage tracing and cancellation,
-    write-invalidating query result caching, Prometheus metrics, and online RocksDB hot backups.
+    write-invalidating query result caching, multi-tenant API keys with cell-level visibility
+    isolation, structured JSON audit logging, Prometheus metrics, online RocksDB hot backups,
+    and on-demand table compaction.
   license:
     name: Apache-2.0
     url: https://www.apache.org/licenses/LICENSE-2.0
@@ -250,6 +252,33 @@ paths:
                   path: { type: string }
                   elapsedMs: { type: integer }
                   pruned: { type: integer }
-        '403': { description: Online backup disabled (tripatha.sparql.backup-dir unset) }
+        '403': { description: Online backup disabled (tripatha.sparql.backup-dir unset) or caller lacks allow-admin }
         '409': { description: Snapshot directory already exists }
         '501': { description: Backend does not support local checkpoints }
+  /admin/compact:
+    post:
+      summary: Flush and compact all store tables across the configured backend
+      description: >
+        Triggers TableAdmin.compact on every existing store table (spo, po, osp, eval, graphs, ns,
+        and optional text/textcount/geo/entity indexes). Requires allow-admin when multi-tenant
+        API keys are enabled.
+      parameters:
+        - name: wait
+          in: query
+          description: Whether to block until compaction finishes (default true).
+          schema: { type: boolean, default: true }
+      responses:
+        '200':
+          description: Compaction triggered or completed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tables:
+                    type: array
+                    items: { type: string }
+                  wait: { type: boolean }
+                  elapsedMs: { type: integer }
+        '401': { description: Missing or invalid API key }
+        '403': { description: Read-only endpoint/key or caller lacks allow-admin }

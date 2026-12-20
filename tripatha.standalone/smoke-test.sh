@@ -77,6 +77,7 @@ chk "health" 200 "$(code "$B/health")"
 chk "ready" 200 "$(code "$B/ready")"
 chk "backup disabled 403" 403 "$(code -X POST "$B/admin/backup")"
 chk "backups disabled 403" 403 "$(code "$B/admin/backups")"
+chk "admin compact" 200 "$(code -X POST "$B/admin/compact?wait=true")"
 chk "metrics" 200 "$(code $B/metrics)"
 chk "cancel 404" 404 "$(code -X POST $U/cancel/01234567-89ab-cdef-0123-456789abcdef)"
 for a in / /ui/tripatha-ui.js /ui/tripatha-sparql12.js /ui/tripatha-map.js /ui/tripatha-trace.js /ui/wkt.js /ui/tripatha-ui.css /ui/favicon.svg /ui/tripatha-mark.svg /vendor/yasgui/yasgui.min.js /vendor/yasgui/yasgui.min.css /vendor/leaflet/leaflet.js /vendor/leaflet/leaflet.css /vendor/THIRD-PARTY-NOTICES.txt; do chk "asset $a" 200 "$(code $B$a)"; done

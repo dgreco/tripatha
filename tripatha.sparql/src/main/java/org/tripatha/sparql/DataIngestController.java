@@ -62,12 +62,14 @@ public class DataIngestController {
     private final SparqlOperations operations;
     private final RyaProperties.Sparql settings;
     private final MetricsCollector metrics;
+    private final AuditLogger audit;
 
     public DataIngestController(final SparqlOperations operations, final RyaProperties props,
-            final MetricsCollector metrics) {
+            final MetricsCollector metrics, final AuditLogger audit) {
         this.operations = operations;
         this.settings = props.sparql();
         this.metrics = metrics;
+        this.audit = audit;
     }
 
     @PostMapping(path = "/sparql/data", produces = MediaType.APPLICATION_JSON_VALUE)
@@ -76,9 +78,12 @@ public class DataIngestController {
             @RequestHeader(value = HttpHeaders.CONTENT_TYPE, required = false) final String contentType,
             @RequestHeader(value = HttpHeaders.CONTENT_ENCODING, required = false) final String contentEncoding)
             throws IOException {
-        if (settings.readOnly()) {
+        final RyaProperties.Sparql eff = ApiKeyPrincipal.effectiveSettings(request, settings);
+        if (eff.readOnly()) {
             throw new SparqlRequestException(HttpStatus.FORBIDDEN,
-                    "This endpoint is configured as read-only (tripatha.sparql.read-only=true)");
+                    settings.readOnly()
+                            ? "This endpoint is configured as read-only (tripatha.sparql.read-only=true)"
+                            : "This API key is configured as read-only");
         }
         final RDFFormat format = resolveFormat(contentType);
         if (format == null) {
@@ -99,21 +104,26 @@ public class DataIngestController {
         }
 
         final IRI graph = parseGraph(SparqlRequest.optional(params, "graph"));
-        final String visibility = parseVisibility(SparqlRequest.optional(params, "visibility"));
+        final String visibility = parseVisibility(SparqlRequest.optional(params, "visibility"), eff);
         final String base = parseBase(SparqlRequest.optional(params, "base"));
 
         final long t0 = System.nanoTime();
         String status = "error";
+        long statements = 0;
         try (InputStream raw = request.getInputStream();
                 InputStream in = gzip ? new GZIPInputStream(raw, 1 << 16) : raw) {
-            final long statements = operations.ingest(in, format, base, graph, visibility);
+            statements = operations.ingest(in, format, base, graph, visibility);
             status = "ok";
             final long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
             return ResponseEntity.ok()
                     .contentType(MediaType.APPLICATION_JSON)
                     .body("{\"statements\":" + statements + ",\"elapsedMs\":" + elapsedMs + "}\n");
         } finally {
+            final long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
             metrics.updateFinished(status);
+            audit.record(request, "ingest", eff.authorizations(), status, null, elapsedMs,
+                    "statements=" + statements + (graph != null ? " graph=" + graph : "")
+                            + (visibility != null ? " visibility=" + visibility : ""));
         }
     }
 
@@ -153,7 +163,8 @@ public class DataIngestController {
 
     static String parseVisibility(final String visibility, final RyaProperties.Sparql settings) {
         if (visibility == null) {
-            return null;
+            final String def = settings.defaultVisibility();
+            return def != null && !def.isBlank() ? def.trim() : null;
         }
         if (!settings.allowRequestVisibility()) {
             throw new SparqlRequestException(HttpStatus.FORBIDDEN,
@@ -169,10 +180,6 @@ public class DataIngestController {
             throw new SparqlRequestException(HttpStatus.BAD_REQUEST, "Invalid visibility expression: " + e.getMessage());
         }
         return trimmed;
-    }
-
-    private String parseVisibility(final String visibility) {
-        return parseVisibility(visibility, settings);
     }
 
     static String parseBase(final String base) {

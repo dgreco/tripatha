@@ -117,4 +117,61 @@ class RyaPropertiesTest {
                 "tripatha.accumulo.scan-consistency", "eventual"));
         assertEquals("eventual", RyaStoreConfiguration.accumuloSettings(accEventual).getProperty("accumulo.scan-consistency"));
     }
+
+    @Test
+    void multiTenantApiKeysValidateSubsetAndVisibilityGrammar() {
+        final RyaProperties valid = bind(Map.of(
+                "tripatha.backend", "rocksdb",
+                "tripatha.rocksdb.path", "example",
+                "tripatha.sparql.authorizations", "PUBLIC,TENANT_A,TENANT_B",
+                "tripatha.sparql.audit-log", "true",
+                "tripatha.sparql.api-keys.alpha.secret", "secret-alpha",
+                "tripatha.sparql.api-keys.alpha.authorizations", "PUBLIC,TENANT_A",
+                "tripatha.sparql.api-keys.alpha.default-visibility", "TENANT_A",
+                "tripatha.sparql.api-keys.alpha.read-only", "false",
+                "tripatha.sparql.api-keys.alpha.allow-admin", "false"));
+        assertTrue(valid.sparql().auditLog());
+        assertEquals("secret-alpha", valid.sparql().apiKeys().get("alpha").secret());
+        assertEquals(java.util.List.of("PUBLIC", "TENANT_A"), valid.sparql().apiKeys().get("alpha").authorizations());
+        assertEquals("TENANT_A", valid.sparql().apiKeys().get("alpha").defaultVisibility());
+
+        // Blank secret fails
+        assertThrows(BindException.class, () -> bind(Map.of(
+                "tripatha.backend", "rocksdb",
+                "tripatha.rocksdb.path", "example",
+                "tripatha.sparql.api-keys.alpha.secret", "   ")));
+
+        // Tenant authorization outside base endpoint authorizations fails
+        assertThrows(BindException.class, () -> bind(Map.of(
+                "tripatha.backend", "rocksdb",
+                "tripatha.rocksdb.path", "example",
+                "tripatha.sparql.authorizations", "PUBLIC,TENANT_A",
+                "tripatha.sparql.api-keys.alpha.secret", "secret-alpha",
+                "tripatha.sparql.api-keys.alpha.authorizations", "PUBLIC,TENANT_B")));
+
+        // Invalid visibility expression fails
+        assertThrows(BindException.class, () -> bind(Map.of(
+                "tripatha.backend", "rocksdb",
+                "tripatha.rocksdb.path", "example",
+                "tripatha.sparql.api-keys.alpha.secret", "secret-alpha",
+                "tripatha.sparql.api-keys.alpha.default-visibility", "A&B|C")));
+    }
+
+    @Test
+    void auditLoggerFormatsSingleLineJsonWithPrincipalAndEscapesControlChars() {
+        final org.springframework.mock.web.MockHttpServletRequest req =
+                new org.springframework.mock.web.MockHttpServletRequest("POST", "/sparql");
+        req.setRemoteAddr("127.0.0.1");
+        req.setAttribute(ApiKeyPrincipal.REQUEST_ATTR, new ApiKeyPrincipal(
+                "tenant-a", java.util.List.of("PUBLIC", "TENANT_A"), "TENANT_A", false, false, false, false));
+        final String line = AuditLogger.format(req, "query", java.util.List.of("PUBLIC", "TENANT_A"),
+                "ok", "MISS", 12L, "SELECT ?s\nWHERE { ?s ?p \"quoted\" }");
+        assertFalse(line.contains("\n"));
+        assertTrue(line.contains("\"principal\":\"tenant-a\""));
+        assertTrue(line.contains("\"op\":\"query\""));
+        assertTrue(line.contains("\"auths\":[\"PUBLIC\",\"TENANT_A\"]"));
+        assertTrue(line.contains("\"cache\":\"MISS\""));
+        assertTrue(line.contains("\"elapsedMs\":12"));
+        assertTrue(line.contains("\\\"quoted\\\""));
+    }
 }

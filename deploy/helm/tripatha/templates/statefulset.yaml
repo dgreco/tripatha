@@ -52,6 +52,10 @@ spec:
             - "--tripatha.sparql.slow-query-threshold={{ .Values.tripatha.sparql.slowQueryThreshold }}"
             - "--tripatha.sparql.result-cache-mb={{ .Values.tripatha.sparql.resultCacheMb }}"
             - "--tripatha.sparql.allow-federation={{ .Values.tripatha.sparql.allowFederation }}"
+            - "--tripatha.sparql.audit-log={{ .Values.tripatha.sparql.auditLog }}"
+            {{- if .Values.tripatha.sparql.existingApiKeysConfigSecret }}
+            - "--spring.config.additional-location=optional:file:/etc/tripatha/apikeys/{{ .Values.tripatha.sparql.apiKeysConfigSecretKey }}"
+            {{- end }}
             {{- if .Values.tripatha.sparql.federationAllowedHosts }}
             - "--tripatha.sparql.federation-allowed-hosts={{ join "," .Values.tripatha.sparql.federationAllowedHosts }}"
             {{- end }}
@@ -103,15 +107,29 @@ spec:
             periodSeconds: 20
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
-          {{- if eq .Values.backend "rocksdb" }}
+          {{- if or (eq .Values.backend "rocksdb") .Values.tripatha.sparql.existingApiKeysConfigSecret }}
           volumeMounts:
+            {{- if eq .Values.backend "rocksdb" }}
             - name: data
               mountPath: {{ .Values.rocksdb.path }}
+            {{- end }}
+            {{- if .Values.tripatha.sparql.existingApiKeysConfigSecret }}
+            - name: api-keys-config
+              mountPath: /etc/tripatha/apikeys
+              readOnly: true
+            {{- end }}
           {{- end }}
-      {{- if and (eq .Values.backend "rocksdb") (not .Values.persistence.enabled) }}
+      {{- if or (and (eq .Values.backend "rocksdb") (not .Values.persistence.enabled)) .Values.tripatha.sparql.existingApiKeysConfigSecret }}
       volumes:
+        {{- if and (eq .Values.backend "rocksdb") (not .Values.persistence.enabled) }}
         - name: data
           emptyDir: {}
+        {{- end }}
+        {{- if .Values.tripatha.sparql.existingApiKeysConfigSecret }}
+        - name: api-keys-config
+          secret:
+            secretName: {{ .Values.tripatha.sparql.existingApiKeysConfigSecret }}
+        {{- end }}
       {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
