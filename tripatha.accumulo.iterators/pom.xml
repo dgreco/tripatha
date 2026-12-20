@@ -19,7 +19,7 @@ limitations under the License.
     <parent>
         <groupId>org.tripatha</groupId>
         <artifactId>tripatha</artifactId>
-        <version>1.1.12</version>
+        <version>1.1.13-SNAPSHOT</version>
     </parent>
 
     <artifactId>tripatha.accumulo.iterators</artifactId>
