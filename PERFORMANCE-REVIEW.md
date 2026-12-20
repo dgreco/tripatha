@@ -1,5 +1,39 @@
 # Tripatha performance review
 
+## Phase 8.34 O11 Dictionary-Encoding Spike (measured and rejected — keep inline full terms)
+
+**20 December 2026 · `DictionarySpike` (`tripatha.loader/src/test/java/org/tripatha/loader/bench/DictionarySpike.java`), JDK 25, Accumulo `RFile` (`gz`) + compacted RocksDB SSTs**
+
+**Measured `O11` against the [docs/ARCH.md §20.8](docs/ARCH.md#208-not-done-and-why) go/no-go bar (`≥ 30%` less disk OR `≥ 2.0×` scan speed, with acceptable cell-level visibility semantics) across four 1.5M-triple datasets: Tripatha's 1B-shaped `EntityGenerator` (unlabelled and with 3 visibility labels `PUBLIC,TENANT_A,TENANT_B`), `WatDiv-SF100`, and `BSBM-10M`. Baseline inline encoding (`WholeRowTripleResolver`) reproduced the exact 1B cluster RFile density (`63.4 B/triple` across `spo+po+osp`). The only distributed-safe dictionary encoding (`Hash128` 16-byte content hashes + `id2term`, inline numbers/dates/booleans) increased Accumulo RFile `gz` size by `+27.7%` to `+69.0%` (random hashes defeat RFile prefix compression and `gz`) while running `1.9–5.6×` slower on scan/lookup + decode. Even the idealized `Seq64` 8-byte lower bound (ignoring distributed ID coordination, write read-before-write, `spo` hotspots, and delete/visibility tombstone leaks) missed the disk bar on WatDiv (`−19.0%`), missed the `2.0×` speed bar even without decoding (`0.99–1.34×`), and ran `1.4–2.6×` slower once `id2term` decoding was included. Verdict: `O11` is rejected; keep inline full-term encoding.**
+
+### 1. Disk Density (Wire Bytes/Triple, Accumulo RFile `gz` B/t, and Compacted RocksDB SST B/t)
+
+| Dataset (1.5M triples) | Encoding | Wire B/t | RFile `gz` B/t | RFile vs Inline | RocksDB B/t | RocksDB vs Inline |
+|---|---|---:|---:|---:|---:|---:|
+| **Synthetic 1B-shaped** (unlabelled, 2.73 t/term) | Inline (baseline) | 358.7 | **63.4** | +0.0% | 551.1 | +0.0% |
+| | `Hash128` + `id2term` | 151.7 | 82.6 | **+30.1%** | 386.4 | −29.9% |
+| | `Seq64` + `id2term` + `term2id` | 84.9 | 39.2 | −38.3% | 378.0 | −31.4% |
+| **Synthetic 1B-shaped** (3 labels, 1.29× dict cells) | Inline (baseline) | 372.9 | **67.2** | +0.0% | 574.2 | +0.0% |
+| | `Hash128` + `id2term` | 165.8 | 87.2 | **+29.7%** | 425.9 | −25.8% |
+| | `Seq64` + `id2term` + `term2id` | 99.0 | 44.0 | −34.4% | 431.6 | −24.8% |
+| **WatDiv SF100** (1.43 t/term) | Inline (baseline) | 364.4 | **59.3** | +0.0% | 545.0 | +0.0% |
+| | `Hash128` + `id2term` | 147.0 | 100.2 | **+69.0%** | 450.3 | −17.4% |
+| | `Seq64` + `id2term` + `term2id` | 75.0 | 48.0 | −19.0% | 474.3 | −13.0% |
+| **BSBM 10M** (4.34 t/term, long literals) | Inline (baseline) | 720.5 | **59.8** | +0.0% | 919.7 | +0.0% |
+| | `Hash128` + `id2term` | 151.6 | 76.4 | **+27.7%** | 381.1 | −58.6% |
+| | `Seq64` + `id2term` + `term2id` | 84.0 | 40.3 | −32.5% | 384.4 | −58.2% |
+
+### 2. Scan & Batched Star Lookup Speed (Compacted RocksDB, 1 warm-up + 3 timed median)
+
+| Dataset | Operation | Inline (decoded) | `Hash128` IDs-only | `Hash128` + `id2term` | `Seq64` IDs-only | `Seq64` + `id2term` |
+|---|---|---:|---:|---:|---:|---:|
+| **Synthetic 1B** | Seq SPO scan (200k) | **70.1 ms** (1.00×) | 52.7 ms (1.33×) | 316.3 ms (**0.22×**) | 66.9 ms (1.05×) | 185.9 ms (**0.38×**) |
+| | 20k star lookups | **116.7 ms** (1.00×) | 93.5 ms (1.25×) | 269.4 ms (**0.43×**) | 93.0 ms (1.25×) | 229.9 ms (**0.51×**) |
+| **WatDiv SF100** | Seq SPO scan (200k) | **61.3 ms** (1.00×) | 49.9 ms (1.23×) | 343.5 ms (**0.18×**) | 61.8 ms (0.99×) | 160.2 ms (**0.38×**) |
+| | 20k star lookups | **83.7 ms** (1.00×) | 69.7 ms (1.20×) | 172.3 ms (**0.49×**) | 74.3 ms (1.13×) | 141.3 ms (**0.59×**) |
+| **BSBM 10M** | Seq SPO scan (200k) | **82.9 ms** (1.00×) | 51.5 ms (1.61×) | 230.6 ms (**0.36×**) | 63.6 ms (1.30×) | 125.3 ms (**0.66×**) |
+| | 20k star lookups | **326.2 ms** (1.00×) | 213.7 ms (1.53×) | 609.4 ms (**0.54×**) | 243.5 ms (1.34×) | 453.4 ms (**0.72×**) |
+
 ## Phase 8.33 Live 8-RS Apache HBase 2.6.6 validation of `v1.1.15` (multi-tenant API keys, `VisibilityController`, `/admin/compact`, `O54`, and multi-tenant HTTP concurrency)
 
 **20 December 2026 · Client `1.1.15` (JVM JDK 25, 4-node ARM64 k3s, 8 × Apache HBase 2.6.6 RegionServers, `VisibilityController` + `CounterObserver`, 3 ZooKeepers, 100 GiB CephFS)**
