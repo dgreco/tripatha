@@ -33,11 +33,18 @@ public class IndexedStatementPattern extends StatementPattern {
     public static final double SELECTIVITY = 0.001;
 
     private final IndexQuery indexQuery;
+    private final long estimatedCardinality;
 
     public IndexedStatementPattern(final StatementPattern original, final IndexQuery indexQuery) {
+        this(original, indexQuery, -1L);
+    }
+
+    public IndexedStatementPattern(final StatementPattern original, final IndexQuery indexQuery,
+            final long estimatedCardinality) {
         super(original.getScope(), clone(original.getSubjectVar()), clone(original.getPredicateVar()),
                 clone(original.getObjectVar()), clone(original.getContextVar()));
         this.indexQuery = indexQuery;
+        this.estimatedCardinality = estimatedCardinality;
     }
 
     private static Var clone(final Var var) {
@@ -46,6 +53,19 @@ public class IndexedStatementPattern extends StatementPattern {
 
     public IndexQuery getIndexQuery() {
         return indexQuery;
+    }
+
+    /** Posting-count estimate from {@code TextCounts}, or {@code -1} when unavailable (geo, prefix, or no counts). */
+    public long getEstimatedCardinality() {
+        return estimatedCardinality;
+    }
+
+    /** Estimated cardinality for join ordering: real posting count when available (O55a), else {@link #SELECTIVITY}. */
+    public double estimate(final double plain) {
+        if (estimatedCardinality >= 0L) {
+            return Math.min(plain, Math.max(1d, estimatedCardinality));
+        }
+        return Math.max(1d, plain * SELECTIVITY);
     }
 
     @Override

@@ -1,14 +1,12 @@
-# Tripatha Quickstart Examples
+# Tripatha Examples
 
-Self-contained examples covering Tripatha's core developer workflows:
+Runnable examples for embedding Tripatha, querying it from Python/TypeScript/curl, storing RDF 1.2 GraphRAG provenance, and deploying multi-tenant authentication.
 
-| Example | Description |
-|---|---|
-| [embedded-rocksdb/](embedded-rocksdb/) | Minimal Java 25 Maven app embedding Tripatha directly on RocksDB (RDF 1.2, cell-level visibility, full-text & GeoSPARQL indexes — no HTTP server required). |
-| [multi-tenant-apikeys.yaml](multi-tenant-apikeys.yaml) | Production-ready Spring Boot multi-tenant API keys configuration (`acme`, `globex`, `analyst-ro`, `platform-ops`) with cell-level visibility isolation and audit logging. |
-| [http-recipes.sh](http-recipes.sh) | Runnable `curl` recipes for SPARQL 1.1/1.2 queries & annotations, bulk streaming ingest, W3C Graph Store Protocol, W3C SHACL validation, `EXPLAIN`, `SERVICE` federation, multi-tenant API keys, online backups, and `POST /admin/compact`. |
-
-For complete installation, architecture, and operational guides, see:
-- [User Manual](../docs/USER_MANUAL.md)
-- [Architecture & Storage Design](../docs/ARCH.md)
-- [Helm Chart](../deploy/helm/tripatha/values.yaml)
+| Example | Path | Description |
+|---|---|---|
+| **Embedded Java 25 + RocksDB** | [`embedded-rocksdb/`](embedded-rocksdb/) | Zero-server embedded RDF 1.2 triple store via `RocksStore` + `RyaSailFactory`. |
+| **Python Quickstart** | [`python/tripatha_quickstart.py`](python/tripatha_quickstart.py) | Zero-dependency Python 3 SPARQL 1.1/1.2 client with bulk ingest, Bearer API-key/JWT auth, and visibility labels. |
+| **GraphRAG RDF 1.2 Provenance** | [`python/graphrag_provenance.py`](python/graphrag_provenance.py) | Stores LLM-extracted facts with RDF 1.2 reifier annotations (`{\| ... \|}`) and runs confidence-filtered provenance retrieval. |
+| **TypeScript Quickstart** | [`typescript/quickstart.ts`](typescript/quickstart.ts) | Node 22+ native `fetch` typed SPARQL 1.2 client with directional language tags (`its:dir`) and cache status headers. |
+| **Multi-Tenant API Keys & OIDC/JWT** | [`multi-tenant-apikeys.yaml`](multi-tenant-apikeys.yaml) | Ready-to-mount Spring Boot YAML configuring named per-tenant API keys (`tripatha.sparql.api-keys.*`), OIDC/JWT (`tripatha.sparql.jwt.*`), and JSON audit logging. |
+| **HTTP API Recipes** | [`http-recipes.sh`](http-recipes.sh) | Copy-paste `curl` recipes for SPARQL 1.1/1.2, Graph Store Protocol, streaming gzip ingest, SHACL validation, explain, backup, and compaction. |

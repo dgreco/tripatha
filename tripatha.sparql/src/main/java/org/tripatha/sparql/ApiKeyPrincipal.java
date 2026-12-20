@@ -107,6 +107,7 @@ public record ApiKeyPrincipal(
                 base.resultCacheMb(),
                 base.allowFederation(),
                 base.federationAllowedHosts(),
-                base.auditLog());
+                base.auditLog(),
+                base.jwt());
     }
 }

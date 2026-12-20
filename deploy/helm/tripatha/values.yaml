@@ -25,6 +25,19 @@ tripatha:
     # tripatha.sparql.api-keys.<name>.* entries (mounted read-only at /etc/tripatha/apikeys)
     existingApiKeysConfigSecret: ""
     apiKeysConfigSecretKey: "application.yaml"
+    jwt:
+      enabled: false
+      issuer: ""
+      jwksUri: ""
+      audience: ""
+      principalClaim: "sub"
+      authorizationsClaim: "tripatha_auths"
+      defaultVisibilityClaim: "tripatha_visibility"
+      rolesClaim: "roles"
+      readOnlyRoles: []
+      adminRoles: ["tripatha-admin"]
+      defaultReadOnly: false
+      jwksCacheTtl: "10m"
     auditLog: false
     corsAllowedOrigins: []
     backupDir: ""

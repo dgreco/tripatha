@@ -1,5 +1,52 @@
 # Tripatha performance review
 
+## Phase 8.35 O55 cost-based text cardinality & small-PO semi-joins (`3.8 ms / 32.9×` Search/Geo, `52.8 ms` all-40 BSBM BI), `O12` Spark DataSource V2 live on HBase & Accumulo, and W3C SPARQL 1.1/1.2 compliance
+
+**20 December 2026 · Client `1.1.16` (Oracle GraalVM 25 PGO native executable on RocksDB + live 8-RS Apache HBase 2.6.6 & 8-TS Apache Accumulo 2.1.6 clusters on 4-node ARM64 k3s)**
+
+**`O55a` feeds real `<prefix>textcount` posting counts into `IndexSearchOptimizer` and `RdfCloudTripleStoreEvaluationStatistics`, cutting the 40-query Full-Text + GeoSPARQL geo-mean from `6.3 → 3.8 ms` (`32.88×` faster than unindexed `123.9 ms`) — dropping hybrid `H01` `11.2×` (`32.5 → 2.9 ms`, `88.0×` vs unindexed) and fixing `T05` `3.77×` (`53.2 → 14.1 ms`, now `1.10×` faster than unindexed with zero slowdowns on any template). `O55b` (`AdaptivePredicateCache`) adds calibrated small-PO (`≤ 20,000` subjects) hash semi-joins for repeated ground-object checks `(?s, <p>, <o>)`, setting new single-node PGO records across BSBM BI (`52.8 ms` across all `40/40`, `45.0 ms` across `20` comparable = `11.86×` faster than Oxigraph; `B01` all-5 `208.4 ms`), BSBM Explore (`1.1 ms` across `60/60`), and RDF 1.2 (`0.62 ms` across `40/40` = `258.2×` faster than Oxigraph). A whole-predicate `O55c` scan (`570k–1M` rows) was benchmarked and removed after promoting ~80 MB/query into GraalVM Native Image Serial GC old-gen. On the distributed side, `O12` ships a Spark 4.2 DataSource V2 reader (`format("tripatha")`) validated live on both 8-RS Apache HBase 2.6.6 (`133,794 rows/s`) and 8-TS Apache Accumulo 2.1.6 (`96,222 rows/s`) with 100% identical row counts across full scans, `GROUP BY`, `po` predicate pushdown, and server-side cell visibility (`auths=PUBLIC`). Finally, Tripatha adds pure-JDK OIDC/JWT bearer authentication (`JwtAuthenticator` RS256–RS512/ES256–ES512), Python/TypeScript/GraphRAG/Homebrew client tooling, and official W3C `w3c/rdf-tests` SPARQL 1.1 & 1.2 verification (`708 / 761 = 93.0%`, catching and fixing a `DESCRIBE` named-constant bug in `RyaEvaluationStrategy`).**
+
+### 1. Full-Text (`text:matches`) & GeoSPARQL (`geof:`) after `O55a` (`compare-20261220-185649.md`, 1.2M triples, `PUBLIC,INTERNAL`)
+
+| Template | Description | `v1.1.15` Indexed (ms) | `v1.1.16` `O55a` Indexed (ms) | Unindexed (ms) | `O55a` vs Unindexed | `O55a` vs `v1.1.15` |
+|---|---|---:|---:|---:|---:|---:|
+| `G01` | `geof:distance < 2000 m` radius | 1.2 | **1.2** | 202.9 | **168.8×** | 1.00× |
+| `G02` | `geof:sfIntersects` ~3 km polygon | 0.9 | **1.0** | 155.2 | **160.4×** | 0.96× |
+| `H01` | Hybrid `text:matches` + `geof:distance` + `rating >= 4` | 32.5 | **2.9** | 252.0 | **88.0×** | **11.2× faster** |
+| `T01` | Single selective full-text term (100 rows) | 1.2 | **1.0** | 106.3 | **102.5×** | **1.20×** |
+| `T02` | Boolean `AND` full-text (~745 rows) | 17.9 | **16.8** | 101.4 | **6.0×** | **1.07×** |
+| `T03` | Exact 3-word phrase `"..."` (150 rows) | 3.3 | **3.0** | 186.1 | **62.6×** | **1.10×** |
+| `T04` | Prefix wildcard `word*` (450–15k rows) | 17.8 | **16.8** | 225.9 | **13.4×** | **1.06×** |
+| `T05` | `ex:city` + `maritime AND NOT cargo` | 53.2 | **14.1** | 15.5 | **1.10×** *(was 0.29×)* | **3.77× faster** |
+| **Overall (40/40 parity)** | **Geo-mean p50 across all 40 queries** | 6.3 | **3.8** | 123.9 | **32.88×** | **1.66× faster** |
+
+### 2. BSBM BI, BSBM Explore & RDF 1.2 after `O55b` (RocksDB PGO native executable)
+
+- **BSBM BI 10.1M (`compare-20261220-184622.md`, 1 warm-up + 3 timed, 30 s cap):**
+  - **All `40 / 40` queries:** **`52.8 ms`** geo-mean (down from `54.4 ms`; `B01` all-5 **`208.4 ms`**, `B02` **`9.2 ms`**, `B03` **`45.0 ms`**, `B04` **`76.6 ms`** with `B04-03` **`2,677.9 ms`**, `B05` **`16.4 ms`**, `B06` **`12.7 ms`**, `B07` **`104.5 ms`**, `B08` **`418.2 ms`**).
+  - **20 comparable (`O55b` vs Oxigraph 0.5.14 & QLever v0.7.0):** **`45.0 ms`** (**`11.86×` faster than Oxigraph `534.0 ms`**, within `1.16×` of QLever `38.9 ms`; `B04` **`14.5 ms`** = **`15.22×` vs QLever** and **`42.96×` vs Oxigraph**; `B03` **`46.6 ms`** = **`49.7×`** vs Oxigraph; `B06` **`12.4 ms`** = **`1.09×`** vs QLever; `B08` **`1,195.3 ms`** = **`2.53×`** vs Oxigraph).
+- **BSBM Explore 10.1M (`compare-20261220-184639.md`):** **`1.1 ms`** across all `60 / 60` (`E05` `12.6 ms`, `E06` `19.4 ms`, `E08` `0.5 ms`, `E09` `DESCRIBE` `0.4 ms`).
+- **RDF 1.2 3.9M (`compare-rdf12.sh`, 40/40 exact row parity, 0 mismatches):** **`0.62 ms`** vs Oxigraph `160.1 ms` (**`258.2×` faster**; `R01` `0.60 ms` = `4,107×`, `R02` `0.55 ms` = `4,467×`, `R05` `0.48 ms` = `31,558×`, `R06` `0.47 ms` = `5,288×`, `R08` `0.38 ms` = `7,016×`).
+
+### 3. Live `O12` Spark 4.2 DataSource V2 Benchmarks on 8-RS HBase 2.6.6 & 8-TS Accumulo 2.1.6
+
+Dataset: `500,957` labeled RDF 1.2 statements (`16` pre-splits per table, labels `PUBLIC,TENANT_A,TENANT_B`, Spark `local[4]` with `tripatha.spark-1.1.16-job.jar` inside k3s):
+
+| Query (Spark SQL over `format("tripatha")`) | Table & Partitions | Rows | Live 8-RS HBase 2.6.6 | Live 8-TS Accumulo 2.1.6 |
+|---|---|---:|---:|---:|
+| Online load (`500,957` triples, 4 threads) | `spo`/`po`/`osp`/`eval` | 500,957 | 51 s (`9,770 t/s`) | 14 s (`34,862 t/s`) |
+| **Q1** Full `SELECT COUNT(*)` | `spo` (`17` split partitions) | **500,957** | **3.744 s** (`133,794 rows/s`) | **5.206 s** (`96,222 rows/s`) |
+| **Q2** `GROUP BY predicate` (`rdf:type` = `62,770`) | `spo` (`17` split partitions) | **500,957** | **3.943 s** | **5.986 s** |
+| **Q3** Predicate pushdown (`predicate = o#datePublished`) | `po` (`2` split partitions) | **13,740** | **0.933 s** | **3.025 s** |
+| **Q4** Server-side cell visibility (`auths = PUBLIC`) | `spo` (`17` split partitions) | **394,380** | **1.553 s** (`VisibilityController`) | **2.678 s** (`Authorizations`) |
+
+100% identical row counts across both distributed backends; `0` visibility leaks under `auths=PUBLIC`.
+
+### 4. Official W3C `w3c/rdf-tests` SPARQL 1.1 & SPARQL 1.2 Manifest Suite (`W3cManifestRunner`)
+
+Executed against the official upstream `w3c/rdf-tests` repository (`sparql/sparql11` + `sparql/sparql12`, 36 manifests, `761` runnable tests, `20` skipped):
+- **Total passed: `708 / 761` (`93.0%`)**, including **100.0%** across 20 manifests (`bind` `10/10`, `construct` `7/7`, `grouping` `6/6`, `project-expression` `7/7`, `property-path` `33/33`, `add` `8/8`, `basic-update` `13/13`, `clear` `4/4`, `copy` `6/6`, `delete-insert` `17/17`, `drop` `4/4`, `move` `6/6`, `update-silent` `13/13`, `sparql12/expression` `5/5`, `sparql12/rdf11` `3/3`, `sparql12/syntax` `6/6`, `sparql12/syntax-triple-terms-negative` `63/63`, `sparql12/syntax-triple-terms-positive` `95/95`, `sparql12/version` `9/9`), `98.1%` `syntax-update-1` (`53/54`), `96.9%` `syntax-query` (`94/97`), `95.7%` `aggregates` (`45/47`), `92.7%` `sparql12/eval-triple-terms` (`38/41`), and `92.3%` `sparql12/lang-basedir` (`12/13`). Remaining 53 misses stem from upstream RDF4J 6.1 parser/function nuances (`HAVING (c1) (c2)`, 0-arg `CONCAT`/`COALESCE`, non-BMP `SUBSTR`/`STRLEN`, UTC-normalized `HOURS`/`TZ`, `VALUES` inside `GRAPH`).
+
 ## Phase 8.34 O11 Dictionary-Encoding Spike (measured and rejected — keep inline full terms)
 
 **20 December 2026 · `DictionarySpike` (`tripatha.loader/src/test/java/org/tripatha/loader/bench/DictionarySpike.java`), JDK 25, Accumulo `RFile` (`gz`) + compacted RocksDB SSTs**
