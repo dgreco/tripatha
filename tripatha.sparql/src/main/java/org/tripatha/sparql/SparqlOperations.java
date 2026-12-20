@@ -39,7 +39,10 @@ import org.eclipse.rdf4j.query.Operation;
 import org.eclipse.rdf4j.query.Query;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.Update;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.SimpleDataset;
+import org.eclipse.rdf4j.query.parser.ParsedQuery;
+import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.eclipse.rdf4j.repository.RepositoryException;
 import org.eclipse.rdf4j.repository.RepositoryResult;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -365,6 +368,32 @@ final class SparqlOperations {
             }
         } finally {
             shaclRepo.shutDown();
+        }
+    }
+
+    /** Returns the number of queries currently executing (for {@code /health}). */
+    int activeQueries() {
+        return activeQueries.get();
+    }
+
+    /**
+     * Plans {@code text} through Tripatha's optimizer pipeline and precompiler without executing
+     * any statement scans, returning the annotated query plan.
+     */
+    String explain(final String text, final SparqlRequest request) {
+        final ParsedQuery parsed = QueryParserUtil.parseQuery(QueryLanguage.SPARQL, text, null);
+        SimpleDataset dataset = null;
+        if (!request.defaultGraphs().isEmpty() || !request.namedGraphs().isEmpty()) {
+            dataset = new SimpleDataset();
+            request.defaultGraphs().forEach(dataset::addDefaultGraph);
+            request.namedGraphs().forEach(dataset::addNamedGraph);
+        }
+        try (SailRepositoryConnection conn = repository.getConnection()) {
+            configureConnection(conn, request, false);
+            if (!(conn.getSailConnection() instanceof RdfCloudTripleStoreConnection<?> tripatha)) {
+                throw new IllegalStateException("Not a Tripatha repository");
+            }
+            return tripatha.explain(parsed.getTupleExpr(), dataset, EmptyBindingSet.getInstance(), true);
         }
     }
 

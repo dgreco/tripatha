@@ -35,6 +35,7 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.tripatha.store.trace.StoreTrace;
 import org.tripatha.store.trace.Trace;
 
@@ -71,13 +72,18 @@ final class EntityPrefetchStep implements QueryEvaluationStep {
 
     private final QueryEvaluationStep driver;
     private final List<StatementPattern> patterns;
+    private final BatchedJoinStep.LookupExtractor[] extractors;
     private final StoreTripleSource<?> source;
     private final JoinWindow sizes;
 
     EntityPrefetchStep(final QueryEvaluationStep driver, final List<StatementPattern> patterns,
-            final StoreTripleSource<?> source, final JoinWindow sizes) {
+            final StoreTripleSource<?> source, final JoinWindow sizes, final QueryEvaluationContext context) {
         this.driver = driver;
         this.patterns = patterns;
+        this.extractors = new BatchedJoinStep.LookupExtractor[patterns.size()];
+        for (int i = 0; i < patterns.size(); i++) {
+            this.extractors[i] = new BatchedJoinStep.LookupExtractor(patterns.get(i), context);
+        }
         this.source = source;
         this.sizes = sizes;
     }
@@ -156,8 +162,8 @@ final class EntityPrefetchStep implements QueryEvaluationStep {
                     if (closed) {
                         return new Fetched(null, false);
                     }
-                    final Set<LookupKey> keys = new LinkedHashSet<>();
-                    final Set<LookupKey> counted = new LinkedHashSet<>();
+                    final Set<LookupKey> keys = LinkedHashSet.newLinkedHashSet(next.size() * patterns.size());
+                    final Set<LookupKey> counted = LinkedHashSet.newLinkedHashSet(next.size());
                     keysFor(next, keys, counted);
                     if (keys.size() + counted.size() < 2) {
                         return new Fetched(null, false);
@@ -205,8 +211,8 @@ final class EntityPrefetchStep implements QueryEvaluationStep {
             int n = pending.size();
             while (!closed) {
                 final List<BindingSet> head = head(n);
-                final Set<LookupKey> keys = new LinkedHashSet<>();
-                final Set<LookupKey> counted = new LinkedHashSet<>();
+                final Set<LookupKey> keys = LinkedHashSet.newLinkedHashSet(n * patterns.size());
+                final Set<LookupKey> counted = LinkedHashSet.newLinkedHashSet(n);
                 keysFor(head, keys, counted);
                 // A single lookup is cheapest done on its own, when it is made.
                 final StoreTripleSource<?>.Prefetch fetched = keys.size() + counted.size() < 2 ? null
@@ -248,15 +254,9 @@ final class EntityPrefetchStep implements QueryEvaluationStep {
          * counted instead into {@code counted} ({@link CountedPattern}, ARCH.md 20.2.7, O26).
          */
         private void keysFor(final List<BindingSet> head, final Set<LookupKey> keys, final Set<LookupKey> counted) {
-            final Set<LookupKey> all = new LinkedHashSet<>();
             for (final BindingSet row : head) {
-                for (final StatementPattern sp : patterns) {
-                    BatchedJoinStep.addKey(sp, row, all, counted);
-                }
-            }
-            for (final LookupKey key : all) {
-                if (key.subject() != null || key.object() != null) {
-                    keys.add(key);
+                for (final BatchedJoinStep.LookupExtractor extractor : extractors) {
+                    extractor.addKey(row, keys, counted, true);
                 }
             }
         }
