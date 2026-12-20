@@ -25,6 +25,7 @@ import java.util.Map;
 
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.junit.jupiter.api.Test;
+import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.util.LinkedMultiValueMap;
 
@@ -49,18 +50,19 @@ class SparqlRequestTest {
     @Test
     void badOptionsNeverAcquireAConnection() {
         final var repository = mock(SailRepository.class);
-        final var controller = new SparqlController(new SparqlOperations(repository, properties), properties,
-                mock(TraceHub.class), new MetricsCollector(properties));
+        final var ops = new SparqlOperations(repository, properties);
+        final var controller = new SparqlController(ops, properties,
+                mock(TraceHub.class), new MetricsCollector(properties), new ServiceDescriptionController(ops, properties));
         final var params = new LinkedMultiValueMap<String, String>();
         params.add("query", "ASK {}");
         for (final var pair : Map.of("timeout", "0", "default-graph-uri", "relative", "auths", "C", "visibility", "A").entrySet()) {
             params.add(pair.getKey(), pair.getValue());
-            assertThrows(SparqlRequestException.class, () -> controller.get(params, null, new MockHttpServletResponse()));
+            assertThrows(SparqlRequestException.class, () -> controller.get(new MockHttpServletRequest(), params, null, new MockHttpServletResponse()));
             params.remove(pair.getKey());
         }
         params.add("timeout", "1");
         params.add("timeout", "2");
-        assertThrows(SparqlRequestException.class, () -> controller.get(params, null, new MockHttpServletResponse()));
+        assertThrows(SparqlRequestException.class, () -> controller.get(new MockHttpServletRequest(), params, null, new MockHttpServletResponse()));
         verifyNoInteractions(repository);
     }
 }
