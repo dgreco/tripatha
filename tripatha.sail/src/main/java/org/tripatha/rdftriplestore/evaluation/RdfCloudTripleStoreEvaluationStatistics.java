@@ -272,6 +272,18 @@ public class RdfCloudTripleStoreEvaluationStatistics<C extends RdfCloudTripleSto
         return total != null && total > 1 && total <= cap;
     }
 
+    /** Cached whole-predicate count from {@link #prefetch} (zero I/O), or {@code -1} when absent (O55c). */
+    public long cachedPredicateCount(final IRI predicate) {
+        final Double count = counters.get(new CounterRead(CARDINALITY_OF.PREDICATE, List.of(predicate), null));
+        return count != null && count >= 0 ? count.longValue() : -1L;
+    }
+
+    /** Cached {@code (predicate, object)} count from {@link #prefetch} (zero I/O), or {@code -1} when absent (O55b). */
+    public long cachedPredicateObjectCount(final IRI predicate, final Value object) {
+        final Double count = counters.get(new CounterRead(CARDINALITY_OF.PREDICATEOBJECT, List.of(predicate, object), null));
+        return count != null && count >= 0 ? count.longValue() : -1L;
+    }
+
     /** A counter's value, -1 when it has none: read once per query. */
     double cardinality(final CounterRead read) {
         final Double known = counters.get(read);
@@ -304,8 +316,8 @@ public class RdfCloudTripleStoreEvaluationStatistics<C extends RdfCloudTripleSto
             final double result;
             if (sp instanceof ValueRangePattern ranged) {
                 result = ranged.estimate(plain);
-            } else if (sp instanceof IndexedStatementPattern) {
-                result = Math.max(1, plain * IndexedStatementPattern.SELECTIVITY);
+            } else if (sp instanceof IndexedStatementPattern indexed) {
+                result = indexed.estimate(plain);
             } else if (TripleTermRangeSource.prefixFor(sp) != null) {
                 // Narrowed to one constant subject (and optionally predicate) inside the triple term;
                 // never shrink below 10 so tiny predicates (e.g. 2 rows) still drive over small stores.

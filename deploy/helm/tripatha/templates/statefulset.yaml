@@ -56,6 +56,28 @@ spec:
             {{- if .Values.tripatha.sparql.existingApiKeysConfigSecret }}
             - "--spring.config.additional-location=optional:file:/etc/tripatha/apikeys/{{ .Values.tripatha.sparql.apiKeysConfigSecretKey }}"
             {{- end }}
+            {{- if .Values.tripatha.sparql.jwt.enabled }}
+            - "--tripatha.sparql.jwt.enabled=true"
+            - "--tripatha.sparql.jwt.jwks-uri={{ .Values.tripatha.sparql.jwt.jwksUri }}"
+            {{- if .Values.tripatha.sparql.jwt.issuer }}
+            - "--tripatha.sparql.jwt.issuer={{ .Values.tripatha.sparql.jwt.issuer }}"
+            {{- end }}
+            {{- if .Values.tripatha.sparql.jwt.audience }}
+            - "--tripatha.sparql.jwt.audience={{ .Values.tripatha.sparql.jwt.audience }}"
+            {{- end }}
+            - "--tripatha.sparql.jwt.principal-claim={{ .Values.tripatha.sparql.jwt.principalClaim }}"
+            - "--tripatha.sparql.jwt.authorizations-claim={{ .Values.tripatha.sparql.jwt.authorizationsClaim }}"
+            - "--tripatha.sparql.jwt.default-visibility-claim={{ .Values.tripatha.sparql.jwt.defaultVisibilityClaim }}"
+            - "--tripatha.sparql.jwt.roles-claim={{ .Values.tripatha.sparql.jwt.rolesClaim }}"
+            {{- if .Values.tripatha.sparql.jwt.readOnlyRoles }}
+            - "--tripatha.sparql.jwt.read-only-roles={{ join "," .Values.tripatha.sparql.jwt.readOnlyRoles }}"
+            {{- end }}
+            {{- if .Values.tripatha.sparql.jwt.adminRoles }}
+            - "--tripatha.sparql.jwt.admin-roles={{ join "," .Values.tripatha.sparql.jwt.adminRoles }}"
+            {{- end }}
+            - "--tripatha.sparql.jwt.default-read-only={{ .Values.tripatha.sparql.jwt.defaultReadOnly }}"
+            - "--tripatha.sparql.jwt.jwks-cache-ttl={{ .Values.tripatha.sparql.jwt.jwksCacheTtl }}"
+            {{- end }}
             {{- if .Values.tripatha.sparql.federationAllowedHosts }}
             - "--tripatha.sparql.federation-allowed-hosts={{ join "," .Values.tripatha.sparql.federationAllowedHosts }}"
             {{- end }}

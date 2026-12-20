@@ -70,14 +70,28 @@ Then open:
 
 ```bash
 docker run --rm -p 8080:8080 -v tripatha-data:/data/tripatha \
-  ghcr.io/dgreco/tripatha:1.1.15 \
+  ghcr.io/dgreco/tripatha:1.1.16 \
   -Xms2g -Xmx2g \
   --tripatha.backend=rocksdb \
   --tripatha.rocksdb.path=/data/tripatha \
   --tripatha.entity-index=true
 ```
 
-### 1.3 Deploy on Kubernetes with Helm
+### 1.3 Install with Homebrew (macOS / Linux) & Language Quickstarts
+
+A ready-to-tap Homebrew formula ships at [`deploy/homebrew/tripatha.rb`](../deploy/homebrew/tripatha.rb):
+
+```bash
+brew install --formula ./deploy/homebrew/tripatha.rb
+tripatha -Xms1g -Xmx1g --tripatha.rocksdb.path=./store
+```
+
+Runnable client examples with zero runtime dependencies are under [`examples/`](../examples/):
+- **Python 3 + RDF 1.2 GraphRAG provenance:** [`examples/python/tripatha_quickstart.py`](../examples/python/tripatha_quickstart.py) and [`examples/python/graphrag_provenance.py`](../examples/python/graphrag_provenance.py)
+- **TypeScript (Node 22+ native `fetch`):** [`examples/typescript/quickstart.ts`](../examples/typescript/quickstart.ts)
+- **Embedded Java 25 Sail + RocksDB:** [`examples/embedded-rocksdb/`](../examples/embedded-rocksdb/)
+
+### 1.4 Deploy on Kubernetes with Helm
 
 ```bash
 helm install tripatha ./deploy/helm/tripatha \
@@ -297,6 +311,42 @@ helm upgrade --install tripatha ./deploy/helm/tripatha \
 
 The StatefulSet mounts `tripatha-apikeys` read-only at `/etc/tripatha/apikeys/application.yaml` and passes `--spring.config.additional-location=optional:file:/etc/tripatha/apikeys/application.yaml`.
 
+### 4.7 Enterprise OIDC / JWT Bearer Authentication (`tripatha.sparql.jwt.*`)
+
+For SSO / IdP integration (Keycloak, Auth0, Okta, Microsoft Entra ID, Dex), Tripatha verifies **RS256/RS384/RS512** and **ES256/ES384/ES512** JWTs using pure JDK cryptography (zero extra dependencies, 100% GraalVM Native Image compatible) against a cached HTTP/HTTPS or `file://` JWKS endpoint with automatic key-rotation refetch on unknown `kid`.
+
+JWT authentication **coexists seamlessly** with `tripatha.sparql.api-keys.*`: three-segment `Authorization: Bearer <header.payload.sig>` tokens route through `JwtAuthenticator`, while static secrets continue matching `api-keys.*` in constant time.
+
+| Property | Default | Description |
+|---|---|---|
+| `tripatha.sparql.jwt.enabled` | `false` | Enable OIDC/JWT Bearer token verification. |
+| `tripatha.sparql.jwt.jwks-uri` | `""` | HTTP/HTTPS or `file://` JWKS endpoint URL (required when enabled). |
+| `tripatha.sparql.jwt.issuer` | `""` | Expected `iss` claim (exact match; empty skips check). |
+| `tripatha.sparql.jwt.audience` | `""` | Expected `aud` claim (matches string or array element; empty skips check). |
+| `tripatha.sparql.jwt.principal-claim` | `sub` | Claim recorded in `AuditLogger` as `"jwt:<sub>"`. |
+| `tripatha.sparql.jwt.authorizations-claim` | `tripatha_auths` | Claim holding visibility labels (JSON string array or comma/space-separated string). **Always clamped to the intersection with `tripatha.sparql.authorizations`** so an IdP claim can never escalate privileges. |
+| `tripatha.sparql.jwt.default-visibility-claim` | `tripatha_visibility` | Optional claim stamping a visibility expression onto writes (validated with `VisibilityExpression.parse`). |
+| `tripatha.sparql.jwt.roles-claim` | `roles` | Claim holding caller roles (JSON array or comma/space-separated string). |
+| `tripatha.sparql.jwt.read-only-roles` | `[]` | Roles forced into read-only mode (HTTP 403 on mutations). |
+| `tripatha.sparql.jwt.admin-roles` | `[tripatha-admin]` | Roles permitted to call `/admin/**` (`/admin/backup`, `/admin/compact`). |
+| `tripatha.sparql.jwt.default-read-only` | `false` | When `true`, non-admin JWT callers are read-only by default. |
+| `tripatha.sparql.jwt.jwks-cache-ttl` | `10m` | JWKS cache TTL; unknown `kid` triggers a rate-limited immediate refresh. |
+| `tripatha.sparql.jwt.clock-skew` | `30s` | Allowed clock skew for `exp` / `nbf` validation. |
+
+Helm deployment example:
+
+```bash
+helm upgrade --install tripatha ./deploy/helm/tripatha \
+  --set 'tripatha.sparql.authorizations=PUBLIC\,TENANT_A\,TENANT_B' \
+  --set tripatha.sparql.jwt.enabled=true \
+  --set tripatha.sparql.jwt.issuer=https://idp.example.com/realms/tripatha \
+  --set tripatha.sparql.jwt.jwksUri=https://idp.example.com/realms/tripatha/protocol/openid-connect/certs \
+  --set tripatha.sparql.jwt.audience=tripatha-sparql \
+  --set 'tripatha.sparql.jwt.readOnlyRoles={viewer}' \
+  --set 'tripatha.sparql.jwt.adminRoles={ops-admin}' \
+  --set tripatha.sparql.auditLog=true
+```
+
 ---
 
 ## 5. Full-Text Search, GeoSPARQL, Inference & RDF 1.2
@@ -398,6 +448,31 @@ Pass `?wait=false` to trigger asynchronous compaction and return immediately.
 - **Single-host offline bulk build (`tripatha.loader/run.sh build`)**: Sorts statements into native RocksDB SST files, Accumulo RFiles, or HBase HFiles and imports them directly without write amplification. See [tripatha.loader/README.md](../tripatha.loader/README.md).
 - **Distributed Spark 4.2 bulk build (`tripatha.spark`)**: Generates and imports Accumulo RFiles or HBase HFiles across a Spark cluster (tested to 1B triples on Accumulo and 100M labeled triples on HBase). See [tripatha.spark/README.md](../tripatha.spark/README.md).
 - **Resumable index rebuild (`tripatha.loader/run.sh rebuild`)**: Adds full-text, GeoSPARQL, or entity indexes to an existing store offline or while serving reads, with delete-log replay (`RebuildLog`) on finish.
+
+### 8.1 Distributed Spark SQL Analytics (`format("tripatha")`, O12)
+
+`tripatha.spark-<version>-job.jar` also registers a read-only **Spark 4.2 DataSource V2** provider (`shortName = "tripatha"`) that reads HBase, Accumulo, or RocksDB tables directly in parallel across region/tablet split boundaries with predicate pushdown (`subject`, `predicate`, `object`+`datatype`, `graph`), column projection pruning, and native cell-level visibility enforcement:
+
+```python
+df = (spark.read.format("tripatha")
+      .option("backend", "hbase")                         # or "accumulo" / "rocksdb"
+      .option("tablePrefix", "tripatha_")
+      .option("auths", "PUBLIC,TENANT_A")                 # enforced natively by HBase/Accumulo/RocksDB
+      .option("hbase.site", "/etc/hbase/hbase-site.xml")
+      .option("hbase.user", "tripatha")
+      .load())
+
+df.createOrReplaceTempView("triples")
+spark.sql("""
+  SELECT predicate, COUNT(*) AS cnt
+  FROM triples
+  GROUP BY predicate
+  ORDER BY cnt DESC
+  LIMIT 10
+""").show()
+```
+
+Fixed schema: `(subject STRING, predicate STRING, object STRING, datatype STRING, language STRING, graph STRING, visibility STRING)`. Pushing `WHERE predicate = '...'` automatically switches from `spo` to `po` and prunes non-overlapping regions/tablets.
 
 ---
 

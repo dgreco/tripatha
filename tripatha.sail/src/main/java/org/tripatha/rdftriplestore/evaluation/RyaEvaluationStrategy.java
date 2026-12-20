@@ -472,11 +472,22 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
                     && node.getContextVar() == null
                     && node.getScope() == StatementPattern.Scope.DEFAULT_CONTEXTS
                     && dataset == null
-                    && !isTrackResultSize() && !isTrackTime()) {
+                    && !isTrackResultSize() && !isTrackTime()
+                    && !hasNamedConstant(node)) {
                 return new StoreStatementPatternStep(node, source, context);
             }
         }
         return super.prepare(node, context);
+    }
+
+    private static boolean hasNamedConstant(final StatementPattern sp) {
+        return isNamedConstant(sp.getSubjectVar())
+                || isNamedConstant(sp.getPredicateVar())
+                || isNamedConstant(sp.getObjectVar());
+    }
+
+    private static boolean isNamedConstant(final Var v) {
+        return v != null && v.hasValue() && !v.isAnonymous();
     }
 
     /**
@@ -487,7 +498,8 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
      */
     @Override
     public QueryEvaluationStep precompile(final TupleExpr expr) {
-        if (expr instanceof org.eclipse.rdf4j.query.algebra.QueryRoot root) {
+        if (expr instanceof org.eclipse.rdf4j.query.algebra.QueryRoot root
+                && !(root.getArg() instanceof org.eclipse.rdf4j.query.algebra.DescribeOperator)) {
             final java.util.List<StatementPattern> patterns = new java.util.ArrayList<>();
             final java.util.List<Double> cards = new java.util.ArrayList<>();
             root.visit(new org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor<RuntimeException>() {
