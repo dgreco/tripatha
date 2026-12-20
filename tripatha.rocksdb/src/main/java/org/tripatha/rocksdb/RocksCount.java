@@ -51,29 +51,55 @@ final class RocksCount {
         final boolean timed = !counters && (spec.minTimestamp() != null || spec.maxTimestamp() != null);
         final boolean everyKey = families.isEmpty() && !labels && !timed;
         final Map<ByteBuffer, Boolean> visible = new HashMap<>();
+        final byte[][] lowers = new byte[counts.length][];
+        final byte[][] uppers = new byte[counts.length][];
+        final Integer[] order = new Integer[counts.length];
+        for (int i = 0; i < counts.length; i++) {
+            lowers[i] = RocksCodec.lowerBound(ranges.get(i));
+            uppers[i] = RocksCodec.upperBound(ranges.get(i));
+            order[i] = i;
+        }
+        // Visit ranges in sorted key order for SST/block-cache locality while preserving output order (O48a).
+        if (order.length > 1) {
+            Arrays.sort(order, (a, b) -> Arrays.compareUnsigned(lowers[a], lowers[b]));
+        }
         database.retain();
         final Snapshot snapshot = database.db().getSnapshot();
         try (ReadOptions options = new ReadOptions().setSnapshot(snapshot);
                 RocksIterator it = database.db().newIterator(database.family(table), options)) {
-            for (int i = 0; i < counts.length; i++) {
-                final byte[] lower = RocksCodec.lowerBound(ranges.get(i));
-                final byte[] upper = RocksCodec.upperBound(ranges.get(i));
-                if (lower.length == 0) {
-                    it.seekToFirst();
-                } else {
-                    it.seek(lower);
+            byte[] prevUpper = null;
+            byte[] currentKey = null;
+            for (int k = 0; k < order.length; k++) {
+                final int idx = order[k];
+                final byte[] lower = lowers[idx];
+                final byte[] upper = uppers[idx];
+                final boolean nonOverlapping = k > 0 && prevUpper != null && Arrays.compareUnsigned(prevUpper, lower) <= 0;
+                if (nonOverlapping && !it.isValid()) {
+                    // Past end of column family: remaining sorted ranges have count 0.
+                    break;
+                }
+                if (!nonOverlapping || currentKey == null || Arrays.compareUnsigned(currentKey, lower) < 0) {
+                    currentKey = null;
+                    if (lower.length == 0) {
+                        it.seekToFirst();
+                    } else {
+                        it.seek(lower);
+                    }
                 }
                 long n = 0;
                 for (; it.isValid(); it.next()) {
-                    final byte[] key = it.key();
+                    final byte[] key = currentKey != null ? currentKey : it.key();
+                    currentKey = null;
                     if (upper != null && Arrays.compareUnsigned(key, upper) >= 0) {
+                        currentKey = key;
                         break;
                     }
                     if (everyKey || shown(key, it, families, labels, timed, spec, visible)) {
                         n++;
                     }
                 }
-                counts[i] = n;
+                counts[idx] = n;
+                prevUpper = upper;
             }
         } finally {
             database.db().releaseSnapshot(snapshot);

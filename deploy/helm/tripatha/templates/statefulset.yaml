@@ -1,0 +1,117 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "tripatha.fullname" . }}
+  labels:
+    {{- include "tripatha.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "tripatha.fullname" . }}
+  replicas: {{ if eq .Values.backend "rocksdb" }}1{{ else }}{{ .Values.replicaCount }}{{ end }}
+  selector:
+    matchLabels:
+      {{- include "tripatha.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "tripatha.selectorLabels" . | nindent 8 }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      containers:
+        - name: tripatha
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - "-Xms{{ .Values.heap }}"
+            - "-Xmx{{ .Values.heap }}"
+            - "--server.port=8080"
+            - "--tripatha.backend={{ .Values.backend }}"
+            - "--tripatha.table-prefix={{ .Values.tripatha.tablePrefix }}"
+            - "--tripatha.inference={{ .Values.tripatha.inference }}"
+            - "--tripatha.stats={{ .Values.tripatha.stats }}"
+            - "--tripatha.entity-index={{ .Values.tripatha.entityIndex }}"
+            - "--tripatha.text-index={{ .Values.tripatha.textIndex }}"
+            - "--tripatha.geo-index={{ .Values.tripatha.geoIndex }}"
+            - "--tripatha.sparql.allow-request-visibility={{ .Values.tripatha.sparql.allowRequestVisibility }}"
+            - "--tripatha.sparql.query-timeout={{ .Values.tripatha.sparql.queryTimeout }}"
+            - "--tripatha.sparql.max-query-timeout={{ .Values.tripatha.sparql.maxQueryTimeout }}"
+            {{- if .Values.tripatha.sparql.authorizations }}
+            - "--tripatha.sparql.authorizations={{ .Values.tripatha.sparql.authorizations }}"
+            {{- end }}
+            {{- if eq .Values.backend "rocksdb" }}
+            - "--tripatha.rocksdb.path={{ .Values.rocksdb.path }}"
+            {{- else if eq .Values.backend "accumulo" }}
+            - "--tripatha.accumulo.instance={{ .Values.accumulo.instance }}"
+            - "--tripatha.accumulo.zookeepers={{ .Values.accumulo.zookeepers }}"
+            - "--tripatha.accumulo.user={{ .Values.accumulo.user }}"
+            {{- else if eq .Values.backend "hbase" }}
+            - "--tripatha.hbase.zookeepers={{ .Values.hbase.zookeepers }}"
+            - "--tripatha.hbase.znode-parent={{ .Values.hbase.znodeParent }}"
+            {{- end }}
+            {{- range .Values.tripatha.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          {{- if and (eq .Values.backend "accumulo") .Values.accumulo.existingSecret }}
+          env:
+            - name: TRIPATHA_ACCUMULO_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.accumulo.existingSecret }}
+                  key: {{ .Values.accumulo.passwordKey }}
+          {{- end }}
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /sparql?query=ASK%20%7B%7D
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /sparql?query=ASK%20%7B%7D
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 20
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          {{- if eq .Values.backend "rocksdb" }}
+          volumeMounts:
+            - name: data
+              mountPath: {{ .Values.rocksdb.path }}
+          {{- end }}
+      {{- if and (eq .Values.backend "rocksdb") (not .Values.persistence.enabled) }}
+      volumes:
+        - name: data
+          emptyDir: {}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  {{- if and (eq .Values.backend "rocksdb") .Values.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes:
+          {{- toYaml .Values.persistence.accessModes | nindent 10 }}
+        {{- if .Values.persistence.storageClass }}
+        storageClassName: {{ .Values.persistence.storageClass | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size }}
+  {{- end }}

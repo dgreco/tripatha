@@ -30,15 +30,19 @@ import org.eclipse.rdf4j.query.Query;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.Update;
 import org.eclipse.rdf4j.query.impl.SimpleDataset;
+import org.eclipse.rdf4j.repository.RepositoryResult;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.rio.RDFFormat;
+import org.eclipse.rdf4j.rio.RDFHandler;
 import org.eclipse.rdf4j.rio.RDFParseException;
 import org.eclipse.rdf4j.rio.RDFParser;
 import org.eclipse.rdf4j.rio.Rio;
 import org.eclipse.rdf4j.rio.helpers.AbstractRDFHandler;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+
+import jakarta.servlet.http.HttpServletResponse;
 import org.tripatha.api.RdfCloudTripleStoreConfiguration;
 import org.tripatha.api.domain.RyaStatement;
 import org.tripatha.api.domain.StatementMetadata;
@@ -147,6 +151,17 @@ final class SparqlOperations {
      */
     long ingest(final InputStream input, final RDFFormat format, final String baseUri,
             final IRI defaultGraph, final String visibility) throws IOException {
+        return ingest(input, format, baseUri, defaultGraph, false, visibility);
+    }
+
+    /**
+     * Streams RDF statements directly from {@code input} into {@link RyaDAO#add(java.util.Iterator)}.
+     *
+     * @param forceGraph when {@code true} (W3C Graph Store Protocol), every statement is stored in
+     *        {@code targetGraph} (or default graph if {@code null}), ignoring any embedded quad context.
+     */
+    long ingest(final InputStream input, final RDFFormat format, final String baseUri,
+            final IRI targetGraph, final boolean forceGraph, final String visibility) throws IOException {
         if (!(repository.getSail() instanceof RdfCloudTripleStore<?> sail)) {
             throw new IllegalStateException("Not a Tripatha repository");
         }
@@ -159,7 +174,7 @@ final class SparqlOperations {
         parser.setRDFHandler(new AbstractRDFHandler() {
             @Override
             public void handleStatement(final Statement st) {
-                final Resource ctx = st.getContext() != null ? st.getContext() : defaultGraph;
+                final Resource ctx = forceGraph ? targetGraph : (st.getContext() != null ? st.getContext() : targetGraph);
                 batch.add(new RyaStatement(
                         RdfToRyaConversions.convertResource(st.getSubject()),
                         RdfToRyaConversions.convertIRI(st.getPredicate()),
@@ -188,6 +203,75 @@ final class SparqlOperations {
         } catch (final RDFParseException e) {
             throw new SparqlRequestException(HttpStatus.BAD_REQUEST, "Malformed " + format.getName() + ": " + e.getMessage());
         }
+    }
+
+    /**
+     * Streams all visible statements of {@code graph} ({@code null} for the default graph) to the
+     * HTTP response in the negotiated {@code selected} RDF format.
+     *
+     * @return {@code false} if a named graph has no visible statements (caller sends 404); always
+     *         {@code true} for the default graph.
+     */
+    boolean exportGraph(final IRI graph, final SparqlRequest request,
+            final ContentNegotiation.Representation<RDFFormat> selected, final HttpServletResponse response)
+            throws IOException {
+        final Resource[] contexts = graph == null ? new Resource[] { null } : new Resource[] { graph };
+        try (SailRepositoryConnection conn = repository.getConnection()) {
+            configureConnection(conn, request, false);
+            try (RepositoryResult<Statement> stmts = conn.getStatements(null, null, null, false, contexts)) {
+                if (graph != null && !stmts.hasNext()) {
+                    return false;
+                }
+                response.setContentType(selected.type().toString());
+                final RDFHandler writer = BlankNodeOutput.wrap(Rio.createWriter(selected.format(), response.getOutputStream()));
+                writer.startRDF();
+                while (stmts.hasNext()) {
+                    writer.handleStatement(stmts.next());
+                }
+                writer.endRDF();
+                response.flushBuffer();
+                return true;
+            }
+        }
+    }
+
+    /** @return whether a graph ({@code null} for default graph) exists / has visible statements. */
+    boolean graphExists(final IRI graph, final SparqlRequest request) {
+        if (graph == null) {
+            return true;
+        }
+        try (SailRepositoryConnection conn = repository.getConnection()) {
+            configureConnection(conn, request, false);
+            return conn.hasStatement(null, null, null, false, graph);
+        }
+    }
+
+    /**
+     * Clears {@code graph} ({@code null} for the default graph) under the request's authorizations.
+     *
+     * @return {@code false} if a named graph had no visible statements (404 per W3C GSP §5.4).
+     */
+    boolean dropGraph(final IRI graph, final SparqlRequest request) {
+        final Resource[] contexts = graph == null ? new Resource[] { null } : new Resource[] { graph };
+        try (SailRepositoryConnection conn = repository.getConnection()) {
+            configureConnection(conn, request, true);
+            if (graph != null && !conn.hasStatement(null, null, null, false, graph)) {
+                return false;
+            }
+            conn.clear(contexts);
+            return true;
+        }
+    }
+
+    /** Replaces {@code graph} ({@code null} for default graph) with statements streamed from {@code input}. */
+    long replaceGraph(final IRI graph, final InputStream input, final RDFFormat format, final String baseUri,
+            final String visibility, final SparqlRequest request) throws IOException {
+        final Resource[] contexts = graph == null ? new Resource[] { null } : new Resource[] { graph };
+        try (SailRepositoryConnection conn = repository.getConnection()) {
+            configureConnection(conn, request, true);
+            conn.clear(contexts);
+        }
+        return ingest(input, format, baseUri, graph, true, visibility);
     }
 
     private static RdfCloudTripleStoreConfiguration configureConnection(final SailRepositoryConnection conn,

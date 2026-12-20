@@ -1,0 +1,12 @@
+Tripatha has been deployed ({{ .Values.backend }} backend).
+
+To access the SPARQL endpoint and YASGUI query UI locally:
+
+  kubectl port-forward svc/{{ include "tripatha.fullname" . }} 8080:{{ .Values.service.port }}
+
+Endpoints:
+  - Query UI:            http://localhost:8080/
+  - SPARQL 1.1/1.2:      http://localhost:8080/sparql
+  - Streaming Ingest:    POST http://localhost:8080/sparql/data
+  - Graph Store (GSP):   http://localhost:8080/sparql/graph-store?default
+  - Prometheus Metrics:  http://localhost:8080/metrics

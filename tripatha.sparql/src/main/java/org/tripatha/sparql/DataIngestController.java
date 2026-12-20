@@ -47,7 +47,7 @@ import jakarta.servlet.http.HttpServletRequest;
  */
 @RestController
 public class DataIngestController {
-    private static final String DEFAULT_BASE_URI = "http://tripatha.org/ingest/";
+    static final String DEFAULT_BASE_URI = "http://tripatha.org/ingest/";
     private static final Map<String, RDFFormat> FORMATS = Map.of(
             "application/n-triples", RDFFormat.NTRIPLES,
             "application/n-quads", RDFFormat.NQUADS,
@@ -55,7 +55,7 @@ public class DataIngestController {
             "application/trig", RDFFormat.TRIG,
             "application/rdf+xml", RDFFormat.RDFXML,
             "application/ld+json", RDFFormat.JSONLD);
-    private static final String ACCEPTED = String.join(", ",
+    static final String ACCEPTED = String.join(", ",
             List.of("application/n-triples", "application/n-quads", "text/turtle",
                     "application/trig", "application/rdf+xml", "application/ld+json"));
 
@@ -113,7 +113,7 @@ public class DataIngestController {
         }
     }
 
-    private static RDFFormat resolveFormat(final String contentType) {
+    static RDFFormat resolveFormat(final String contentType) {
         if (contentType == null || contentType.isBlank()) {
             return null;
         }
@@ -122,7 +122,18 @@ public class DataIngestController {
         return FORMATS.get(mime);
     }
 
-    private static IRI parseGraph(final String graph) {
+    static boolean isGzip(final String contentEncoding) {
+        if (contentEncoding == null || contentEncoding.isBlank() || "identity".equalsIgnoreCase(contentEncoding.trim())) {
+            return false;
+        }
+        if ("gzip".equalsIgnoreCase(contentEncoding.trim())) {
+            return true;
+        }
+        throw new SparqlRequestException(HttpStatus.UNSUPPORTED_MEDIA_TYPE,
+                "Unsupported Content-Encoding: " + contentEncoding + " (supported: gzip)");
+    }
+
+    static IRI parseGraph(final String graph) {
         if (graph == null) {
             return null;
         }
@@ -136,7 +147,7 @@ public class DataIngestController {
         }
     }
 
-    private String parseVisibility(final String visibility) {
+    static String parseVisibility(final String visibility, final RyaProperties.Sparql settings) {
         if (visibility == null) {
             return null;
         }
@@ -156,7 +167,11 @@ public class DataIngestController {
         return trimmed;
     }
 
-    private static String parseBase(final String base) {
+    private String parseVisibility(final String visibility) {
+        return parseVisibility(visibility, settings);
+    }
+
+    static String parseBase(final String base) {
         if (base == null) {
             return DEFAULT_BASE_URI;
         }
