@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.ArrayList;
 
 
+import org.slf4j.LoggerFactory;
 import org.tripatha.store.RyaStoreDAO;
 import org.tripatha.store.StoreRdfConfiguration;
 import org.tripatha.store.index.IndexCatalog;
@@ -124,6 +125,12 @@ public class RyaQueryOptimizerPipeline implements QueryOptimizerPipeline {
             try (StoreTrace.Reason why = StoreTrace.reason(
                     () -> "text index: posting count for \"" + word + "\" for join ordering")) {
                 return TextCounts.count(dao.getStore(), countsTable, word, predicate, auths);
+            } catch (final RuntimeException e) {
+                // A planning hint must not fail the query: an account that may not read the counts
+                // (an Accumulo grant per table) plans as without them.
+                LoggerFactory.getLogger(RyaQueryOptimizerPipeline.class)
+                        .debug("Could not read text counts for \"{}\" during planning", word, e);
+                return -1L;
             }
         };
     }
