@@ -210,7 +210,8 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
         StoreTrace.planningNote("filter", () -> "RyaBatchedExists (" + (negated ? "NOT EXISTS" : "EXISTS")
                 + ") for " + PlannerTrace.pattern(driver) + ", window " + window.first() + " to " + window.maximum()
                 + ", up to " + source.getConf().getJoinLookupThreads() + " lookup threads");
-        return new BatchedExistsFilterStep(arg, condition, driver, source, window);
+        final boolean singlePattern = exists.getSubQuery() == driver;
+        return new BatchedExistsFilterStep(arg, condition, driver, source, window, singlePattern, negated, context);
     }
 
     private StatementPattern batchableExistsDriver(final Exists exists, final TupleExpr outer) {
@@ -313,6 +314,10 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
             final QueryEvaluationStep right = precompile(link.getRightArg(), context);
             if (link instanceof LeftJoin leftJoin) {
                 step = leftJoin(leftJoin, left, right, context);
+            } else if (right instanceof StoreStatementPatternStep directRight) {
+                // Direct prefetched nested loop avoiding per-row JoinIterator/SingletonBindingIteration (O54c).
+                step = directRight.joinOver(left);
+                link.setAlgorithm("RyaEntityPrefetch");
             } else {
                 // Not super.prepare(Join): RDF4J may pick a join there that doesn't look up per row.
                 step = bindings -> JoinIterator.getInstance(left, right, bindings);
@@ -510,6 +515,9 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
     /** Adds the node types RDF4J's dispatch doesn't know: a {@link SubjectMergeJoin} and a {@link SubjectMergeCount}. */
     @Override
     public QueryEvaluationStep precompile(final TupleExpr expr, final QueryEvaluationContext context) {
+        if (expr instanceof EagerPartialGroupStep.KeyBatchPlaceholder driver) {
+            return driver.step();
+        }
         if (expr instanceof SubjectMergeJoin merge) {
             return prepare(merge, context);
         }
@@ -575,11 +583,18 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
         return super.prepare(node, context);
     }
 
-    /** Primitive single-key {@code GROUP BY} fast path for {@code COUNT}/{@code SUM}/{@code AVG} (ARCH.md 20.3.18, O50b). */
+    /** Primitive {@code GROUP BY} fast path, with eager partial aggregation over single-key join splits (O50b, O54b). */
     @Override
     protected QueryEvaluationStep prepare(final Group node, final QueryEvaluationContext context)
             throws QueryEvaluationException {
         if (!isTrackResultSize() && !isTrackTime() && FastGroupStep.supports(node)) {
+            if (tripleSource instanceof StoreTripleSource<?>) {
+                final EagerPartialGroupStep eager = EagerPartialGroupStep.tryCreate(
+                        node, this, tripleSource.getValueFactory(), context);
+                if (eager != null) {
+                    return eager;
+                }
+            }
             final QueryEvaluationStep input = precompile(node.getArg(), context);
             final FastGroupStep fast = FastGroupStep.tryCreate(node, input, tripleSource.getValueFactory(), context);
             if (fast != null) {

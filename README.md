@@ -45,7 +45,38 @@ It supports:
 
 Tripatha is derived from [Apache Rya](https://github.com/apache/rya). It keeps Rya's storage model and query-time inference, rebuilt for Accumulo 2.1, RDF4J 6 and Java 25, with everything else removed. It is an independent project, not part of the Apache Software Foundation. See `NOTICE`.
 
-[ARCH.md](ARCH.md) explains how Tripatha works inside, with diagrams: the storage layout, the write and query paths, statistics, batched joins, inference and the search indexes. [BACKENDS-STUDY.md](BACKENDS-STUDY.md) explains how the storage layer is split from its backends, and how Tripatha maps onto HBase.
+## Documentation
+
+- **[User Manual](docs/USER_MANUAL.md)** — installation, standalone/Docker/Kubernetes Helm deployment, HTTP APIs, **multi-tenant API keys & cell-level visibility isolation**, full-text/GeoSPARQL/inference/RDF 1.2, `SERVICE` federation, structured JSON audit logging, online hot backups, on-demand compaction, and tuning.
+- **[Architecture & Internals](docs/ARCH.md)** — storage layout across Accumulo, HBase, and RocksDB, Sail-to-backends UML map, write/query paths, statistics, batched joins, inference, search indexes, and the `O1`–`O54` optimization catalogue.
+- **[Quickstart Examples](examples/)** — runnable Java 25 embedded RocksDB Sail app, multi-tenant API keys YAML, and `curl` HTTP recipes.
+- **[Backends Study](BACKENDS-STUDY.md)** — storage SPI abstraction and HBase / RocksDB design rationale.
+- **[Performance Review](PERFORMANCE-REVIEW.md)** — full per-template single-node and 1B-triple cluster benchmark reports.
+
+## Contents
+
+- [Requirements](#requirements)
+- [Build and test](#build-and-test)
+- [Modules](#modules)
+- [Benchmarks](#benchmarks)
+  - [Tripatha on one machine, against engines built for one machine](#tripatha-on-one-machine-against-engines-built-for-one-machine)
+  - [BSBM v0.2, HTTP concurrency & RDF 1.2 (single-node RocksDB)](#bsbm-v02-http-concurrency--rdf-12-single-node-rocksdb)
+  - [Run it yourself](#run-it-yourself)
+  - [Distributed Accumulo at 1B triples (and 10¹² scaling)](#distributed-accumulo-at-1b-triples-and-10¹²-scaling)
+  - [Tripatha's own benchmark](#tripathas-own-benchmark)
+- [Storage backends](#storage-backends)
+  - [Standalone: one program, no cluster, no JVM](#standalone-one-program-no-cluster-no-jvm)
+- [Running the SPARQL endpoint](#running-the-sparql-endpoint)
+  - [Query page](#query-page)
+  - [Using it](#using-it)
+  - [Multi-tenant API keys, compaction & audit logging](#multi-tenant-api-keys-compaction--audit-logging)
+- [Tracing a query](#tracing-a-query)
+- [Approximate counts](#approximate-counts)
+- [RDF 1.2](#rdf-12)
+- [Search](#search)
+- [Loading synthetic data](#loading-synthetic-data)
+- [Embedding the Sail](#embedding-the-sail)
+- [Notes](#notes)
 
 ## Requirements
 
@@ -192,22 +223,24 @@ WatDiv tests pure BGP join shapes; **BSBM** (`tripatha.loader/compare-bsbm.sh`, 
 
 | Suite | Comparable | Tripatha | Oxigraph 0.5.14 | QLever v0.7.0 |
 |---|---:|---:|---:|---:|
-| **BSBM Explore** (3 warm-up + 10 timed runs) | 55 / 60 | **1.15–1.25 ms** (O52–O53) | 1.63 ms (**1.3–1.4×**) | 13.44 ms (**10.8–11.7×**) |
-| **BSBM BI** (1 warm-up + 3 timed runs, 30 s cap) | 20 / 24 | **51.0 ms** (O53) | 534.0 ms (**10.47×**) | **38.9 ms** (414 MB RSS) |
+| **BSBM Explore** (3 warm-up + 10 timed runs) | 55 / 60 | **1.1–1.2 ms** (O53–O54) | 1.63 ms (**1.3–1.4×**) | 13.44 ms (**10.8–11.7×**) |
+| **BSBM BI** (1 warm-up + 3 timed runs, 30 s cap) | 20 / 24 *(Tripatha **40/40**)* | **45.2 ms** (O54; all 40: **54.4 ms**) | 534.0 ms (**11.82×**) | **38.9 ms** (414 MB RSS) |
 | **HTTP concurrency 1c / 8c / 32c** (BSBM Explore) | 55 queries | **241.2** / **937.4** / **1,169.8 req/s** (`0` err, 7.9 ms p50) | 57.8 / 286.2 / 85.3* req/s (`240,942` err at 32c) | 47.6 / 102.9 / 78.3 req/s (`0` err, 2,073 MB) |
 | **RDF 1.2 provenance** (3.9M triples, 8 × 5) | 40 / 40 | **0.65 ms** (**0.32 GB** disk) | 160.1 ms (**245×** slower, 0.59 GB) | — (no RDF 1.2) |
 | **LUBM OWL/RDFS inference** (2.91M triples, 8 × 5) | 40 queries | **2.0 ms** geo-mean (O53: **0.46–5.6 ms** on 7/8 shapes, **139.5 ms** 300k `COUNT`; zero materialization) | — (no OWL/RDFS) | — (no OWL/RDFS) |
+| **Full-Text + GeoSPARQL** (1.2M triples + visibility, 8 × 5) | 40 / 40 | **6.3 ms** indexed vs `123.9 ms` unindexed (**19.7×**; `PUBLIC`-only **4.3 ms / 23.5×**, GeoSPARQL **160–169×**, phrase/term **56–95×**) | — | — |
 
-- On **WatDiv 10M** (re-measured under O53, `compare-20261220-122557.md`), Tripatha drops to **`2.0 ms`** across all 100 queries (**`2.10×`** faster than Oxigraph `4.21 ms` and **`4.81×`** faster than QLever `9.61 ms`), winning all four shapes — linear (`1.6 ms`), star (`0.9 ms`), snowflake (`1.2 ms`), and complex (`47.9 ms`, `1.22×` ahead of QLever `58.2 ms` and `8.30×` ahead of Oxigraph `397.7 ms`).
+- On **WatDiv 10M**, Tripatha runs in **`2.0–2.2 ms`** across all 100 queries (**`1.9–2.1×`** faster than Oxigraph `4.21 ms` and **`4.4–4.8×`** faster than QLever `9.61 ms`), winning all four shapes — including a new Complex (`C`) record of **`46.6 ms`** under O54 (`1.25×` ahead of QLever `58.2 ms` and `8.53×` ahead of Oxigraph `397.7 ms`).
 - On **BSBM Explore**, Tripatha finishes first overall (`1.1 ms` across all 60 queries; `1.15–1.25 ms` across 55 comparable), ahead of Oxigraph (`1.63 ms`) and `10.8–11.7×` ahead of QLever (`13.44 ms`).
-- On **BSBM BI**, QLever's columnar engine leads full-graph aggregations (`38.9 ms`); between the two RocksDB stores, Tripatha beats Oxigraph overall by **10.47×** (`51.0` vs `534.0 ms`, O53), beating **both** Oxigraph and QLever on four templates — `B02` (`8.6 ms`, **10.67× faster than QLever** and **1,602× faster than Oxigraph**), `B04` (`46.4 ms`, **4.75× vs QLever** and **13.40× vs Oxigraph**), `B05` (`9.9 ms`, **2.54× vs QLever** and **1.63× vs Oxigraph**), and `B06` (`13.2` vs QLever `13.5 ms`) — while also beating Oxigraph on `B01` (`305.9 ms`, **5.79×**), `B03` (`47.3 ms`, **48.9×**), `B08` (`1,146.3 ms`, **2.63×**), and `B07` (`6.5–521 ms` vs `>30 s` timeouts on Oxigraph).
+- On **BSBM BI**, O54's adaptive hash `EXISTS` + Yan & Larson eager partial `GROUP BY` makes Tripatha the **only engine solving all 40 / 40 queries** (solving `B04-03` in **`2,681.9 ms`** where both QLever and Oxigraph time out at 30 s) and cuts the 20-comparable geo-mean to **`45.2 ms`** — **`11.82×` faster than Oxigraph** (`534.0 ms`) and within `1.16×` of QLever's in-memory columnar engine (`38.9 ms`), beating **both** Oxigraph and QLever on four templates — `B04` (**`15.1 ms`**, **14.60× faster than QLever** and **41.20× faster than Oxigraph**), `B02` (`8.8 ms`, **10.42× vs QLever** and **1,565× vs Oxigraph**), `B05` (`10.2 ms`, **2.45× vs QLever** and **1.57× vs Oxigraph**), and `B06` (`12.8` vs QLever `13.5 ms`) — while beating Oxigraph on `B01` (`259.4 ms`, **6.83×**), `B03` (`47.5 ms`, **48.7×**), `B08` (`1,242.5 ms`, **2.43×**), and `B07` (`5.8–582 ms` vs `>30 s` timeouts on Oxigraph).
+- On **Full-Text (`text:matches`) & GeoSPARQL (`geof:`)** (`tripatha.loader/compare-search.sh`, `1.2M` statements with `PUBLIC`/`INTERNAL` cell-level visibility, `0.23 GB` total disk), native secondary indexes deliver **19.7×** overall speedup (`6.3` vs `123.9 ms`) under `PUBLIC,INTERNAL` and **23.5×** (`4.3` vs `100.7 ms`) under `PUBLIC`-only visibility with **40/40 exact row parity** — reaching **168.6×** on `geof:distance` (`1.2 ms`), **160.2×** on `geof:sfIntersects` (`0.9 ms`), and **94.5–221.8×** on selective full-text lookups (`0.4–1.2 ms`).
 - Under **32-client HTTP concurrency**, O51–O53 push Tripatha to **`1,169.8 req/s`** (`0` errors, `7.9 ms` p50, `1,979 MB` RSS; `937.4 req/s` at 8c, `241.2 req/s` at 1c) — **`14.9×` QLever** (`78.3 req/s`, `2,073 MB` RSS) and **`4.1×` Oxigraph's peak** (`286.2 req/s` at 8c; `oxigraph serve-read-only` emitted `240,942` HTTP 500 `os error 35` errors at 32c on macOS).
 - On **RDF 1.2**, prefix-narrowed `po` scans for both constant and runtime-bound triple terms (`TripleTermRangeSource`, O44 + O53) make Tripatha **245×** faster overall (`0.65` vs `160.1 ms`) and **33,176×** faster on 2-hop provenance (`R05`: `0.5 ms` vs `15.0 s`).
-- On **LUBM-style OWL/RDFS inference** (`tripatha.loader/compare-lubm.sh`, `2.91M` statements, zero load-time materialization), query-time reasoning with O47–O53 achieves **`0.46–5.6 ms`** across 7 of 8 reasoning shapes and **`139.5 ms`** for 300k-student inferred `COUNT`. Streaming gzipped N-Triples over HTTP via `POST /sparql/data` (also exposed via the W3C Graph Store Protocol `/sparql/graph-store` and YASGUI's **Load RDF** dialog) loads the same `2.91M` dataset in `24.1 s` (`120.8k statements/s`), alongside opt-in SSRF-hardened SPARQL 1.1 `SERVICE` / `SERVICE SILENT` federation (`tripatha.sparql.allow-federation` + `federation-allowed-hosts`), W3C SHACL validation (`POST /sparql/validate` and YASGUI's **Validate SHACL** dialog), query plan explain (`POST /sparql/explain` and YASGUI's **Explain** dialog), W3C SPARQL 1.1 Service Description (`GET /sparql` / `/sparql/service-description`), OpenAPI 3.1 (`GET /openapi.yaml`) + self-hosted interactive API explorer (`GET /docs`), opt-in write-invalidating SPARQL query result caching (`tripatha.sparql.result-cache-mb`, surfaced as a live `Cache: HIT|MISS` badge in YASGUI), production hardening & guardrails (`read-only`, `api-key` + YASGUI session key field, CORS, `max-concurrent-queries`, `slow-query-threshold`, HTTP `gzip` compression), lightweight `/health` & `/ready` probes, online RocksDB hot-backup & retention (`POST /admin/backup`, `GET /admin/backups`, `backup-retain`, and YASGUI's **Backups** dialog), a published OCI Helm chart (`oci://ghcr.io/dgreco/tripatha/charts/tripatha`, with optional backup `CronJob`), and a Prometheus + Grafana stack (`deploy/monitoring/`). Full per-template tables are in [PERFORMANCE-REVIEW.md](PERFORMANCE-REVIEW.md#phase-831-o53-direct-prefetched-joins-fast-decimal-parser--iri-batchlookup-1170-reqs-32c-20-ms-watdiv-510-ms-bsbm-bi-1047-vs-oxigraph-service-federation-and-docs).
+- On **LUBM-style OWL/RDFS inference** (`tripatha.loader/compare-lubm.sh`, `2.91M` statements, zero load-time materialization), query-time reasoning with O47–O53 achieves **`0.46–5.6 ms`** across 7 of 8 reasoning shapes and **`139.5 ms`** for 300k-student inferred `COUNT`. Streaming gzipped N-Triples over HTTP via `POST /sparql/data` (also exposed via the W3C Graph Store Protocol `/sparql/graph-store` and YASGUI's **Load RDF** dialog) loads the same `2.91M` dataset in `24.1 s` (`120.8k statements/s`), alongside opt-in SSRF-hardened SPARQL 1.1 `SERVICE` / `SERVICE SILENT` federation (`tripatha.sparql.allow-federation` + `federation-allowed-hosts`), W3C SHACL validation (`POST /sparql/validate` and YASGUI's **Validate SHACL** dialog), query plan explain (`POST /sparql/explain` and YASGUI's **Explain** dialog), W3C SPARQL 1.1 Service Description (`GET /sparql` / `/sparql/service-description`), OpenAPI 3.1 (`GET /openapi.yaml`) + self-hosted interactive API explorer (`GET /docs`), opt-in write-invalidating SPARQL query result caching (`tripatha.sparql.result-cache-mb`, surfaced as a live `Cache: HIT|MISS` badge in YASGUI), production hardening & guardrails (`read-only`, `api-key` + YASGUI session key field, CORS, `max-concurrent-queries`, `slow-query-threshold`, HTTP `gzip` compression), lightweight `/health` & `/ready` probes, online RocksDB hot-backup & retention (`POST /admin/backup`, `GET /admin/backups`, `backup-retain`, and YASGUI's **Backups** dialog), a published OCI Helm chart (`oci://ghcr.io/dgreco/tripatha/charts/tripatha`, with optional backup `CronJob`), and a Prometheus + Grafana stack (`deploy/monitoring/`). Full per-template tables are in [PERFORMANCE-REVIEW.md](PERFORMANCE-REVIEW.md#phase-832-o54-adaptive-hash-exists--eager-partial-group-by-4040-bsbm-bi-including-b04-03-452-ms--1182-vs-oxigraph-multi-tenant-api-keys-and-full-text--geosparql-benchmark).
 
 ### Run it yourself
 
-The WatDiv comparison is `tripatha.loader/compare.sh` (BSBM is `tripatha.loader/compare-bsbm.sh --suite explore|bi|all`, multi-client HTTP concurrency is `tripatha.loader/compare-concurrent.sh`, RDF 1.2 is `tripatha.loader/compare-rdf12.sh`, and LUBM OWL/RDFS inference is `tripatha.loader/compare-lubm.sh`). It needs macOS or Linux and about 3 GB of disk at the default scale. The first run takes 30 to 45 minutes; later runs, which reuse the data and the loaded stores, about 25.
+The WatDiv comparison is `tripatha.loader/compare.sh` (BSBM is `tripatha.loader/compare-bsbm.sh --suite explore|bi|all`, multi-client HTTP concurrency is `tripatha.loader/compare-concurrent.sh`, RDF 1.2 is `tripatha.loader/compare-rdf12.sh`, LUBM OWL/RDFS inference is `tripatha.loader/compare-lubm.sh`, and Full-Text + GeoSPARQL is `tripatha.loader/compare-search.sh`). It needs macOS or Linux and about 3 GB of disk at the default scale. The first run takes 30 to 45 minutes; later runs, which reuse the data and the loaded stores, about 25.
 1. **Install what it needs.** `tripatha.loader/compare.sh --check` lists anything still missing, with the command that installs it. [tripatha.loader/README.md](tripatha.loader/README.md) has the full list for macOS and for Linux:
    - a JDK 25 with GraalVM's `native-image`: Oracle GraalVM gives the profile-guided build measured here, GraalVM Community the default build;
    - Maven;
@@ -248,7 +281,7 @@ Measured on a 4-node ARM64 k3s cluster (8 × 2 GiB Accumulo 2.1.6 tablet servers
 
 ### Tripatha's own benchmark
 
-The **join benchmark** (`tripatha.loader/bench.sh`) measures Tripatha's own optimizations on any of its three backends, in-process, over a generated store of 10M triples. It is how each optimization in [ARCH.md section 20](ARCH.md#20-speed-and-scale-the-optimizations) was measured, and it isn't used against other engines. See [tripatha.loader/README.md](tripatha.loader/README.md).
+The **join benchmark** (`tripatha.loader/bench.sh`) measures Tripatha's own optimizations on any of its three backends, in-process, over a generated store of 10M triples. It is how each optimization in [docs/ARCH.md section 20](docs/ARCH.md#20-speed-and-scale-the-optimizations) was measured, and it isn't used against other engines. See [tripatha.loader/README.md](tripatha.loader/README.md).
 
 ## Storage backends
 
@@ -368,7 +401,7 @@ Instead of the connection arguments, `--tripatha.accumulo.client-properties` can
 | `tripatha.join-batch-size` | `1000` | Maximum left rows per batch. The first fetch uses up to 64 rows or a smaller applicable `LIMIT` plus `OFFSET`. Later windows double up to this size. Set to `1` to turn batching off. |
 | `tripatha.adaptive-lookups` | `true` | At query start, cap lookup threads at the available processors divided by active endpoint queries, rounded down with a minimum of one. The configured lookup maximum still applies. Set `false` to keep the fixed per-query maximum under concurrency. |
 | `tripatha.entity-prefetch` | `true` | Fetch the attributes a query reads for a batch of entities (its joins and `OPTIONAL`s on them) in one batch scan, instead of one per join or per row |
-| `tripatha.cost-based-prefetch` | `false` | For [selective stars](ARCH.md#2029-checking-a-required-pattern-before-prefetch-o38), use existing counts to decide whether to test one required pattern before fetching the remaining attributes. Requires statistics, batching and entity prefetch. |
+| `tripatha.cost-based-prefetch` | `false` | For [selective stars](docs/ARCH.md#2029-checking-a-required-pattern-before-prefetch-o38), use existing counts to decide whether to test one required pattern before fetching the remaining attributes. Requires statistics, batching and entity prefetch. |
 | `tripatha.join-merge-ratio` | the backend's: 35 on Accumulo, 20 on HBase, 8 on RocksDB | Merge joins of a star's constant patterns (`?x :p :a ; :q :b`): a pattern up to this many times longer than the star's shortest is read in subject order and intersected with it, instead of looked up once per row; `0` turns them off |
 | `tripatha.join-merge-single` | `10000` | A star pattern on its own (`?x a :C`, alone, counted, or driving a chain) whose list is at least this long is read like a merge of one list: its subjects only, in those slices; `0` leaves it to a plain scan |
 | `tripatha.join-lookup-threads` | the store's: `4` on RocksDB and HBase, `16` on Accumulo | A batch of lookups whose ranges can't overlap (an entity chain's links) is read on this many threads, each reading, decoding and matching its share; `1` reads every batch on the request's thread |
@@ -387,6 +420,13 @@ Instead of the connection arguments, `--tripatha.accumulo.client-properties` can
 | `tripatha.sparql.query-timeout` | `120s` | Maximum query or update time, unless the request sets `timeout=` |
 | `tripatha.sparql.max-query-timeout` | `30m` | Longest time a request may ask for with `timeout=`; `0s` means no limit |
 | `tripatha.sparql.allow-trace` | `true` | Let requests be traced (`trace=` and `/sparql/trace`, see [Tracing a query](#tracing-a-query)) |
+| `tripatha.sparql.read-only` | `false` | Reject all SPARQL updates, bulk ingest, Graph Store writes, and `/admin/compact` with HTTP 403 |
+| `tripatha.sparql.api-key` | `""` | Optional single shared secret required via `Authorization: Bearer` or `X-API-Key` on `/sparql/**` and `/admin/**` |
+| `tripatha.sparql.api-keys.<name>.*` | `{}` | Named multi-tenant API keys (`secret`, `authorizations`, `default-visibility`, `read-only`, `allow-request-visibility`, `allow-admin`) — see [Multi-tenant API keys](#multi-tenant-api-keys-compaction--audit-logging) |
+| `tripatha.sparql.result-cache-mb` | `0` | Bounded write-invalidating SPARQL query result cache in MiB (automatically partitioned by effective authorizations) |
+| `tripatha.sparql.allow-federation` | `false` | Enable SSRF-hardened SPARQL 1.1 `SERVICE` / `SERVICE SILENT` federated queries (optionally scoped by `federation-allowed-hosts`) |
+| `tripatha.sparql.audit-log` | `false` | Emit single-line JSON audit records under logger `org.tripatha.sparql.audit` (never logs API key secrets) |
+| `tripatha.sparql.backup-dir` | `""` | Enable online zero-downtime RocksDB Checkpoint backups (`POST /admin/backup`, `GET /admin/backups`, `backup-retain`) |
 
 To try the endpoint without a cluster (add `-Dspring-boot.run.jvmArguments=-Dtripatha.test.backend=hbase` for HBase):
 
@@ -468,7 +508,17 @@ Tripatha extensions:
 - `timeout=600` sets this request's time limit, in seconds. More than `tripatha.sparql.max-query-timeout` gets `403`; anything but a positive whole number gets `400`.
 - `trace=<id>` streams what the request does in the store to `/sparql/trace/<id>` (see [Tracing a query](#tracing-a-query)).
 
-The endpoint has no HTTP authentication. Run it behind a proxy that authenticates users, or add Spring Security.
+### Multi-tenant API keys, compaction & audit logging
+
+Tripatha supports both a single shared secret (`tripatha.sparql.api-key`) and **named multi-tenant API keys** (`tripatha.sparql.api-keys.<name>.*`) that bind every HTTP caller directly to Tripatha's native cell-level visibility engine across RocksDB, Accumulo, and HBase:
+
+- **Per-tenant read isolation (`authorizations`):** Each key declares the exact visibility labels it may read (validated at startup to be a subset of `tripatha.sparql.authorizations`). Requests may narrow with `?auths=` but never widen (`403 Forbidden`).
+- **Automatic write visibility stamping (`default-visibility`):** Every triple written by a tenant via SPARQL Update (`POST /sparql`), streaming bulk ingest (`POST /sparql/data`), or W3C Graph Store (`POST`/`PUT /sparql/graph-store`) is automatically stamped with the tenant's visibility expression across all statement and secondary index tables. Keep `allow-request-visibility: false` (default) so tenants cannot stamp data into another tenant's visibility namespace.
+- **Role & admin isolation (`read-only`, `allow-admin`):** Read-only keys receive `403` on mutations and see `sd:SPARQL11Update` omitted from W3C Service Description. `/admin/**` (`/admin/backup`, `/admin/backups`, `POST /admin/compact?wait=true|false`) requires `allow-admin: true` (default `false`).
+- **Constant-time auth & zero cross-tenant cache bleed:** Credentials (`Authorization: Bearer <secret>` or `X-API-Key: <secret>`) are matched in constant time across all configured keys (`MessageDigest.isEqual`, no short-circuiting). When `result-cache-mb > 0`, cache keys include the caller's effective authorizations so identical SPARQL queries never leak across tenants. `/health`, `/ready`, `/metrics`, `/docs`, and UI assets remain accessible without an API key.
+- **Structured JSON audit logging (`tripatha.sparql.audit-log=true`):** Emits one single-line JSON record per completed operation under logger `org.tripatha.sparql.audit` containing `principal`, `op`, `auths`, `status`, `cache`, `elapsedMs`, and a sanitized snippet (never the secret).
+
+See [docs/USER_MANUAL.md §4](docs/USER_MANUAL.md#4-multi-tenant-api-keys--cell-level-visibility-isolation) and [examples/multi-tenant-apikeys.yaml](examples/multi-tenant-apikeys.yaml) for the complete schema, end-to-end `curl` walkthrough, and Kubernetes Helm Secret deployment (`existingApiKeysConfigSecret`).
 
 ## Tracing a query
 

@@ -3,7 +3,7 @@
 Three tools measure Tripatha's query performance on a laptop or a cluster.
 
 - **The HTTP benchmark** ([`bench-http.py`](#http-concurrency)) measures a running endpoint under concurrent traffic, with optional fixed request rates, result comparisons and tracing.
-- **The join benchmark** (`bench.sh`, `JoinBench`) runs a fixed suite of 29 queries over a generated store of 10M triples, in-process, on RocksDB, Accumulo or HBase. It was written to measure Tripatha's own optimizations ([ARCH.md section 20](../ARCH.md#20-speed-and-scale-the-optimizations)), so it is not used to compare Tripatha with other engines.
+- **The join benchmark** (`bench.sh`, `JoinBench`) runs a fixed suite of 29 queries over a generated store of 10M triples, in-process, on RocksDB, Accumulo or HBase. It was written to measure Tripatha's own optimizations ([ARCH.md section 20](../docs/ARCH.md#20-speed-and-scale-the-optimizations)), so it is not used to compare Tripatha with other engines.
 - **The engine comparison** (`compare.sh`, `CompareBench`) runs a standard benchmark, [WatDiv](https://dsg.uwaterloo.ca/watdiv/) (the Waterloo SPARQL Diversity Test Suite), against Tripatha's SPARQL endpoint, as its native executable with RocksDB inside, and against two other open-source engines loaded with the same data, one after the other, over HTTP (ARCH.md 20.1):
   - [QLever](https://github.com/ad-freiburg/qlever) (Apache 2.0), a fast single-machine engine;
   - [Oxigraph](https://github.com/oxigraph/oxigraph) (MIT or Apache 2.0), an embedded store that, like Tripatha here, stores its data in RocksDB.
@@ -226,7 +226,7 @@ the independent probes can return entire classes or predicates.
 
 ### Comparing prefetch strategies
 
-The [O38 experiment](../ARCH.md#2029-checking-a-required-pattern-before-prefetch-o38) uses the existing
+The [O38 experiment](../docs/ARCH.md#2029-checking-a-required-pattern-before-prefetch-o38) uses the existing
 merge selection first. When a star still needs lookups, `query.join.costbasedprefetch=true`
 can check a required pattern before reading the rest of the attributes. Run the plans and
 timings separately on the same store. The flag defaults to false.
@@ -413,7 +413,7 @@ verify the count.
 
 ## Measuring on a cluster
 
-The cluster measurements behind [ARCH.md section 20](../ARCH.md#20-speed-and-scale-the-optimizations) (bytes on disk, the load's rates, one client's scan rates, the query suite, maintenance) run the same tools against a store loaded on the cluster. Run `bench.sh` with the loader's connection options and it reads that store instead of a test cluster: it checks that the store holds the benchmark's dataset, and never loads or deletes anything. It needs this repository, JDK 25 and Maven on a machine that reaches the cluster's ZooKeeper and tablet servers, the same access the loader needs.
+The cluster measurements behind [ARCH.md section 20](../docs/ARCH.md#20-speed-and-scale-the-optimizations) (bytes on disk, the load's rates, one client's scan rates, the query suite, maintenance) run the same tools against a store loaded on the cluster. Run `bench.sh` with the loader's connection options and it reads that store instead of a test cluster: it checks that the store holds the benchmark's dataset, and never loads or deletes anything. It needs this repository, JDK 25 and Maven on a machine that reaches the cluster's ZooKeeper and tablet servers, the same access the loader needs.
 
 The benchmark's dataset is the loader's generator with `--text-index --geo-index`, plus `--entity-index` if you want to measure stars in the servers (O23). Load it with exactly those options, the size and a prefix of your own. At 500M triples on Accumulo, with the Spark build ([tripatha.spark/README.md](../tripatha.spark/README.md)):
 

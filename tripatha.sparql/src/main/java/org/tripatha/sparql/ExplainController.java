@@ -30,6 +30,8 @@ import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
+import jakarta.servlet.http.HttpServletRequest;
+
 /**
  * Read-only query plan explain endpoint ({@code GET} / {@code POST /sparql/explain}).
  *
@@ -51,18 +53,18 @@ public class ExplainController {
     }
 
     @GetMapping("/sparql/explain")
-    public ResponseEntity<String> explainGet(
+    public ResponseEntity<String> explainGet(final HttpServletRequest request,
             @RequestParam final MultiValueMap<String, String> params,
             @RequestHeader(value = HttpHeaders.ACCEPT, required = false) final String accept) {
         final String query = params.getFirst("query");
         if (!StringUtils.hasText(query)) {
             throw new SparqlRequestException(HttpStatus.BAD_REQUEST, "Missing required 'query' parameter");
         }
-        return respond(query, params, accept);
+        return respond(request, query, params, accept);
     }
 
     @PostMapping("/sparql/explain")
-    public ResponseEntity<String> explainPost(
+    public ResponseEntity<String> explainPost(final HttpServletRequest request,
             @RequestParam final MultiValueMap<String, String> params,
             @RequestHeader(value = HttpHeaders.CONTENT_TYPE, required = false) final String contentType,
             @RequestHeader(value = HttpHeaders.ACCEPT, required = false) final String accept,
@@ -77,12 +79,13 @@ public class ExplainController {
         if (!StringUtils.hasText(query)) {
             throw new SparqlRequestException(HttpStatus.BAD_REQUEST, "Missing SPARQL query body or 'query' parameter");
         }
-        return respond(query, params, accept);
+        return respond(request, query, params, accept);
     }
 
-    private ResponseEntity<String> respond(final String query, final MultiValueMap<String, String> params,
-            final String accept) {
-        final SparqlRequest req = SparqlRequest.parse(params, settings, false);
+    private ResponseEntity<String> respond(final HttpServletRequest request, final String query,
+            final MultiValueMap<String, String> params, final String accept) {
+        final RyaProperties.Sparql eff = ApiKeyPrincipal.effectiveSettings(request, settings);
+        final SparqlRequest req = SparqlRequest.parse(params, eff, false);
         final long t0 = System.nanoTime();
         final String plan = operations.explain(query, req);
         final long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;

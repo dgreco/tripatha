@@ -1,0 +1,72 @@
+# Multi-tenant API keys configuration example for Tripatha SPARQL Endpoint.
+#
+# Launch standalone Tripatha with this file:
+#   ./tripatha -Xms2g -Xmx2g \
+#     --spring.config.additional-location=file:./examples/multi-tenant-apikeys.yaml
+#
+# Or mount it as a Kubernetes Secret in Helm:
+#   kubectl create secret generic tripatha-apikeys --from-file=application.yaml=examples/multi-tenant-apikeys.yaml
+#   helm install tripatha ./deploy/helm/tripatha \
+#     --set 'tripatha.sparql.authorizations=PUBLIC\,ACME\,GLOBEX\,OPS' \
+#     --set tripatha.sparql.existingApiKeysConfigSecret=tripatha-apikeys \
+#     --set tripatha.sparql.auditLog=true
+
+tripatha:
+  backend: rocksdb
+  rocksdb:
+    path: /data/tripatha
+  entity-index: true
+  text-index: true
+  geo-index: true
+  sparql:
+    # Ceiling of all visibility labels the endpoint may read. Every tenant's
+    # authorizations list MUST be a subset of this list (validated at startup).
+    authorizations:
+      - PUBLIC
+      - ACME
+      - GLOBEX
+      - OPS
+    # Bounded query result cache (automatically partitioned per tenant auth set).
+    result-cache-mb: 128
+    # Emit one single-line JSON audit record per request under org.tripatha.sparql.audit.
+    audit-log: true
+    backup-dir: /data/backups
+    backup-retain: 7
+
+    api-keys:
+      # Tenant 1: reads PUBLIC + ACME, every write auto-stamped with cell visibility ACME.
+      # Cannot override ?visibility= and cannot call /admin/**.
+      acme:
+        secret: "${ACME_API_KEY:replace-with-32-byte-random-acme-secret}"
+        authorizations: [PUBLIC, ACME]
+        default-visibility: "ACME"
+        read-only: false
+        allow-request-visibility: false
+        allow-admin: false
+
+      # Tenant 2: reads PUBLIC + GLOBEX, every write auto-stamped with GLOBEX.
+      globex:
+        secret: "${GLOBEX_API_KEY:replace-with-32-byte-random-globex-secret}"
+        authorizations: [PUBLIC, GLOBEX]
+        default-visibility: "GLOBEX"
+        read-only: false
+        allow-request-visibility: false
+        allow-admin: false
+
+      # Read-only public analyst: reads PUBLIC only, writes return HTTP 403,
+      # Service Description omits SPARQL11Update.
+      analyst-ro:
+        secret: "${ANALYST_API_KEY:replace-with-32-byte-random-analyst-secret}"
+        authorizations: [PUBLIC]
+        read-only: true
+        allow-admin: false
+
+      # Platform operator: full visibility, may set custom ?visibility= expressions
+      # on ingest/update, and permitted to call /admin/backup, /admin/backups, /admin/compact.
+      platform-ops:
+        secret: "${OPS_API_KEY:replace-with-32-byte-random-ops-secret}"
+        authorizations: [PUBLIC, ACME, GLOBEX, OPS]
+        default-visibility: "PUBLIC"
+        read-only: false
+        allow-request-visibility: true
+        allow-admin: true

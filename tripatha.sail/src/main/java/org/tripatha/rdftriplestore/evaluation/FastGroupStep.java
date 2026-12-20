@@ -106,7 +106,7 @@ final class FastGroupStep implements QueryEvaluationStep {
         return new FastGroupStep(input, g1, g2, specs, vf, context);
     }
 
-    private static AggSpec[] parseSpecs(final Group group, final QueryEvaluationContext context) {
+    static AggSpec[] parseSpecs(final Group group, final QueryEvaluationContext context) {
         final int keys = group.getGroupBindingNames().size();
         if (keys < 1 || keys > 2) {
             return null;
@@ -133,10 +133,10 @@ final class FastGroupStep implements QueryEvaluationStep {
         if (op instanceof Count count) {
             final ValueExpr arg = count.getArg();
             if (arg == null) {
-                return new AggSpec(Kind.COUNT_ALL, outSet, null, CastMode.NONE);
+                return new AggSpec(Kind.COUNT_ALL, outSet, null, null, CastMode.NONE);
             }
             if (arg instanceof Var v && !v.hasValue()) {
-                return new AggSpec(Kind.COUNT_VAR, outSet, context != null ? context.getValue(v.getName()) : null, CastMode.NONE);
+                return new AggSpec(Kind.COUNT_VAR, outSet, v.getName(), context != null ? context.getValue(v.getName()) : null, CastMode.NONE);
             }
             return null;
         }
@@ -147,10 +147,10 @@ final class FastGroupStep implements QueryEvaluationStep {
             return parseNumeric(Kind.SUM, outSet, sum.getArg(), context);
         }
         if (op instanceof Min min && min.getArg() instanceof Var v && !v.hasValue()) {
-            return new AggSpec(Kind.MIN, outSet, context != null ? context.getValue(v.getName()) : null, CastMode.NONE);
+            return new AggSpec(Kind.MIN, outSet, v.getName(), context != null ? context.getValue(v.getName()) : null, CastMode.NONE);
         }
         if (op instanceof Max max && max.getArg() instanceof Var v && !v.hasValue()) {
-            return new AggSpec(Kind.MAX, outSet, context != null ? context.getValue(v.getName()) : null, CastMode.NONE);
+            return new AggSpec(Kind.MAX, outSet, v.getName(), context != null ? context.getValue(v.getName()) : null, CastMode.NONE);
         }
         return null;
     }
@@ -158,15 +158,15 @@ final class FastGroupStep implements QueryEvaluationStep {
     private static AggSpec parseNumeric(final Kind kind, final BiConsumer<Value, MutableBindingSet> outSet,
             final ValueExpr arg, final QueryEvaluationContext context) {
         if (arg instanceof Var v && !v.hasValue()) {
-            return new AggSpec(kind, outSet, context != null ? context.getValue(v.getName()) : null, CastMode.NONE);
+            return new AggSpec(kind, outSet, v.getName(), context != null ? context.getValue(v.getName()) : null, CastMode.NONE);
         }
         final String floatVar = unwrapStringCast(arg, XSD.FLOAT.stringValue());
         if (floatVar != null) {
-            return new AggSpec(kind, outSet, context != null ? context.getValue(floatVar) : null, CastMode.FLOAT);
+            return new AggSpec(kind, outSet, floatVar, context != null ? context.getValue(floatVar) : null, CastMode.FLOAT);
         }
         final String doubleVar = unwrapStringCast(arg, XSD.DOUBLE.stringValue());
         if (doubleVar != null) {
-            return new AggSpec(kind, outSet, context != null ? context.getValue(doubleVar) : null, CastMode.DOUBLE);
+            return new AggSpec(kind, outSet, doubleVar, context != null ? context.getValue(doubleVar) : null, CastMode.DOUBLE);
         }
         return null;
     }
@@ -525,18 +525,18 @@ final class FastGroupStep implements QueryEvaluationStep {
         return Double.parseDouble(s);
     }
 
-    private enum Kind { COUNT_ALL, COUNT_VAR, SUM, AVG, MIN, MAX }
+    enum Kind { COUNT_ALL, COUNT_VAR, SUM, AVG, MIN, MAX }
 
-    private enum CastMode { NONE, FLOAT, DOUBLE }
+    enum CastMode { NONE, FLOAT, DOUBLE }
 
-    private record PairKey(Object k1, Object k2) {
+    record PairKey(Object k1, Object k2) {
     }
 
-    private record AggSpec(Kind kind, BiConsumer<Value, MutableBindingSet> outSet,
+    record AggSpec(Kind kind, BiConsumer<Value, MutableBindingSet> outSet, String argVar,
             Function<BindingSet, Value> varGet, CastMode cast) {
     }
 
-    private static final class Acc {
+    static final class Acc {
         private final AggSpec spec;
         private long count;
         private boolean error;
@@ -630,6 +630,76 @@ final class FastGroupStep implements QueryEvaluationStep {
                 count++;
             } catch (final NumberFormatException e) {
                 error = true;
+            }
+        }
+
+        void merge(final Acc other, final ValueComparator vc) {
+            if (spec.kind == Kind.COUNT_ALL || spec.kind == Kind.COUNT_VAR) {
+                count += other.count;
+                return;
+            }
+            if (spec.kind == Kind.MIN) {
+                if (other.extreme != null && (extreme == null || vc.compare(other.extreme, extreme) < 0)) {
+                    extreme = other.extreme;
+                }
+                return;
+            }
+            if (spec.kind == Kind.MAX) {
+                if (other.extreme != null && (extreme == null || vc.compare(other.extreme, extreme) > 0)) {
+                    extreme = other.extreme;
+                }
+                return;
+            }
+            if (error || other.error) {
+                error = true;
+                return;
+            }
+            if (other.count == 0) {
+                return;
+            }
+            switch (other.mode) {
+                case 0 -> addLongVal(other.longSum);
+                case 1 -> addBigIntVal(other.bigIntSum);
+                case 2 -> addDecimal(other.decSum);
+                case 3 -> addFloat(other.floatSum);
+                default -> addDouble(other.doubleSum);
+            }
+            count += other.count;
+        }
+
+        private void addLongVal(final long val) {
+            if (mode == 0) {
+                try {
+                    longSum = Math.addExact(longSum, val);
+                    return;
+                } catch (final ArithmeticException overflow) {
+                    bigIntSum = BigInteger.valueOf(longSum);
+                    mode = 1;
+                }
+            }
+            if (mode == 1) {
+                bigIntSum = bigIntSum.add(BigInteger.valueOf(val));
+            } else if (mode == 2) {
+                decSum = decSum.add(BigDecimal.valueOf(val));
+            } else if (mode == 3) {
+                floatSum += (float) val;
+            } else {
+                doubleSum += (double) val;
+            }
+        }
+
+        private void addBigIntVal(final BigInteger val) {
+            if (mode == 0) {
+                bigIntSum = BigInteger.valueOf(longSum).add(val);
+                mode = 1;
+            } else if (mode == 1) {
+                bigIntSum = bigIntSum.add(val);
+            } else if (mode == 2) {
+                decSum = decSum.add(new BigDecimal(val));
+            } else if (mode == 3) {
+                floatSum += val.floatValue();
+            } else {
+                doubleSum += val.doubleValue();
             }
         }
 
