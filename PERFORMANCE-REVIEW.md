@@ -1,5 +1,46 @@
 # Tripatha performance review
 
+## Phase 8.32 O54 adaptive hash `EXISTS` & eager partial `GROUP BY` (40/40 BSBM BI including `B04-03`, 45.2 ms / 11.82× vs Oxigraph), multi-tenant API keys, and Full-Text + GeoSPARQL benchmark
+
+**20 December 2026 · Client `1.1.15-SNAPSHOT` (Oracle GraalVM 25 PGO native executable, RocksDB)**
+
+**O54 solves BSBM BI `B04-03` (previously a 30 s timeout on Tripatha, QLever, AND Oxigraph alike) in `2,681.9 ms` (`10 rows`) — making Tripatha the only engine of the three answering all `40 / 40` BSBM BI queries (`54.4 ms` geo-mean across all 40) — while cutting the 20-comparable BSBM BI geo-mean from `51.0 → 45.2 ms` (`11.82×` faster than Oxigraph `534.0 ms`, within `1.16×` of QLever `38.9 ms`) and dropping `B04` `3.07×` (`46.4 → 15.1 ms`, `14.60×` faster than QLever and `41.20×` faster than Oxigraph). Three mechanisms drive the gain: `O54a` adaptive PO/SPO hash anti-join/semi-join for single-pattern `FILTER [NOT] EXISTS` (`BatchedExistsFilterStep`), `O54b` Yan & Larson (VLDB '95) eager partial aggregation (`EagerPartialGroupStep` + `FastGroupStep.Acc.merge`) aggregating `Tail` once per distinct join key, and `O54c` direct prefetched chain nested-loop joins (`StoreStatementPatternStep.joinOver`). Alongside O54, Tripatha adds named multi-tenant API keys (`tripatha.sparql.api-keys.<name>.*` binding callers to cell-level visibility, write stamping, cache isolation, and `/admin/**` RBAC), on-demand `POST /admin/compact`, structured JSON audit logging (`tripatha.sparql.audit-log`), developer quickstart `examples/`, `docs/USER_MANUAL.md`, and a reproducible Full-Text + GeoSPARQL benchmark (`tripatha.loader/compare-search.sh`).**
+
+### BSBM BI after O54 (`compare-20261220-130638.md`, 10.1M triples, 12-core macOS)
+
+| Template | Comparable | Tripatha O53 (ms) | Tripatha O54 (ms) | Oxigraph 0.5.14 (ms) | QLever v0.7.0 (ms) | Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| `B01` (multi-country reviews) | 3/3 | 305.9 | **259.4** | 1,771.2 | **15.4** | **6.83×** vs Oxigraph |
+| `B02` (shared features) | 3/3 | 8.6 | **8.8** | 13,774.6 | 91.8 | **1,565×** vs Oxigraph (**10.42×** vs QLever) |
+| `B03` (bounded `xsd:date`) | 3/3 | 47.3 | **47.5** | 2,312.9 | **6.4** | **48.7×** vs Oxigraph |
+| `B04` (feature price ratio) | 2/3 | 46.4 | **15.1** | 621.6 | 220.2 | **41.2×** vs Oxigraph (**14.60×** vs QLever) |
+| `B04-03` (hard feature×product) | *only Tripatha* | timeout (30 s) | **2,681.9** | timeout (30 s) | timeout (30 s) | **Only engine solving 40/40** |
+| `B05` (country ratings) | 3/3 | 9.9 | **10.2** | 16.1 | 25.1 | **1.57×** vs Oxigraph (**2.45×** vs QLever) |
+| `B06` (reviewer avg ratio) | 3/3 | 13.2 | **12.8** | **7.7** | 13.5 | **1.06×** vs QLever |
+| `B08` (vendor price ratio) | 3/3 | 1,146.3 | **1,242.5** (all 5: **443.2**) | 3,019.2 | **354.2** | **2.43×** vs Oxigraph |
+| **20-comparable geo-mean** | **20/24** | 51.0 | **45.2** | 534.0 | **38.9** | **11.82×** vs Oxigraph (`0.86×` of QLever) |
+| **All 40/40 BSBM BI queries** | **40/40** | 39/40 (59.9) | **54.4** (40/40) | 20/24 | 23/24 | **100% completion** |
+
+WatDiv 10M Complex (`C`) also reached a new record of **`46.6 ms`** (`C2` `35.7 ms`, `C3` `251.8 ms`), and BSBM Explore held **`1.1 ms`** across all `60/60` (`E05` `13.8 ms`).
+
+### Full-Text (`text:matches`) & GeoSPARQL (`geof:`) Benchmark (`tripatha.loader/compare-search.sh`)
+
+Dataset: `1,200,000` statements (`150,000` places across 25 cities with descriptions, categories, ratings, `geo:wktLiteral` points, and 80% `PUBLIC` / 20% `INTERNAL` cell-level visibility labels; `0.23 GB` compacted on disk with `text`, `textcount`, `geo`, and `entity` indexes). 8 templates × 5 instances (`40/40` exact row parity between indexed and unindexed on both authorization sets):
+
+| Template | Description | `PUBLIC,INTERNAL` Indexed (ms) | `PUBLIC,INTERNAL` Unindexed (ms) | Speedup (`PUBLIC,INTERNAL`) | `PUBLIC`-only Indexed (ms) | `PUBLIC`-only Speedup |
+|---|---|---:|---:|---:|---:|---:|
+| `G01` | `geof:distance < 2000 m` radius (37–54 rows) | **1.2** | 203.8 | **168.6×** | **1.1** | **157.8×** (`206.9×` hidden) |
+| `G02` | `geof:sfIntersects` ~3 km polygon (30–37 rows) | **0.9** | 153.8 | **160.2×** | **0.9** | **153.3×** (`214.8×` hidden) |
+| `T01` | Single selective full-text term (100 rows) | **1.2** | 109.7 | **94.5×** | **0.4** | **221.8×** (visibility-pruned) |
+| `T02` | Boolean `AND` full-text (~745 rows) | **17.9** | 102.4 | **5.7×** | **15.2** | **5.8×** |
+| `T03` | Exact 3-word phrase `"..."` (150 rows) | **3.3** | 183.6 | **55.6×** (up to **95.8×**) | **2.9** | **53.5×** |
+| `T04` | Prefix wildcard `word*` (450–15k rows) | **17.8** (`2.9` sel) | 222.0 | **12.5×** (**66.4×** sel) | **12.9** (`2.3` sel) | **14.5×** (**70.2×** sel) |
+| `T05` | `ex:city` + `maritime AND NOT cargo` | 53.2 | **15.3** | 0.29× *(city anchor smaller)* | 22.9 | 0.45× |
+| `H01` | Hybrid `text:matches` + `geof:distance` + `rating >= 4` | **32.5** | 252.5 | **7.8×** | **25.4** | **8.2×** |
+| **Overall (40/40 exact parity)** | **Geo-mean p50 across all 40 queries** | **6.3** | **123.9** | **19.70×** | **4.3** | **23.46×** |
+
+*Note on `T05`:* `ex:city` matches 6,000 places while `"maritime"` matches 14,600 postings; `IndexSearchOptimizer` currently prefers the text index over the smaller city anchor when both are present — recorded transparently for future cost-based text-vs-pattern comparison.
+
 ## Phase 8.31 O53 direct prefetched joins, fast decimal parser & IRI BatchLookup (1,170 req/s @ 32c, 2.0 ms WatDiv, 51.0 ms BSBM BI / 10.47× vs Oxigraph), SERVICE federation, and /docs
 
 **20 December 2026 · Client `1.1.14-SNAPSHOT` (Oracle GraalVM 25 PGO native executable, RocksDB)**
@@ -1199,7 +1240,7 @@ The full RocksDB sweep passed 90 input and strategy checks across 37 templates, 
 
 **13 December 2026 · Phase 8.2 working tree · Java 25 · 10M generated triples on RocksDB**
 
-The [new prefetch policy](ARCH.md#2029-checking-a-required-pattern-before-prefetch-o38) is opt-in. The existing merge rule gets the first choice. If a star still needs separate lookups, the planner can check one required condition before fetching the remaining attributes. The [benchmark commands](tripatha.loader/README.md#comparing-prefetch-strategies) compare the four strategies on the same store.
+The [new prefetch policy](docs/ARCH.md#2029-checking-a-required-pattern-before-prefetch-o38) is opt-in. The existing merge rule gets the first choice. If a star still needs separate lookups, the planner can check one required condition before fetching the remaining attributes. The [benchmark commands](tripatha.loader/README.md#comparing-prefetch-strategies) compare the four strategies on the same store.
 
 ### Results
 
@@ -1323,7 +1364,7 @@ After extracting counter selection into `PatternConstants`, I compared both buil
 
 The [HTTP driver](tripatha.loader/README.md#http-concurrency) compared the JVM endpoint with the saved Phase 6 signatures for all 29 JoinBench SELECT templates and eight additional queries. Both fixed and adaptive lookups preserved column order, row counts and the digest of sorted rows, including duplicates. This check ignores row order. The extra queries also passed with tracing enabled.
 
-The [automated regression checks](ARCH.md#19-test-infrastructure) use smaller fixtures on each backend. They verify query results and storage work independently of machine speed. For a trace to count as complete, every scan must have a matching end event and no scan may still be open when the query finishes.
+The [automated regression checks](docs/ARCH.md#19-test-infrastructure) use smaller fixtures on each backend. They verify query results and storage work independently of machine speed. For a trace to count as complete, every scan must have a matching end event and no scan may still be open when the query finishes.
 
 ### Phase 7 local verification
 
@@ -1513,7 +1554,7 @@ Each store passed verification on 2,000 entities and 14,943 visible statements. 
 
 A fresh MiniAccumulo cluster received a Spark `local[4]` build with a 3 GiB heap, 12 generator tasks, 32 MB target files and `spark.shuffle.sort.bypassMergeThreshold=1`. Two writes of 1,000,222 statements each produced 6,868,850 cells in 44 files, with 9,359,176 shuffle records and no reported spills. The first write took 12.4 s and the repeat took 9.1 s, including planning. One import took 2.7 s and the same 2,000-entity verification passed. The difference between the two writes includes JVM warm-up.
 
-Keep page sorting (O30). This run exercised the current sorter. The comparative evidence is the earlier 10M experiment in [ARCH §20.6.8](ARCH.md#2068-the-spark-builds-sort-keys-as-bytes-sorted-in-sparks-memory-pages-o30), where reduce-stage GC fell from 72–166 s to 5–9 s. The local run cannot establish distributed throughput or spill performance.
+Keep page sorting (O30). This run exercised the current sorter. The comparative evidence is the earlier 10M experiment in [ARCH §20.6.8](docs/ARCH.md#2068-the-spark-builds-sort-keys-as-bytes-sorted-in-sparks-memory-pages-o30), where reduce-stage GC fell from 72–166 s to 5–9 s. The local run cannot establish distributed throughput or spill performance.
 
 #### What the counter implementations save
 
@@ -1532,7 +1573,7 @@ O35 used the project's `ReferenceCounterBatch` as its baseline. O32 compared a `
 
 HBase integration tests overlapped the scale, ingestion and isolated counter measurements. Use those timings as directional evidence. The initial 10M query comparisons and the HTTP trials ran separately from the HBase suite. This review used synthetic data on one machine. It did not measure cold disks, a remote network or a sustained production workload.
 
-No distributed 100M, 500M or 1B run was made. No dedicated cluster was supplied and the machine had about 35 GiB free. For capacity planning only, the earlier compacted 500M cluster result in [ARCH §20.1](ARCH.md#201-words-measurements-and-where-tripatha-stands) gives 145.8 bytes per triple with all three indexes. At that density, one copy of a trillion triples would take about 146 TB before replication, compaction headroom and temporary files. It gives no latency or throughput guarantee.
+No distributed 100M, 500M or 1B run was made. No dedicated cluster was supplied and the machine had about 35 GiB free. For capacity planning only, the earlier compacted 500M cluster result in [ARCH §20.1](docs/ARCH.md#201-words-measurements-and-where-tripatha-stands) gives 145.8 bytes per triple with all three indexes. At that density, one copy of a trillion triples would take about 146 TB before replication, compaction headroom and temporary files. It gives no latency or throughput guarantee.
 
 Recommended follow-up experiments, in order of priority, are below. Phase 5 made no code or default changes.
 

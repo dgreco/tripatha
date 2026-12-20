@@ -172,6 +172,128 @@ final class StoreStatementPatternStep implements QueryEvaluationStep {
         return out;
     }
 
+    /**
+     * Creates a direct nested-loop join step over a prefetched left driver (used by
+     * {@code EntityPrefetchStep} chains, ARCH.md 20.3.22, O54c) that binds matching cached
+     * statements without allocating per-row {@code JoinIterator} or {@code SingletonBindingIteration}
+     * wrappers.
+     */
+    QueryEvaluationStep joinOver(final QueryEvaluationStep left) {
+        return bindings -> new DirectNestedJoinIteration(left.evaluate(bindings));
+    }
+
+    private final class DirectNestedJoinIteration implements CloseableIteration<BindingSet> {
+        private final CloseableIteration<BindingSet> leftRows;
+        private BindingSet currentLeft;
+        private boolean curSFree;
+        private boolean curPFree;
+        private boolean curOFree;
+        private List<Statement> cachedList;
+        private int cachedIdx;
+        private CloseableIteration<? extends Statement> rawIter;
+        private BindingSet next;
+        private volatile boolean closed;
+
+        DirectNestedJoinIteration(final CloseableIteration<BindingSet> leftRows) {
+            this.leftRows = leftRows;
+        }
+
+        @Override
+        public boolean hasNext() throws QueryEvaluationException {
+            if (closed) {
+                return false;
+            }
+            if (next != null) {
+                return true;
+            }
+            while (!closed) {
+                if (cachedList != null) {
+                    final int sz = cachedList.size();
+                    while (cachedIdx < sz) {
+                        final BindingSet bound = bind(currentLeft, curSFree, curPFree, curOFree, cachedList.get(cachedIdx++));
+                        if (bound != null) {
+                            next = bound;
+                            return true;
+                        }
+                    }
+                    cachedList = null;
+                }
+                if (rawIter != null) {
+                    while (!closed && rawIter.hasNext()) {
+                        final BindingSet bound = bind(currentLeft, curSFree, curPFree, curOFree, rawIter.next());
+                        if (bound != null) {
+                            next = bound;
+                            return true;
+                        }
+                    }
+                    final CloseableIteration<? extends Statement> toClose = rawIter;
+                    rawIter = null;
+                    toClose.close();
+                }
+                if (closed || !leftRows.hasNext()) {
+                    return false;
+                }
+                final BindingSet leftRow = leftRows.next();
+                final Value sv = sConst != null ? sConst : (sGet != null ? sGet.apply(leftRow) : null);
+                if (sv != null && !(sv instanceof Resource)) {
+                    continue;
+                }
+                final Value pv = pConst != null ? pConst : (pGet != null ? pGet.apply(leftRow) : null);
+                if (pv != null && !(pv instanceof IRI)) {
+                    continue;
+                }
+                final Value ov = oConst != null ? oConst : (oGet != null ? oGet.apply(leftRow) : null);
+                currentLeft = leftRow;
+                curSFree = sv == null;
+                curPFree = pv == null;
+                curOFree = ov == null;
+                final List<Statement> cached = source.getCachedStatements((Resource) sv, (IRI) pv, ov);
+                if (cached != null) {
+                    if (!cached.isEmpty()) {
+                        cachedList = cached;
+                        cachedIdx = 0;
+                    }
+                } else {
+                    rawIter = source.getStatements((Resource) sv, (IRI) pv, ov);
+                }
+            }
+            return false;
+        }
+
+        @Override
+        public BindingSet next() throws QueryEvaluationException {
+            if (!hasNext()) {
+                throw new NoSuchElementException();
+            }
+            final BindingSet out = next;
+            next = null;
+            return out;
+        }
+
+        @Override
+        public void remove() {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void close() throws QueryEvaluationException {
+            if (!closed) {
+                closed = true;
+                next = null;
+                cachedList = null;
+                try {
+                    final CloseableIteration<? extends Statement> r = rawIter;
+                    rawIter = null;
+                    if (r != null) {
+                        r.close();
+                    }
+                } finally {
+                    leftRows.close();
+                }
+            }
+        }
+    }
+
     private static final class SingletonBindingIteration implements CloseableIteration<BindingSet> {
         private BindingSet value;
 

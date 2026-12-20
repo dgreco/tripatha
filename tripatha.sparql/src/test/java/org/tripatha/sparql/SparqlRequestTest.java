@@ -54,7 +54,8 @@ class SparqlRequestTest {
         final var cache = new QueryResultCache(properties);
         final var ops = new SparqlOperations(repository, properties, metrics, cache);
         final var controller = new SparqlController(ops, properties,
-                mock(TraceHub.class), metrics, new ServiceDescriptionController(ops, properties), cache);
+                mock(TraceHub.class), metrics, new ServiceDescriptionController(ops, properties), cache,
+                new AuditLogger(properties));
         final var params = new LinkedMultiValueMap<String, String>();
         params.add("query", "ASK {}");
         for (final var pair : Map.of("timeout", "0", "default-graph-uri", "relative", "auths", "C", "visibility", "A").entrySet()) {

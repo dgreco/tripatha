@@ -36,15 +36,16 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
+import jakarta.servlet.http.HttpServletRequest;
+
 /**
- * Online hot-backup and backup-lifecycle endpoints ({@code POST /admin/backup} and
- * {@code GET /admin/backups}).
- *
- * <p>Disabled by default until {@code tripatha.sparql.backup-dir} is configured. Creates a
- * zero-downtime RocksDB {@code Checkpoint} directory under {@code backup-dir}, optionally prunes
- * oldest checkpoints beyond {@code tripatha.sparql.backup-retain}, and returns
- * {@code {"path":"...","elapsedMs":M,"pruned":K}}. Backends without local checkpoints return
- * {@code 501}.
+ * Operational administration endpoints:
+ * <ul>
+ *   <li>{@code GET /admin/backups} and {@code POST /admin/backup}: online RocksDB hot-backup
+ *       checkpoints with retention pruning (requires {@code tripatha.sparql.backup-dir}).</li>
+ *   <li>{@code POST /admin/compact?wait=true|false}: triggers flush + major compaction across
+ *       every existing store table via {@code TableAdmin.compact} (RocksDB, Accumulo, HBase).</li>
+ * </ul>
  */
 @RestController
 public class AdminBackupController {
@@ -54,12 +55,14 @@ public class AdminBackupController {
     private final SparqlOperations operations;
     private final RyaProperties.Sparql settings;
     private final MetricsCollector metrics;
+    private final AuditLogger audit;
 
     public AdminBackupController(final SparqlOperations operations, final RyaProperties props,
-            final MetricsCollector metrics) {
+            final MetricsCollector metrics, final AuditLogger audit) {
         this.operations = operations;
         this.settings = props.sparql();
         this.metrics = metrics;
+        this.audit = audit;
     }
 
     @GetMapping(path = "/admin/backups", produces = MediaType.APPLICATION_JSON_VALUE)
@@ -84,7 +87,8 @@ public class AdminBackupController {
     }
 
     @PostMapping(path = "/admin/backup", produces = MediaType.APPLICATION_JSON_VALUE)
-    public ResponseEntity<String> backup(@RequestParam(value = "name", required = false) final String name) throws IOException {
+    public ResponseEntity<String> backup(final HttpServletRequest request,
+            @RequestParam(value = "name", required = false) final String name) throws IOException {
         final Path baseDir = configuredBaseDir();
         final String snapshotName = StringUtils.hasText(name) ? name.trim() : "backup-" + TS.format(Instant.now());
         if (!SAFE_NAME.matcher(snapshotName).matches() || snapshotName.contains("..")) {
@@ -97,28 +101,67 @@ public class AdminBackupController {
         }
         final long t0 = System.nanoTime();
         final boolean supported;
+        String status = "error";
         try {
             supported = operations.backup(target);
+            if (!supported) {
+                metrics.backupFinished(false);
+                status = "unsupported";
+                return ResponseEntity.status(HttpStatus.NOT_IMPLEMENTED)
+                        .contentType(MediaType.TEXT_PLAIN)
+                        .body("Online checkpoint backup is not supported by this storage backend");
+            }
+            final int pruned = pruneOldBackups(baseDir, target);
+            metrics.backupFinished(true);
+            status = "ok";
+            final long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+            return ResponseEntity.ok()
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body("{\"path\":\"" + jsonEscape(target.toString()) + "\",\"elapsedMs\":" + elapsedMs
+                            + ",\"pruned\":" + pruned + "}\n");
         } catch (final IllegalArgumentException e) {
             metrics.backupFinished(false);
             throw new SparqlRequestException(HttpStatus.CONFLICT, e.getMessage());
         } catch (final RuntimeException e) {
             metrics.backupFinished(false);
             throw e;
+        } finally {
+            audit.record(request, "admin_backup", List.of(), status, null,
+                    (System.nanoTime() - t0) / 1_000_000L, snapshotName);
         }
-        if (!supported) {
-            metrics.backupFinished(false);
-            return ResponseEntity.status(HttpStatus.NOT_IMPLEMENTED)
-                    .contentType(MediaType.TEXT_PLAIN)
-                    .body("Online checkpoint backup is not supported by this storage backend");
+    }
+
+    @PostMapping(path = "/admin/compact", produces = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<String> compact(final HttpServletRequest request,
+            @RequestParam(value = "wait", defaultValue = "true") final boolean wait) {
+        final RyaProperties.Sparql eff = ApiKeyPrincipal.effectiveSettings(request, settings);
+        if (eff.readOnly()) {
+            throw new SparqlRequestException(HttpStatus.FORBIDDEN,
+                    settings.readOnly()
+                            ? "This endpoint is configured as read-only (tripatha.sparql.read-only=true)"
+                            : "This API key is configured as read-only");
         }
-        final int pruned = pruneOldBackups(baseDir, target);
-        metrics.backupFinished(true);
-        final long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
-        return ResponseEntity.ok()
-                .contentType(MediaType.APPLICATION_JSON)
-                .body("{\"path\":\"" + jsonEscape(target.toString()) + "\",\"elapsedMs\":" + elapsedMs
-                        + ",\"pruned\":" + pruned + "}\n");
+        final long t0 = System.nanoTime();
+        String status = "error";
+        List<String> tables = List.of();
+        try {
+            tables = operations.compact(wait);
+            status = "ok";
+            final long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+            final StringBuilder json = new StringBuilder();
+            json.append("{\"tables\":[");
+            for (int i = 0; i < tables.size(); i++) {
+                if (i > 0) {
+                    json.append(',');
+                }
+                json.append('"').append(jsonEscape(tables.get(i))).append('"');
+            }
+            json.append("],\"wait\":").append(wait).append(",\"elapsedMs\":").append(elapsedMs).append("}\n");
+            return ResponseEntity.ok().contentType(MediaType.APPLICATION_JSON).body(json.toString());
+        } finally {
+            audit.record(request, "admin_compact", List.of(), status, null,
+                    (System.nanoTime() - t0) / 1_000_000L, "tables=" + tables.size() + " wait=" + wait);
+        }
     }
 
     private Path configuredBaseDir() {

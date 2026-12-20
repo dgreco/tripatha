@@ -147,6 +147,13 @@ public class BatchedExistsFilterIT extends RyaSailITBase {
                   FILTER EXISTS { GRAPH <urn:g1> { ?p <urn:inGraph> <urn:yes> } }
                 }""",
                 """
+                SELECT ?f (COUNT(?t) AS ?cnt) WHERE {
+                  { SELECT DISTINCT ?f WHERE { ?x <urn:feature> ?f } }
+                  ?p a <urn:Product> .
+                  FILTER NOT EXISTS { ?p <urn:feature> ?f }
+                  ?p <urn:tag> ?t .
+                } GROUP BY ?f""",
+                """
                 SELECT ?p ?f WHERE {
                   { SELECT DISTINCT ?f WHERE { ?x <urn:feature> ?f } }
                   ?p a <urn:Product> .

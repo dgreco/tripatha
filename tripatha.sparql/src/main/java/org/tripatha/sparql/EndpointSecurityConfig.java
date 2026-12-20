@@ -18,7 +18,9 @@ package org.tripatha.sparql;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -75,30 +77,58 @@ public class EndpointSecurityConfig {
 
     @Bean
     OncePerRequestFilter tripathaApiKeyFilter(final RyaProperties props) {
-        final String key = props.sparql().apiKey();
-        final byte[] expected = StringUtils.hasText(key) ? key.trim().getBytes(StandardCharsets.UTF_8) : null;
+        final List<KeyEntry> keys = new ArrayList<>();
+        final String single = props.sparql().apiKey();
+        if (StringUtils.hasText(single)) {
+            keys.add(new KeyEntry(single.trim().getBytes(StandardCharsets.UTF_8), ApiKeyPrincipal.legacyKey()));
+        }
+        for (final Map.Entry<String, RyaProperties.ApiKey> e : props.sparql().apiKeys().entrySet()) {
+            keys.add(new KeyEntry(
+                    e.getValue().secret().trim().getBytes(StandardCharsets.UTF_8),
+                    ApiKeyPrincipal.forTenant(e.getKey(), e.getValue())));
+        }
         return new OncePerRequestFilter() {
             @Override
             protected void doFilterInternal(final HttpServletRequest request, final HttpServletResponse response,
                     final FilterChain chain) throws ServletException, IOException {
-                if (expected == null || "OPTIONS".equalsIgnoreCase(request.getMethod())) {
+                if (keys.isEmpty() || "OPTIONS".equalsIgnoreCase(request.getMethod())) {
                     chain.doFilter(request, response);
                     return;
                 }
                 final String path = request.getRequestURI();
-                if (!path.equals("/sparql") && !path.startsWith("/sparql/") && !path.startsWith("/admin/")) {
+                final boolean isAdmin = path.startsWith("/admin/");
+                if (!path.equals("/sparql") && !path.startsWith("/sparql/") && !isAdmin) {
                     chain.doFilter(request, response);
                     return;
                 }
                 final String provided = extractKey(request);
-                if (provided == null || !MessageDigest.isEqual(expected, provided.getBytes(StandardCharsets.UTF_8))) {
+                ApiKeyPrincipal matched = null;
+                if (provided != null) {
+                    final byte[] candidate = provided.getBytes(StandardCharsets.UTF_8);
+                    // Always compare against every configured key in constant time to avoid timing leaks.
+                    for (final KeyEntry entry : keys) {
+                        if (MessageDigest.isEqual(entry.secretBytes(), candidate) && matched == null) {
+                            matched = entry.principal();
+                        }
+                    }
+                }
+                if (matched == null) {
                     response.setHeader(HttpHeaders.WWW_AUTHENTICATE, "Bearer realm=\"Tripatha\"");
                     response.sendError(HttpServletResponse.SC_UNAUTHORIZED, "Missing or invalid API key");
                     return;
                 }
+                if (isAdmin && !matched.allowAdmin()) {
+                    response.sendError(HttpServletResponse.SC_FORBIDDEN,
+                            "API key '" + matched.name() + "' is not authorized for /admin/** operations");
+                    return;
+                }
+                request.setAttribute(ApiKeyPrincipal.REQUEST_ATTR, matched);
                 chain.doFilter(request, response);
             }
         };
+    }
+
+    private record KeyEntry(byte[] secretBytes, ApiKeyPrincipal principal) {
     }
 
     private static String extractKey(final HttpServletRequest request) {

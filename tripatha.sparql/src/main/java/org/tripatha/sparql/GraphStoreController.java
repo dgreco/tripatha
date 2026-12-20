@@ -64,21 +64,25 @@ public class GraphStoreController {
     private final SparqlOperations operations;
     private final RyaProperties.Sparql settings;
     private final MetricsCollector metrics;
+    private final AuditLogger audit;
 
     public GraphStoreController(final SparqlOperations operations, final RyaProperties props,
-            final MetricsCollector metrics) {
+            final MetricsCollector metrics, final AuditLogger audit) {
         this.operations = operations;
         this.settings = props.sparql();
         this.metrics = metrics;
+        this.audit = audit;
     }
 
     @GetMapping
-    public void get(@RequestParam final MultiValueMap<String, String> params,
+    public void get(final HttpServletRequest request,
+            @RequestParam final MultiValueMap<String, String> params,
             @RequestHeader(value = HttpHeaders.ACCEPT, required = false) final String accept,
             final HttpServletResponse response) throws IOException {
+        final RyaProperties.Sparql eff = ApiKeyPrincipal.effectiveSettings(request, settings);
         final IRI graph = targetGraph(params);
         final var selected = GRAPH_FORMATS.choose(accept);
-        final SparqlRequest req = SparqlRequest.parse(params, settings, false);
+        final SparqlRequest req = SparqlRequest.parse(params, eff, false);
         final long t0 = System.nanoTime();
         metrics.queryStarted();
         String status = "error";
@@ -90,16 +94,21 @@ public class GraphStoreController {
             }
             status = "ok";
         } finally {
-            metrics.queryFinished(status, System.nanoTime() - t0);
+            final long elapsedNanos = System.nanoTime() - t0;
+            metrics.queryFinished(status, elapsedNanos);
+            audit.record(request, "gsp_get", req.authorizations(), status, null, elapsedNanos / 1_000_000L,
+                    graph == null ? "default" : graph.stringValue());
         }
     }
 
     @RequestMapping(method = RequestMethod.HEAD)
-    public ResponseEntity<Void> head(@RequestParam final MultiValueMap<String, String> params,
+    public ResponseEntity<Void> head(final HttpServletRequest request,
+            @RequestParam final MultiValueMap<String, String> params,
             @RequestHeader(value = HttpHeaders.ACCEPT, required = false) final String accept) {
+        final RyaProperties.Sparql eff = ApiKeyPrincipal.effectiveSettings(request, settings);
         final IRI graph = targetGraph(params);
         final var selected = GRAPH_FORMATS.choose(accept);
-        final SparqlRequest req = SparqlRequest.parse(params, settings, false);
+        final SparqlRequest req = SparqlRequest.parse(params, eff, false);
         if (!operations.graphExists(graph, req)) {
             return ResponseEntity.notFound().build();
         }
@@ -125,13 +134,18 @@ public class GraphStoreController {
     }
 
     @DeleteMapping
-    public ResponseEntity<Void> delete(@RequestParam final MultiValueMap<String, String> params) {
-        if (settings.readOnly()) {
+    public ResponseEntity<Void> delete(final HttpServletRequest request,
+            @RequestParam final MultiValueMap<String, String> params) {
+        final RyaProperties.Sparql eff = ApiKeyPrincipal.effectiveSettings(request, settings);
+        if (eff.readOnly()) {
             throw new SparqlRequestException(HttpStatus.FORBIDDEN,
-                    "This endpoint is configured as read-only (tripatha.sparql.read-only=true)");
+                    settings.readOnly()
+                            ? "This endpoint is configured as read-only (tripatha.sparql.read-only=true)"
+                            : "This API key is configured as read-only");
         }
         final IRI graph = targetGraph(params);
-        final SparqlRequest req = SparqlRequest.parse(params, settings, true);
+        final SparqlRequest req = SparqlRequest.parse(params, eff, true);
+        final long t0 = System.nanoTime();
         String status = "error";
         try {
             if (!operations.dropGraph(graph, req)) {
@@ -142,15 +156,20 @@ public class GraphStoreController {
             return ResponseEntity.noContent().build();
         } finally {
             metrics.updateFinished(status);
+            audit.record(request, "gsp_delete", req.authorizations(), status, null,
+                    (System.nanoTime() - t0) / 1_000_000L, graph == null ? "default" : graph.stringValue());
         }
     }
 
     private ResponseEntity<String> writeGraph(final HttpServletRequest request,
             final MultiValueMap<String, String> params, final String contentType, final String contentEncoding,
             final boolean replace) throws IOException {
-        if (settings.readOnly()) {
+        final RyaProperties.Sparql eff = ApiKeyPrincipal.effectiveSettings(request, settings);
+        if (eff.readOnly()) {
             throw new SparqlRequestException(HttpStatus.FORBIDDEN,
-                    "This endpoint is configured as read-only (tripatha.sparql.read-only=true)");
+                    settings.readOnly()
+                            ? "This endpoint is configured as read-only (tripatha.sparql.read-only=true)"
+                            : "This API key is configured as read-only");
         }
         final IRI graph = targetGraph(params);
         final RDFFormat format = DataIngestController.resolveFormat(contentType);
@@ -161,15 +180,16 @@ public class GraphStoreController {
                     .body("Unsupported Content-Type. Supported RDF formats: " + DataIngestController.ACCEPTED);
         }
         final boolean gzip = DataIngestController.isGzip(contentEncoding);
-        final String visibility = DataIngestController.parseVisibility(SparqlRequest.optional(params, "visibility"), settings);
+        final String visibility = DataIngestController.parseVisibility(SparqlRequest.optional(params, "visibility"), eff);
         final String base = DataIngestController.parseBase(SparqlRequest.optional(params, "base"));
-        final SparqlRequest req = SparqlRequest.parse(params, settings, true);
+        final SparqlRequest req = SparqlRequest.parse(params, eff, true);
 
         final long t0 = System.nanoTime();
         String status = "error";
+        long statements = 0;
         try (InputStream raw = request.getInputStream();
                 InputStream in = gzip ? new GZIPInputStream(raw, 1 << 16) : raw) {
-            final long statements = replace
+            statements = replace
                     ? operations.replaceGraph(graph, in, format, base, visibility, req)
                     : operations.ingest(in, format, base, graph, true, visibility);
             status = "ok";
@@ -178,7 +198,10 @@ public class GraphStoreController {
                     .contentType(MediaType.APPLICATION_JSON)
                     .body("{\"statements\":" + statements + ",\"elapsedMs\":" + elapsedMs + "}\n");
         } finally {
+            final long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
             metrics.updateFinished(status);
+            audit.record(request, replace ? "gsp_put" : "gsp_post", req.authorizations(), status, null, elapsedMs,
+                    "statements=" + statements + " graph=" + (graph == null ? "default" : graph.stringValue()));
         }
     }
 

@@ -164,6 +164,30 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
         return store != null && store.checkpoint(target);
     }
 
+    /**
+     * Flushes pending writes and triggers major compaction on every existing table belonging to
+     * this store's prefix, returning the compacted table names.
+     */
+    public List<String> compact(final boolean wait) {
+        if (!isInitialized.get() || store == null || tables == null) {
+            return List.of();
+        }
+        flush();
+        final TableAdmin admin = store.tables();
+        final List<String> candidates = List.of(
+                tables.getSpo(), tables.getPo(), tables.getOsp(),
+                tables.getEval(), tables.getGraphs(), tables.getNs(),
+                tables.getText(), tables.getTextCount(), tables.getGeo(), tables.getEntity());
+        final List<String> compacted = new ArrayList<>();
+        for (final String table : candidates) {
+            if (table != null && admin.exists(table)) {
+                admin.compact(table, wait);
+                compacted.add(table);
+            }
+        }
+        return compacted;
+    }
+
     @Override
     public synchronized void init() {
         if (isInitialized.get()) {
