@@ -52,12 +52,14 @@ public class ShaclValidationController {
     private final SparqlOperations operations;
     private final RyaProperties.Sparql settings;
     private final MetricsCollector metrics;
+    private final AuditLogger audit;
 
     public ShaclValidationController(final SparqlOperations operations, final RyaProperties props,
-            final MetricsCollector metrics) {
+            final MetricsCollector metrics, final AuditLogger audit) {
         this.operations = operations;
         this.settings = props.sparql();
         this.metrics = metrics;
+        this.audit = audit;
     }
 
     @PostMapping("/sparql/validate")
@@ -81,24 +83,30 @@ public class ShaclValidationController {
         if (hasDefault && hasGraph) {
             throw new SparqlRequestException(HttpStatus.BAD_REQUEST, "Specify at most one of 'default' or 'graph=<iri>'");
         }
+        final RyaProperties.Sparql eff = ApiKeyPrincipal.effectiveSettings(request, settings);
         final IRI graph = hasGraph ? DataIngestController.parseGraph(SparqlRequest.single(params, "graph")) : null;
         final String base = DataIngestController.parseBase(SparqlRequest.optional(params, "base"));
         final var selected = REPORT_FORMATS.choose(accept);
-        final SparqlRequest req = SparqlRequest.parse(params, settings, false);
+        final SparqlRequest req = SparqlRequest.parse(params, eff, false);
 
         final long t0 = System.nanoTime();
         metrics.queryStarted();
         String status = "error";
+        Boolean conforms = null;
         try (InputStream raw = request.getInputStream();
                 InputStream in = gzip ? new GZIPInputStream(raw, 1 << 16) : raw) {
             final SparqlOperations.ShaclReport report = operations.validateShacl(in, shapesFormat, base, graph, hasDefault, req);
             status = "ok";
+            conforms = report.conforms();
             response.setHeader("X-SHACL-Conforms", Boolean.toString(report.conforms()));
             response.setContentType(selected.type().toString());
             Rio.write(report.reportModel(), response.getOutputStream(), selected.format());
             response.flushBuffer();
         } finally {
-            metrics.queryFinished(status, System.nanoTime() - t0);
+            final long elapsedNanos = System.nanoTime() - t0;
+            metrics.queryFinished(status, elapsedNanos);
+            audit.record(request, "validate", req.authorizations(), status, null, elapsedNanos / 1_000_000L,
+                    "conforms=" + conforms + (graph != null ? " graph=" + graph : (hasDefault ? " graph=default" : "")));
         }
     }
 }

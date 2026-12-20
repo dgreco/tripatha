@@ -205,7 +205,8 @@ public record RyaProperties(
      * @param allowTrace whether a request may be traced ({@code trace} parameter and the
      *        {@code /sparql/trace} stream), showing the storage operations it causes.
      * @param readOnly when {@code true}, rejects SPARQL updates, bulk ingest, and Graph Store writes with HTTP 403.
-     * @param apiKey optional shared secret required via {@code Authorization: Bearer <key>} or {@code X-API-Key: <key>} on {@code /sparql/**} and {@code /admin/**}.
+     * @param apiKey optional single shared secret required via {@code Authorization: Bearer <key>} or {@code X-API-Key: <key>} on {@code /sparql/**} and {@code /admin/**}.
+     * @param apiKeys optional map of named multi-tenant API keys ({@code tripatha.sparql.api-keys.<name>.*}) mapping each caller to cell-level visibility authorizations, default write visibility, read-only mode, and admin permissions.
      * @param corsAllowedOrigins optional CORS allowed origins for {@code /sparql/**} and {@code /metrics}.
      * @param backupDir optional directory under which {@code POST /admin/backup} creates online checkpoints (empty disables online backup).
      * @param backupRetain maximum number of checkpoint subdirectories to retain under {@code backup-dir} ({@code 0} = keep all).
@@ -214,6 +215,7 @@ public record RyaProperties(
      * @param resultCacheMb optional bounded write-invalidating SPARQL query result cache size in MiB ({@code 0} = disabled).
      * @param allowFederation whether SPARQL 1.1 {@code SERVICE} federated queries to remote HTTP endpoints are enabled (default {@code false}).
      * @param federationAllowedHosts optional allowlist of remote hostnames or {@code *.suffix} patterns permitted for {@code SERVICE} calls (when empty, private/local/metadata IPs are blocked).
+     * @param auditLog when {@code true}, emits structured single-line JSON audit records under logger {@code org.tripatha.sparql.audit}.
      */
     public record Sparql(
             @DefaultValue List<String> authorizations,
@@ -224,6 +226,7 @@ public record RyaProperties(
             @DefaultValue("true") boolean allowTrace,
             @DefaultValue("false") boolean readOnly,
             @DefaultValue("") String apiKey,
+            @DefaultValue Map<String, ApiKey> apiKeys,
             @DefaultValue List<String> corsAllowedOrigins,
             @DefaultValue("") String backupDir,
             @DefaultValue("0") int backupRetain,
@@ -231,9 +234,11 @@ public record RyaProperties(
             @DefaultValue("0s") Duration slowQueryThreshold,
             @DefaultValue("0") int resultCacheMb,
             @DefaultValue("false") boolean allowFederation,
-            @DefaultValue List<String> federationAllowedHosts) {
+            @DefaultValue List<String> federationAllowedHosts,
+            @DefaultValue("false") boolean auditLog) {
         public Sparql {
             authorizations = List.copyOf(authorizations);
+            apiKeys = apiKeys == null ? Map.of() : Map.copyOf(apiKeys);
             corsAllowedOrigins = corsAllowedOrigins == null ? List.of() : List.copyOf(corsAllowedOrigins);
             federationAllowedHosts = federationAllowedHosts == null ? List.of() : List.copyOf(federationAllowedHosts);
             if (StringUtils.hasText(defaultVisibility)) {
@@ -242,6 +247,14 @@ public record RyaProperties(
                 } catch (final IllegalArgumentException e) {
                     throw new IllegalArgumentException("Invalid tripatha.sparql.default-visibility expression", e);
                 }
+            }
+            for (final Map.Entry<String, ApiKey> entry : apiKeys.entrySet()) {
+                final String name = entry.getKey();
+                final ApiKey keySpec = entry.getValue();
+                Assert.hasText(name, "tripatha.sparql.api-keys key name must not be blank");
+                Assert.notNull(keySpec, "tripatha.sparql.api-keys." + name + " must not be null");
+                Assert.isTrue(authorizations.containsAll(keySpec.authorizations()),
+                        "tripatha.sparql.api-keys." + name + ".authorizations must be a subset of tripatha.sparql.authorizations");
             }
             checkTimeout("query-timeout", queryTimeout);
             checkTimeout("max-query-timeout", maxQueryTimeout);
@@ -255,6 +268,37 @@ public record RyaProperties(
         private static void checkTimeout(final String name, final Duration duration) {
             Assert.isTrue(!duration.isNegative() && duration.getNano() == 0 && duration.toSeconds() <= Integer.MAX_VALUE,
                     "tripatha.sparql." + name + " must be a whole number of seconds between 0 and " + Integer.MAX_VALUE);
+        }
+    }
+
+    /**
+     * Named multi-tenant API key specification ({@code tripatha.sparql.api-keys.<name>.*}).
+     *
+     * @param secret shared secret presented in {@code Authorization: Bearer <secret>} or {@code X-API-Key: <secret>}.
+     * @param authorizations cell-level visibility labels this tenant may read (subset of {@code tripatha.sparql.authorizations}; empty = unlabeled cells only).
+     * @param defaultVisibility visibility expression stamped onto every statement written by this tenant (empty inherits endpoint default).
+     * @param readOnly when {@code true}, rejects all write operations from this tenant with HTTP 403.
+     * @param allowRequestVisibility whether this tenant may override write visibility via {@code visibility=}.
+     * @param allowAdmin whether this tenant may invoke {@code /admin/**} endpoints (backup, compact); default {@code false}.
+     */
+    public record ApiKey(
+            String secret,
+            @DefaultValue List<String> authorizations,
+            @DefaultValue("") String defaultVisibility,
+            @DefaultValue("false") boolean readOnly,
+            @DefaultValue("false") boolean allowRequestVisibility,
+            @DefaultValue("false") boolean allowAdmin) {
+        public ApiKey {
+            Assert.hasText(secret, "tripatha.sparql.api-keys.*.secret must not be blank");
+            authorizations = authorizations == null ? List.of() : List.copyOf(authorizations);
+            defaultVisibility = defaultVisibility == null ? "" : defaultVisibility.trim();
+            if (StringUtils.hasText(defaultVisibility)) {
+                try {
+                    VisibilityExpression.parse(defaultVisibility);
+                } catch (final IllegalArgumentException e) {
+                    throw new IllegalArgumentException("Invalid tripatha.sparql.api-keys.*.default-visibility expression", e);
+                }
+            }
         }
     }
 }

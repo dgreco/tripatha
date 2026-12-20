@@ -418,6 +418,17 @@ final class SparqlOperations {
         return false;
     }
 
+    /** Flushes pending writes and compacts every table belonging to this store's prefix. */
+    List<String> compact(final boolean wait) {
+        if (!(repository.getSail() instanceof RdfCloudTripleStore<?> sail)) {
+            throw new IllegalStateException("Not a Tripatha repository");
+        }
+        if (sail.getRyaDAO() instanceof RyaStoreDAO dao) {
+            return dao.compact(wait);
+        }
+        return List.of();
+    }
+
     /** Returns up to {@code limit} visible named graph IRIs for the W3C SPARQL Service Description. */
     List<IRI> namedGraphs(final SparqlRequest request, final int limit) {
         final List<IRI> out = new ArrayList<>();

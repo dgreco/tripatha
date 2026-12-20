@@ -88,7 +88,8 @@ public class ServiceDescriptionController {
     void write(final HttpServletRequest request, final MultiValueMap<String, String> params, final String accept,
             final HttpServletResponse response) throws IOException {
         final var selected = RDF_FORMATS.choose(accept);
-        final SparqlRequest req = SparqlRequest.parse(params, props.sparql(), false);
+        final RyaProperties.Sparql eff = ApiKeyPrincipal.effectiveSettings(request, props.sparql());
+        final SparqlRequest req = SparqlRequest.parse(params, eff, false);
         final List<IRI> graphs = operations.namedGraphs(req, MAX_LISTED_GRAPHS);
 
         final ValueFactory vf = SimpleValueFactory.getInstance();
@@ -102,7 +103,7 @@ public class ServiceDescriptionController {
         m.add(service, RDF.TYPE, vf.createIRI(SD, "Service"));
         m.add(service, vf.createIRI(SD, "endpoint"), vf.createIRI(endpointUrl));
         m.add(service, vf.createIRI(SD, "supportedLanguage"), vf.createIRI(SD, "SPARQL11Query"));
-        if (!props.sparql().readOnly()) {
+        if (!eff.readOnly()) {
             m.add(service, vf.createIRI(SD, "supportedLanguage"), vf.createIRI(SD, "SPARQL11Update"));
         }
 
