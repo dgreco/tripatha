@@ -87,11 +87,14 @@ public class EndpointSecurityConfig {
                     e.getValue().secret().trim().getBytes(StandardCharsets.UTF_8),
                     ApiKeyPrincipal.forTenant(e.getKey(), e.getValue())));
         }
+        final RyaProperties.Jwt jwtCfg = props.sparql().jwt();
+        final JwtAuthenticator jwtAuth = jwtCfg != null && jwtCfg.enabled()
+                ? new JwtAuthenticator(jwtCfg, props.sparql().authorizations()) : null;
         return new OncePerRequestFilter() {
             @Override
             protected void doFilterInternal(final HttpServletRequest request, final HttpServletResponse response,
                     final FilterChain chain) throws ServletException, IOException {
-                if (keys.isEmpty() || "OPTIONS".equalsIgnoreCase(request.getMethod())) {
+                if ((keys.isEmpty() && jwtAuth == null) || "OPTIONS".equalsIgnoreCase(request.getMethod())) {
                     chain.doFilter(request, response);
                     return;
                 }
@@ -104,22 +107,27 @@ public class EndpointSecurityConfig {
                 final String provided = extractKey(request);
                 ApiKeyPrincipal matched = null;
                 if (provided != null) {
-                    final byte[] candidate = provided.getBytes(StandardCharsets.UTF_8);
-                    // Always compare against every configured key in constant time to avoid timing leaks.
-                    for (final KeyEntry entry : keys) {
-                        if (MessageDigest.isEqual(entry.secretBytes(), candidate) && matched == null) {
-                            matched = entry.principal();
+                    if (jwtAuth != null && JwtAuthenticator.looksLikeJwt(provided)) {
+                        matched = jwtAuth.authenticate(provided);
+                    }
+                    if (matched == null && !keys.isEmpty()) {
+                        final byte[] candidate = provided.getBytes(StandardCharsets.UTF_8);
+                        // Always compare against every configured key in constant time to avoid timing leaks.
+                        for (final KeyEntry entry : keys) {
+                            if (MessageDigest.isEqual(entry.secretBytes(), candidate) && matched == null) {
+                                matched = entry.principal();
+                            }
                         }
                     }
                 }
                 if (matched == null) {
                     response.setHeader(HttpHeaders.WWW_AUTHENTICATE, "Bearer realm=\"Tripatha\"");
-                    response.sendError(HttpServletResponse.SC_UNAUTHORIZED, "Missing or invalid API key");
+                    response.sendError(HttpServletResponse.SC_UNAUTHORIZED, "Missing or invalid credentials");
                     return;
                 }
                 if (isAdmin && !matched.allowAdmin()) {
                     response.sendError(HttpServletResponse.SC_FORBIDDEN,
-                            "API key '" + matched.name() + "' is not authorized for /admin/** operations");
+                            "Principal '" + matched.name() + "' is not authorized for /admin/** operations");
                     return;
                 }
                 request.setAttribute(ApiKeyPrincipal.REQUEST_ATTR, matched);

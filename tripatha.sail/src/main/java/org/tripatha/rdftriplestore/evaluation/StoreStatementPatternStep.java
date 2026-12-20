@@ -173,6 +173,65 @@ final class StoreStatementPatternStep implements QueryEvaluationStep {
     }
 
     /**
+     * Binds one raw value from {@link AdaptivePredicateCache} onto {@code left} without allocating
+     * a {@link Statement} or {@link LookupKey} (O55b/c).
+     */
+    BindingSet bindRawValue(final BindingSet left, final boolean sFree, final boolean oFree, final Value boundVal,
+            final Resource subj, final IRI pred, final Value obj) {
+        final Resource s = sFree ? (Resource) boundVal : subj;
+        final Value o = oFree ? boundVal : obj;
+        if (hasSameVar) {
+            if (spSame && sFree && !s.equals(pred)) {
+                return null;
+            }
+            if (soSame && !s.equals(o)) {
+                return null;
+            }
+            if (poSame && oFree && !pred.equals(o)) {
+                return null;
+            }
+        }
+        if (!sFree && !oFree) {
+            return left;
+        }
+        final MutableBindingSet out = context.createBindingSet(left);
+        if (sFree && sSet != null) {
+            sSet.accept(s, out);
+        }
+        if (oFree && oSet != null) {
+            oSet.accept(o, out);
+        }
+        return out;
+    }
+
+    /** Constant predicate IRI of this pattern, or {@code null} if predicate is a variable. */
+    IRI constantPredicate() {
+        return pConst instanceof IRI iri ? iri : null;
+    }
+
+    /** Constant object value of this pattern, or {@code null} if object is a variable. */
+    Value constantObject() {
+        return oConst;
+    }
+
+    /** Extracts {@code (s, p, o)} values for {@code row} into raw adaptive lookup without {@link LookupKey} boxing. */
+    Object lookupAdaptiveForRow(final BindingSet row, final Value[] outSpo) {
+        final Value sv = sConst != null ? sConst : (sGet != null ? sGet.apply(row) : null);
+        if (sv != null && !(sv instanceof Resource)) {
+            return AdaptivePredicateCache.NO_MATCH;
+        }
+        final Value pv = pConst != null ? pConst : (pGet != null ? pGet.apply(row) : null);
+        if (pv != null && !(pv instanceof IRI)) {
+            return AdaptivePredicateCache.NO_MATCH;
+        }
+        final Value ov = oConst != null ? oConst : (oGet != null ? oGet.apply(row) : null);
+        outSpo[0] = sv;
+        outSpo[1] = pv;
+        outSpo[2] = ov;
+        return source.lookupAdaptiveRaw((Resource) sv, (IRI) pv, ov);
+    }
+
+    /**
      * Creates a direct nested-loop join step over a prefetched left driver (used by
      * {@code EntityPrefetchStep} chains, ARCH.md 20.3.22, O54c) that binds matching cached
      * statements without allocating per-row {@code JoinIterator} or {@code SingletonBindingIteration}
@@ -188,6 +247,12 @@ final class StoreStatementPatternStep implements QueryEvaluationStep {
         private boolean curSFree;
         private boolean curPFree;
         private boolean curOFree;
+        private Resource curSubj;
+        private IRI curPred;
+        private Value curObj;
+        private List<Value> rawValueList;
+        private int rawValueIdx;
+        private int rawSemiJoinLeft;
         private List<Statement> cachedList;
         private int cachedIdx;
         private CloseableIteration<? extends Statement> rawIter;
@@ -199,6 +264,7 @@ final class StoreStatementPatternStep implements QueryEvaluationStep {
         }
 
         @Override
+        @SuppressWarnings("unchecked")
         public boolean hasNext() throws QueryEvaluationException {
             if (closed) {
                 return false;
@@ -207,6 +273,27 @@ final class StoreStatementPatternStep implements QueryEvaluationStep {
                 return true;
             }
             while (!closed) {
+                if (rawSemiJoinLeft > 0) {
+                    rawSemiJoinLeft--;
+                    final BindingSet bound = bindRawValue(currentLeft, false, false, null, curSubj, curPred, curObj);
+                    if (bound != null) {
+                        next = bound;
+                        return true;
+                    }
+                    continue;
+                }
+                if (rawValueList != null) {
+                    final int sz = rawValueList.size();
+                    while (rawValueIdx < sz) {
+                        final BindingSet bound = bindRawValue(currentLeft, curSFree, curOFree,
+                                rawValueList.get(rawValueIdx++), curSubj, curPred, curObj);
+                        if (bound != null) {
+                            next = bound;
+                            return true;
+                        }
+                    }
+                    rawValueList = null;
+                }
                 if (cachedList != null) {
                     final int sz = cachedList.size();
                     while (cachedIdx < sz) {
@@ -247,14 +334,38 @@ final class StoreStatementPatternStep implements QueryEvaluationStep {
                 curSFree = sv == null;
                 curPFree = pv == null;
                 curOFree = ov == null;
-                final List<Statement> cached = source.getCachedStatements((Resource) sv, (IRI) pv, ov);
+                curSubj = (Resource) sv;
+                curPred = (IRI) pv;
+                curObj = ov;
+                final Object adaptive = source.lookupAdaptiveRaw(curSubj, curPred, curObj);
+                if (adaptive != null) {
+                    if (adaptive == AdaptivePredicateCache.NO_MATCH) {
+                        continue;
+                    }
+                    if (adaptive instanceof Integer mult) {
+                        rawSemiJoinLeft = mult.intValue();
+                        continue;
+                    }
+                    if (adaptive instanceof Value v) {
+                        final BindingSet bound = bindRawValue(currentLeft, curSFree, curOFree, v, curSubj, curPred, curObj);
+                        if (bound != null) {
+                            next = bound;
+                            return true;
+                        }
+                        continue;
+                    }
+                    rawValueList = (List<Value>) adaptive;
+                    rawValueIdx = 0;
+                    continue;
+                }
+                final List<Statement> cached = source.getCachedStatements(curSubj, curPred, curObj);
                 if (cached != null) {
                     if (!cached.isEmpty()) {
                         cachedList = cached;
                         cachedIdx = 0;
                     }
                 } else {
-                    rawIter = source.getStatements((Resource) sv, (IRI) pv, ov);
+                    rawIter = source.getStatements(curSubj, curPred, curObj);
                 }
             }
             return false;
@@ -280,6 +391,8 @@ final class StoreStatementPatternStep implements QueryEvaluationStep {
             if (!closed) {
                 closed = true;
                 next = null;
+                rawValueList = null;
+                rawSemiJoinLeft = 0;
                 cachedList = null;
                 try {
                     final CloseableIteration<? extends Statement> r = rawIter;

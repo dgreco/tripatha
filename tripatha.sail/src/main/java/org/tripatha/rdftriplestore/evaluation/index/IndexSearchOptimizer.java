@@ -88,12 +88,26 @@ public class IndexSearchOptimizer implements QueryOptimizer {
             GEOF.RCC8_TPP.stringValue(), GEOF.RCC8_TPPI.stringValue(), GEOF.RCC8_NTPP.stringValue(),
             GEOF.RCC8_NTPPI.stringValue());
 
+    /** Reads a word's posting count from {@code <prefix>textcount} for cost-based join ordering (O55a). */
+    @FunctionalInterface
+    public interface TextCounter {
+        /** @return posting count ({@code >= 0}), or {@code -1} when unavailable. */
+        long count(String word, String predicate);
+    }
+
     private final IndexCatalog catalog;
     private final RdfCloudTripleStoreConfiguration conf;
+    private final TextCounter textCounter;
 
     public IndexSearchOptimizer(final IndexCatalog catalog, final RdfCloudTripleStoreConfiguration conf) {
+        this(catalog, conf, null);
+    }
+
+    public IndexSearchOptimizer(final IndexCatalog catalog, final RdfCloudTripleStoreConfiguration conf,
+            final TextCounter textCounter) {
         this.catalog = catalog;
         this.conf = conf;
+        this.textCounter = textCounter;
     }
 
     @Override
@@ -132,10 +146,48 @@ public class IndexSearchOptimizer implements QueryOptimizer {
             findTargets(below, e.getKey(), targets);
             for (final StatementPattern sp : targets) {
                 if (sp.getObjectVar().getName().equals(e.getKey()) && accepts(sp, query.get())) {
-                    sp.replaceWith(new IndexedStatementPattern(sp, query.get()));
+                    final long estimate = estimateCardinality(sp, query.get());
+                    sp.replaceWith(new IndexedStatementPattern(sp, query.get(), estimate));
                 }
             }
         }
+    }
+
+    private long estimateCardinality(final StatementPattern sp, final IndexQuery query) {
+        if (textCounter == null || !(query instanceof IndexQuery.Text text)) {
+            return -1L;
+        }
+        final Var p = sp.getPredicateVar();
+        final String predicate = p != null && p.hasValue() ? p.getValue().stringValue() : null;
+        return estimateCandidates(text.candidates(), predicate);
+    }
+
+    private long estimateCandidates(final TextCandidates candidates, final String predicate) {
+        return switch (candidates) {
+            case TextCandidates.Word w -> textCounter.count(w.word(), predicate);
+            case TextCandidates.Start s -> -1L;
+            case TextCandidates.AllOf all -> {
+                long best = Long.MAX_VALUE;
+                for (final TextCandidates op : all.operands()) {
+                    final long est = estimateCandidates(op, predicate);
+                    if (est >= 0L && est < best) {
+                        best = est;
+                    }
+                }
+                yield best == Long.MAX_VALUE ? -1L : best;
+            }
+            case TextCandidates.AnyOf any -> {
+                long sum = 0L;
+                for (final TextCandidates op : any.operands()) {
+                    final long est = estimateCandidates(op, predicate);
+                    if (est < 0L) {
+                        yield -1L;
+                    }
+                    sum = sum > Long.MAX_VALUE - est ? Long.MAX_VALUE : sum + est;
+                }
+                yield sum;
+            }
+        };
     }
 
     /** Index lookups requested for one variable. */

@@ -1,0 +1,4 @@
+# No external packages are required for tripatha_quickstart.py or graphrag_provenance.py
+# (both use the Python 3 standard library). Optional ecosystem packages:
+# SPARQLWrapper>=2.0.0
+# rdflib>=7.0.0

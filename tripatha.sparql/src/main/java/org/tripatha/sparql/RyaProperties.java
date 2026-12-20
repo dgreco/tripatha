@@ -235,12 +235,14 @@ public record RyaProperties(
             @DefaultValue("0") int resultCacheMb,
             @DefaultValue("false") boolean allowFederation,
             @DefaultValue List<String> federationAllowedHosts,
-            @DefaultValue("false") boolean auditLog) {
+            @DefaultValue("false") boolean auditLog,
+            @DefaultValue Jwt jwt) {
         public Sparql {
             authorizations = List.copyOf(authorizations);
             apiKeys = apiKeys == null ? Map.of() : Map.copyOf(apiKeys);
             corsAllowedOrigins = corsAllowedOrigins == null ? List.of() : List.copyOf(corsAllowedOrigins);
             federationAllowedHosts = federationAllowedHosts == null ? List.of() : List.copyOf(federationAllowedHosts);
+            jwt = jwt == null ? Jwt.disabled() : jwt;
             if (StringUtils.hasText(defaultVisibility)) {
                 try {
                     VisibilityExpression.parse(defaultVisibility);
@@ -299,6 +301,70 @@ public record RyaProperties(
                     throw new IllegalArgumentException("Invalid tripatha.sparql.api-keys.*.default-visibility expression", e);
                 }
             }
+        }
+    }
+
+    /**
+     * OIDC / JWT Bearer authentication configuration ({@code tripatha.sparql.jwt.*}).
+     *
+     * <p>Verifies RS256/RS384/RS512 and ES256/ES384/ES512 JWTs against a remote HTTPS or local
+     * {@code file://} JWKS endpoint using pure JDK cryptography (GraalVM Native Image ready) and
+     * maps JWT claims directly into cell-level visibility authorizations and RBAC roles.
+     *
+     * @param enabled enable OIDC/JWT Bearer verification (coexists with {@code api-key} and {@code api-keys.*}).
+     * @param issuer expected {@code iss} claim (required when enabled unless empty to skip issuer check).
+     * @param jwksUri HTTP/HTTPS or {@code file://} URI serving the JSON Web Key Set.
+     * @param audience expected {@code aud} claim (empty disables audience check).
+     * @param principalClaim claim providing the caller identity for audit logs (default {@code sub}).
+     * @param authorizationsClaim claim holding visibility labels (JSON string array or comma/space-delimited string; always clamped to {@code tripatha.sparql.authorizations}).
+     * @param defaultVisibilityClaim optional claim holding a write visibility expression for statements written by the caller.
+     * @param rolesClaim claim holding caller roles (JSON string array or comma/space-delimited string; default {@code roles}).
+     * @param readOnlyRoles roles that force read-only mode (HTTP 403 on updates/writes).
+     * @param adminRoles roles permitted to invoke {@code /admin/**} endpoints (default {@code tripatha-admin}).
+     * @param allowRequestVisibilityRoles roles permitted to override write visibility via {@code visibility=}.
+     * @param defaultReadOnly when {@code true}, JWT callers without an admin role are read-only unless overridden.
+     * @param jwksCacheTtl how long fetched JWKS keys are cached before refresh (default {@code 10m}).
+     * @param clockSkew allowed clock skew for {@code exp}/{@code nbf} validation (default {@code 30s}).
+     */
+    public record Jwt(
+            @DefaultValue("false") boolean enabled,
+            @DefaultValue("") String issuer,
+            @DefaultValue("") String jwksUri,
+            @DefaultValue("") String audience,
+            @DefaultValue("sub") String principalClaim,
+            @DefaultValue("tripatha_auths") String authorizationsClaim,
+            @DefaultValue("tripatha_visibility") String defaultVisibilityClaim,
+            @DefaultValue("roles") String rolesClaim,
+            @DefaultValue List<String> readOnlyRoles,
+            @DefaultValue("tripatha-admin") List<String> adminRoles,
+            @DefaultValue List<String> allowRequestVisibilityRoles,
+            @DefaultValue("false") boolean defaultReadOnly,
+            @DefaultValue("10m") Duration jwksCacheTtl,
+            @DefaultValue("30s") Duration clockSkew) {
+
+        public Jwt {
+            issuer = issuer == null ? "" : issuer.trim();
+            jwksUri = jwksUri == null ? "" : jwksUri.trim();
+            audience = audience == null ? "" : audience.trim();
+            principalClaim = StringUtils.hasText(principalClaim) ? principalClaim.trim() : "sub";
+            authorizationsClaim = StringUtils.hasText(authorizationsClaim) ? authorizationsClaim.trim() : "tripatha_auths";
+            defaultVisibilityClaim = defaultVisibilityClaim == null ? "" : defaultVisibilityClaim.trim();
+            rolesClaim = StringUtils.hasText(rolesClaim) ? rolesClaim.trim() : "roles";
+            readOnlyRoles = readOnlyRoles == null ? List.of() : List.copyOf(readOnlyRoles);
+            adminRoles = adminRoles == null ? List.of() : List.copyOf(adminRoles);
+            allowRequestVisibilityRoles = allowRequestVisibilityRoles == null ? List.of() : List.copyOf(allowRequestVisibilityRoles);
+            jwksCacheTtl = jwksCacheTtl == null ? Duration.ofMinutes(10) : jwksCacheTtl;
+            clockSkew = clockSkew == null ? Duration.ofSeconds(30) : clockSkew;
+            Assert.isTrue(!jwksCacheTtl.isNegative(), "tripatha.sparql.jwt.jwks-cache-ttl must be nonnegative");
+            Assert.isTrue(!clockSkew.isNegative(), "tripatha.sparql.jwt.clock-skew must be nonnegative");
+            if (enabled) {
+                Assert.hasText(jwksUri, "tripatha.sparql.jwt.jwks-uri must be set when tripatha.sparql.jwt.enabled=true");
+            }
+        }
+
+        static Jwt disabled() {
+            return new Jwt(false, "", "", "", "sub", "tripatha_auths", "tripatha_visibility", "roles",
+                    List.of(), List.of("tripatha-admin"), List.of(), false, Duration.ofMinutes(10), Duration.ofSeconds(30));
         }
     }
 }
