@@ -1,0 +1,206 @@
+openapi: 3.1.0
+info:
+  title: Tripatha SPARQL 1.1 / 1.2 HTTP API
+  version: 1.1.11
+  description: >
+    RDF 1.1 / 1.2 triple store HTTP API supporting SPARQL 1.1/1.2 Protocol, W3C Graph Store
+    Protocol, streaming bulk RDF ingest, W3C SHACL validation, live storage tracing and
+    cancellation, Prometheus metrics, and online RocksDB hot-backup checkpoints.
+  license:
+    name: Apache-2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0
+servers:
+  - url: /
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+    apiKeyHeader:
+      type: apiKey
+      in: header
+      name: X-API-Key
+paths:
+  /sparql:
+    get:
+      summary: Execute a SPARQL 1.1/1.2 query or retrieve W3C Service Description
+      description: >
+        Executes a SPARQL query when `query` is provided. When `query` is omitted and `Accept`
+        requests an RDF media type (e.g. `text/turtle`), returns the W3C SPARQL Service Description.
+      parameters:
+        - name: query
+          in: query
+          schema: { type: string }
+        - name: auths
+          in: query
+          description: Comma-separated visibility labels narrowing the server's configured authorizations.
+          schema: { type: string }
+        - name: timeout
+          in: query
+          description: Per-query timeout in seconds.
+          schema: { type: integer, minimum: 1 }
+        - name: trace
+          in: query
+          description: Client-chosen trace ID (16-64 chars) paired with GET /sparql/trace/{id}.
+          schema: { type: string }
+      responses:
+        '200': { description: SPARQL results or Service Description RDF }
+        '400': { description: Malformed query or missing query parameter }
+        '401': { description: Missing or invalid API key }
+        '406': { description: Requested Accept media type is not supported }
+        '503': { description: Query timed out or max concurrent queries exceeded }
+    post:
+      summary: Execute a SPARQL 1.1/1.2 query or update
+      requestBody:
+        required: true
+        content:
+          application/sparql-query: { schema: { type: string } }
+          application/sparql-update: { schema: { type: string } }
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              properties:
+                query: { type: string }
+                update: { type: string }
+      responses:
+        '200': { description: Query results }
+        '204': { description: Update completed }
+        '400': { description: Malformed query or update }
+        '401': { description: Missing or invalid API key }
+        '403': { description: Read-only endpoint or unauthorized visibility/auths }
+  /sparql/service-description:
+    get:
+      summary: Retrieve W3C SPARQL 1.1 Service Description RDF
+      responses:
+        '200': { description: W3C sd:Service RDF graph (Turtle default, JSON-LD, RDF/XML, N-Triples) }
+  /sparql/data:
+    post:
+      summary: Stream bulk RDF statements directly into storage
+      description: Accepts N-Triples, N-Quads, Turtle, TriG, RDF/XML, or JSON-LD (plain or Content-Encoding gzip).
+      parameters:
+        - name: graph
+          in: query
+          schema: { type: string, format: uri }
+        - name: visibility
+          in: query
+          schema: { type: string }
+        - name: base
+          in: query
+          schema: { type: string, format: uri }
+      responses:
+        '200':
+          description: Statements ingested
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  statements: { type: integer }
+                  elapsedMs: { type: integer }
+        '403': { description: Read-only endpoint or request visibility disabled }
+        '415': { description: Unsupported Content-Type or Content-Encoding }
+  /sparql/graph-store:
+    get:
+      summary: Retrieve a default or named graph (W3C Graph Store Protocol)
+      parameters:
+        - name: default
+          in: query
+          schema: { type: string }
+        - name: graph
+          in: query
+          schema: { type: string, format: uri }
+        - name: auths
+          in: query
+          schema: { type: string }
+      responses:
+        '200': { description: Graph serialized in negotiated RDF format }
+        '404': { description: Named graph not found }
+    head:
+      summary: Check whether a graph exists (W3C Graph Store Protocol)
+      responses:
+        '200': { description: Graph exists }
+        '404': { description: Named graph not found }
+    post:
+      summary: Append RDF statements to a target graph (W3C Graph Store Protocol)
+      responses:
+        '200': { description: Statements appended }
+        '403': { description: Read-only endpoint }
+    put:
+      summary: Replace a target graph with streamed RDF statements (W3C Graph Store Protocol)
+      responses:
+        '200': { description: Graph replaced }
+        '403': { description: Read-only endpoint }
+    delete:
+      summary: Drop a default or named graph (W3C Graph Store Protocol)
+      responses:
+        '204': { description: Graph cleared }
+        '403': { description: Read-only endpoint }
+        '404': { description: Named graph not found }
+  /sparql/validate:
+    post:
+      summary: Validate store statements against a SHACL shapes graph
+      parameters:
+        - name: default
+          in: query
+          schema: { type: string }
+        - name: graph
+          in: query
+          schema: { type: string, format: uri }
+        - name: auths
+          in: query
+          schema: { type: string }
+      responses:
+        '200':
+          description: W3C sh:ValidationReport RDF with X-SHACL-Conforms header
+          headers:
+            X-SHACL-Conforms:
+              schema: { type: boolean }
+        '400': { description: Malformed SHACL shapes }
+        '415': { description: Unsupported Content-Type }
+  /sparql/trace/{id}:
+    get:
+      summary: Stream live Server-Sent Events storage trace for a request
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: text/event-stream of plan, scan, and completion events }
+  /sparql/cancel/{id}:
+    post:
+      summary: Cancel an active traced SPARQL request
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Request cancelled }
+        '404': { description: No active request with this trace ID }
+  /metrics:
+    get:
+      summary: Prometheus text exposition metrics
+      responses:
+        '200': { description: Prometheus metrics text/plain }
+  /admin/backup:
+    post:
+      summary: Create an online zero-downtime RocksDB checkpoint backup
+      parameters:
+        - name: name
+          in: query
+          description: Optional snapshot directory name ([A-Za-z0-9._-]{1,64}).
+          schema: { type: string }
+      responses:
+        '200':
+          description: Checkpoint created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  path: { type: string }
+                  elapsedMs: { type: integer }
+        '403': { description: Online backup disabled (tripatha.sparql.backup-dir unset) }
+        '409': { description: Snapshot directory already exists }
+        '501': { description: Backend does not support local checkpoints }

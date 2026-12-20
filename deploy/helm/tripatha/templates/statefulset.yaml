@@ -47,6 +47,8 @@ spec:
             {{- if .Values.tripatha.sparql.backupDir }}
             - "--tripatha.sparql.backup-dir={{ .Values.tripatha.sparql.backupDir }}"
             {{- end }}
+            - "--tripatha.sparql.max-concurrent-queries={{ .Values.tripatha.sparql.maxConcurrentQueries }}"
+            - "--tripatha.sparql.slow-query-threshold={{ .Values.tripatha.sparql.slowQueryThreshold }}"
             {{- if eq .Values.backend "rocksdb" }}
             - "--tripatha.rocksdb.path={{ .Values.rocksdb.path }}"
             {{- else if eq .Values.backend "accumulo" }}
@@ -60,13 +62,22 @@ spec:
             {{- range .Values.tripatha.extraArgs }}
             - {{ . | quote }}
             {{- end }}
-          {{- if and (eq .Values.backend "accumulo") .Values.accumulo.existingSecret }}
+          {{- if or (and (eq .Values.backend "accumulo") .Values.accumulo.existingSecret) .Values.tripatha.sparql.existingApiKeySecret }}
           env:
+            {{- if and (eq .Values.backend "accumulo") .Values.accumulo.existingSecret }}
             - name: TRIPATHA_ACCUMULO_PASSWORD
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.accumulo.existingSecret }}
                   key: {{ .Values.accumulo.passwordKey }}
+            {{- end }}
+            {{- if .Values.tripatha.sparql.existingApiKeySecret }}
+            - name: TRIPATHA_SPARQL_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.tripatha.sparql.existingApiKeySecret }}
+                  key: {{ .Values.tripatha.sparql.apiKeySecretKey }}
+            {{- end }}
           {{- end }}
           ports:
             - name: http

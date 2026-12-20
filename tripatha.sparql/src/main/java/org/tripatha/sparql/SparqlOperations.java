@@ -21,6 +21,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.common.exception.ValidationException;
@@ -70,11 +71,14 @@ import org.tripatha.store.trace.StoreTrace;
 final class SparqlOperations {
     private final SailRepository repository;
     private final boolean adaptiveLookups;
+    private final Semaphore queryPermits;
     private final AtomicInteger activeQueries = new AtomicInteger();
 
     SparqlOperations(final SailRepository repository, final RyaProperties properties) {
         this.repository = repository;
         this.adaptiveLookups = properties.adaptiveLookups();
+        final int max = properties.sparql().maxConcurrentQueries();
+        this.queryPermits = max > 0 ? new Semaphore(max) : null;
     }
 
     void query(final String text, final SparqlRequest request, final SparqlResults results) throws IOException {
@@ -83,6 +87,10 @@ final class SparqlOperations {
 
     void query(final String text, final SparqlRequest request, final SparqlResults results, final TraceChannel channel)
             throws IOException {
+        if (queryPermits != null && !queryPermits.tryAcquire()) {
+            throw new SparqlRequestException(HttpStatus.SERVICE_UNAVAILABLE,
+                    "Too many concurrent SPARQL queries (tripatha.sparql.max-concurrent-queries)");
+        }
         try (SailRepositoryConnection conn = repository.getConnection()) {
             final Thread owner = Thread.currentThread();
             if (channel != null) {
@@ -116,6 +124,10 @@ final class SparqlOperations {
                     channel.clearCancelHook();
                     Thread.interrupted();
                 }
+            }
+        } finally {
+            if (queryPermits != null) {
+                queryPermits.release();
             }
         }
     }
@@ -365,6 +377,23 @@ final class SparqlOperations {
             return dao.checkpoint(target);
         }
         return false;
+    }
+
+    /** Returns up to {@code limit} visible named graph IRIs for the W3C SPARQL Service Description. */
+    List<IRI> namedGraphs(final SparqlRequest request, final int limit) {
+        final List<IRI> out = new ArrayList<>();
+        try (SailRepositoryConnection conn = repository.getConnection()) {
+            configureConnection(conn, request, false);
+            try (RepositoryResult<Resource> ids = conn.getContextIDs()) {
+                while (ids.hasNext() && out.size() < limit) {
+                    final Resource r = ids.next();
+                    if (r instanceof IRI iri) {
+                        out.add(iri);
+                    }
+                }
+            }
+        }
+        return out;
     }
 
     private static RdfCloudTripleStoreConfiguration configureConnection(final SailRepositoryConnection conn,
