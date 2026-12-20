@@ -55,8 +55,9 @@ final class RocksCount {
         final byte[][] uppers = new byte[counts.length][];
         final Integer[] order = new Integer[counts.length];
         for (int i = 0; i < counts.length; i++) {
-            lowers[i] = RocksCodec.lowerBound(ranges.get(i));
-            uppers[i] = RocksCodec.upperBound(ranges.get(i));
+            final byte[][] pair = RocksCodec.bounds(ranges.get(i));
+            lowers[i] = pair[0];
+            uppers[i] = pair[1];
             order[i] = i;
         }
         // Visit ranges in sorted key order for SST/block-cache locality while preserving output order (O48a).

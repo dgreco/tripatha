@@ -32,7 +32,7 @@ class MetricsCollectorTest {
                 new RyaProperties.RocksDB("/tmp/tripatha-test"), "tripatha_", false, Duration.ofMinutes(5), true, 1000, true, false,
                 null, null, null, null, true, null, true, false, List.of(), false, false, null, true, false,
                 new RyaProperties.Sparql(List.of(), "", false, Duration.ofSeconds(120), Duration.ofMinutes(30), true,
-                        false, "", List.of(), "", 0, 0, Duration.ZERO));
+                        false, "", List.of(), "", 0, 0, Duration.ZERO, 0));
     }
 
     @Test

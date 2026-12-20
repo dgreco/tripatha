@@ -38,6 +38,12 @@ public class MetricsCollector {
     private final LongAdder[] durationBuckets = newAdderArray(BUCKETS_SECONDS.length + 1);
     private final LongAdder durationSumMicros = new LongAdder();
     private final LongAdder durationCount = new LongAdder();
+    private final LongAdder queriesRejected = new LongAdder();
+    private final LongAdder slowQueries = new LongAdder();
+    private final LongAdder backupsOk = new LongAdder();
+    private final LongAdder backupsError = new LongAdder();
+    private final LongAdder cacheHits = new LongAdder();
+    private final LongAdder cacheMisses = new LongAdder();
 
     public MetricsCollector(final RyaProperties props) {
         this.backend = escapeLabel(props.backend());
@@ -73,6 +79,30 @@ public class MetricsCollector {
         updateByStatus[statusIndex(status)].increment();
     }
 
+    public void queryRejected() {
+        queriesRejected.increment();
+    }
+
+    public void slowQuery() {
+        slowQueries.increment();
+    }
+
+    public void backupFinished(final boolean ok) {
+        if (ok) {
+            backupsOk.increment();
+        } else {
+            backupsError.increment();
+        }
+    }
+
+    public void cacheHit() {
+        cacheHits.increment();
+    }
+
+    public void cacheMiss() {
+        cacheMisses.increment();
+    }
+
     public int activeQueries() {
         return activeQueries.get();
     }
@@ -104,6 +134,24 @@ public class MetricsCollector {
                     .append(updateByStatus[i].sum()).append('\n');
         }
         sb.append('\n');
+
+        sb.append("# HELP tripatha_queries_rejected_total Total SPARQL queries rejected by concurrency guardrail (HTTP 503).\n");
+        sb.append("# TYPE tripatha_queries_rejected_total counter\n");
+        sb.append("tripatha_queries_rejected_total ").append(queriesRejected.sum()).append('\n').append('\n');
+
+        sb.append("# HELP tripatha_slow_queries_total Total SPARQL queries exceeding slow-query-threshold.\n");
+        sb.append("# TYPE tripatha_slow_queries_total counter\n");
+        sb.append("tripatha_slow_queries_total ").append(slowQueries.sum()).append('\n').append('\n');
+
+        sb.append("# HELP tripatha_backups_total Total online checkpoint backups by status.\n");
+        sb.append("# TYPE tripatha_backups_total counter\n");
+        sb.append("tripatha_backups_total{status=\"ok\"} ").append(backupsOk.sum()).append('\n');
+        sb.append("tripatha_backups_total{status=\"error\"} ").append(backupsError.sum()).append('\n').append('\n');
+
+        sb.append("# HELP tripatha_result_cache_requests_total Total SPARQL result-cache lookups by outcome.\n");
+        sb.append("# TYPE tripatha_result_cache_requests_total counter\n");
+        sb.append("tripatha_result_cache_requests_total{outcome=\"hit\"} ").append(cacheHits.sum()).append('\n');
+        sb.append("tripatha_result_cache_requests_total{outcome=\"miss\"} ").append(cacheMisses.sum()).append('\n').append('\n');
 
         sb.append("# HELP tripatha_query_duration_seconds SPARQL query wall-clock duration in seconds.\n");
         sb.append("# TYPE tripatha_query_duration_seconds histogram\n");

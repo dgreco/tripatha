@@ -2198,6 +2198,11 @@ sequenceDiagram
 - **Kubernetes health/readiness probes (`GET /health`, `GET /ready`, `HealthController`):** return instant JSON (`status`, `backend`, `tablePrefix`, `activeQueries`, `readOnly`, enabled `indexes`) without store scans or API-key auth, wired into the Helm `StatefulSet` probes so API-key-protected deployments pass probes reliably.
 - **HTTP response compression (`application.yaml`):** enables Tomcat `gzip` compression for SPARQL JSON/XML/TSV/CSV and RDF responses ≥ 2 KB.
 
+### 17.12 Write-invalidating SPARQL query result cache & guardrail/backup observability
+
+- **Opt-in SPARQL query result cache (`QueryResultCache`, `tripatha.sparql.result-cache-mb`, default `0` = disabled):** bounded LRU cache keyed by `(query, Accept, authorizations, defaultGraphs, namedGraphs)` that tee-streams responses up to `min(maxBytes/4, 4 MiB)` without delaying streaming (`X-Tripatha-Cache: HIT|MISS`). Automatically bypasses traced requests and non-deterministic functions (`NOW()`, `RAND()`, `UUID()`, `STRUUID()`, `BNODE(`). Every mutation (`update`, `ingest`, `dropGraph`, `replaceGraph`) advances an atomic generation counter and clears the cache so concurrent queries cannot repopulate stale data.
+- **Prometheus guardrail, cache & backup metrics (`MetricsCollector`, `deploy/monitoring/grafana/dashboards/tripatha.json`):** exposes `tripatha_queries_rejected_total`, `tripatha_slow_queries_total`, `tripatha_backups_total{status="ok|error"}`, and `tripatha_result_cache_requests_total{outcome="hit|miss"}` with matching panels in the bundled Grafana dashboard.
+
 ---
 
 ## 18. The synthetic-data loader
@@ -2446,6 +2451,7 @@ Each optimization has a short tag, such as `O26`, by which the code, the commit 
 | 20.3.17 | Calibrated multi-seed join selectivity and skewed reverse-lookup fan-out | O49 | [12.3](#123-the-optimizer-pipeline) |
 | 20.3.18 | Bounded top-K `ORDER BY ... LIMIT` heap and low-allocation single-key `GROUP BY` | O50 | [12.4](#124-evaluation-of-the-plan) |
 | 20.3.19 | Array-backed bindings, SWAR key escaping, zero-resize batch lookups, and multi-key/MIN/MAX `FastGroupStep` | O51 | [12.4](#124-evaluation-of-the-plan) |
+| 20.3.20 | In-place row decoding, zero-alloc RocksDB cells/prefix bounds, `StatementMetadata` fix, 1-var join seeds, and adaptive lookup cache | O52 | [12.4](#124-evaluation-of-the-plan) |
 | **20.4** | **Stars: merged, then intersected in the servers** | | |
 | 20.4.1 | Merge joins | O22 | [13.6](#136-merge-joins-a-stars-constant-patterns-intersected) |
 | 20.4.2 | Slices, and subjects only | O24 | [13.6](#136-merge-joins-a-stars-constant-patterns-intersected) |
@@ -3143,6 +3149,32 @@ With `query.join.mergeratio=35` (Accumulo's default `lookupCost`) on 10M RocksDB
 - **BSBM Explore (60/60):** held at **`1.2 ms`** (`E05` improved `18.4 → 15.0 ms`, `1.23×`; `E06` `21.2 → 20.1 ms`).
 
 **Verified:** `RocksCodecTest`, `TopKAndFastGroupTest` (including 2-key & `MIN`/`MAX` parity), `EntityPrefetchIT`, full `tripatha.rocksdb`, `tripatha.sail`, and `tripatha.sparql` RocksDB suites, and native `smoke-test.sh` (`73/73`).
+
+#### 20.3.20 In-place row decoding, zero-alloc RocksDB cells/prefix bounds, `StatementMetadata` fix, 1-var join seeds, and adaptive lookup cache (O52)
+
+**The problem.** Re-profiling BSBM `B08-02` and WatDiv `C3-01` / `F4-01` under O51 uncovered six more hotspots affecting every backend or RocksDB query:
+1. `WholeRowTripleResolver.deserialize()` copied object bytes into a fresh `byte[]` and dispatched through `RyaContext` for every IRI, plain literal, and custom datatype literal (parsing datatype IRIs repeatedly via `SimpleValueFactory.createIRI`).
+2. `RocksCodec.cell()` allocated `ByteBuffer.wrap(stored)` for timestamps and three fresh `byte[0]` arrays per unlabeled default-graph statement cell; `RocksScan`/`RocksCount` escaped both `start` and `end` separately on prefix ranges `[start, start + 0xFF]`.
+3. `RyaStatement(s, p, o, c, q)` constructed a throwaway `new StatementMetadata()` on every lookup pattern, and `StatementMetadata.type` was a non-static `new TypeToken<Map<RyaIRI, RyaType>>(){}.getType()` field — invoking Java reflection (`ParameterizedTypeImpl.getActualTypeArguments`) on every `RyaStatement` lookup (`8%` of `C3-01` CPU and severe lock contention under 32 concurrent threads).
+4. `JoinSeedOptimizer` allowed 2-variable predicate scans (`?v0 foaf:homepage ?v1`, `11.2k` rows) to supersede a 614-row 1-variable anchor on WatDiv `F4` (`4.48 → 69.99 ms`).
+5. `StoreTripleSource` stuffed up to 200k unique `CountedPattern` keys into `queryCounts` on single-block star queries like WatDiv `C3` with 0% hit rate (`25%` of `C3-01` CPU).
+
+**How it works (`O52a`–`O52f`):**
+- **`O52a` (`WholeRowTripleResolver`):** decode `URI_MARKER` (2), `PLAIN_LITERAL_MARKER` (3), and non-language `DT_LITERAL_MARKER` (8, with a 256-entry `ConcurrentHashMap<String, IRI>` datatype cache) directly from `row` without copying `byte[]`.
+- **`O52b` (`RocksCodec`, `RocksScan`, `RocksCount`):** `VarHandle` big-endian/little-endian timestamp & counter reads, `EMPTY` reuse for empty column family/qualifier/visibility, and `RocksCodec.bounds(range)` escaping prefix ranges `[s, s+suffix]` once instead of twice.
+- **`O52c` (`RyaStoreQueryEngine`):** pre-size `batchQuery` range sets (`LinkedHashSet.newLinkedHashSet(stmts.size())`).
+- **`O52d` (`StatementMetadata`, `RyaStatement`):** make `TYPE` `private static final` and construct empty-metadata `RyaStatement`s with `null` value bytes directly (zero reflection, zero `HashMap`).
+- **`O52e` (`JoinSeedOptimizer`):** restrict alternative seeds to 1-variable anchors (`candidate.vars.size() == 1`).
+- **`O52f` (`RdfCloudTripleStoreConnection.StoreTripleSource`):** keep full query-scoped lookup caching for multi-block queries (subqueries, `UNION`, `EXISTS`, `MINUS`), and adaptively abandon single-block statement/count caches after `4,096` probes with zero hits.
+
+**Measured (RocksDB PGO native executable, 12-core macOS, 0 row-count mismatches across all suites, [Phase 8.30](PERFORMANCE-REVIEW.md#phase-830-o52-in-place-decoding-statementmetadata-fix--adaptive-cache-1050-reqs-32c-22-ms-watdiv-560-ms-bsbm-bi-result-cache-and-grafana-refresh)):**
+- **HTTP Concurrency (10.1M BSBM Explore, 0 errors):** `1c` **`100.9 → 230.8 req/s`** (`2.29×`), `8c` **`270.3 → 854.6 req/s`** (`3.16×`, `2.99×` Oxigraph, `8.31×` QLever), `32c` **`244.7 → 1,050.1 req/s`** (**`4.29×` faster**, **`13.41×` QLever `78.3 req/s`**, p50 `9.0 ms`, peak RSS `1,807 → 1,663 MB`).
+- **WatDiv 10M (100/100):** **`2.9 → 2.2 ms`** (**`1.91×` faster than Oxigraph `4.21 ms`**, **`4.36×` faster than QLever `9.61 ms`**), winning all four shapes — linear **`1.7 ms`**, star **`1.0 ms`**, snowflake **`1.3 ms`** (beats Oxigraph `1.4 ms`; `F4` `69.99 → 3.0 ms`), complex **`50.1 ms`** (`1.16×` vs QLever `58.2 ms`, `7.94×` vs Oxigraph `397.7 ms`; `C3` `396 → 298 ms`).
+- **BSBM BI (10.1M, 20 comparable):** **`57.0 → 56.0 ms`** (**`9.53×` faster than Oxigraph `534.0 ms`**, `0.69×` of QLever `38.9 ms`; all 39 succeeded **`64.7 ms`**; `B02` **`10.4 ms`** `1,328×` vs Oxigraph / `8.85×` vs QLever, `B04` **`69.9 ms`** `3.15×` vs QLever, `B06` **`11.9 ms`** `1.13×` vs QLever).
+- **BSBM Explore (10.1M, 55 comparable / 60/60):** **`1.15 ms`** (`1.1 ms` across 60/60; `1.41×` vs Oxigraph, `11.66×` vs QLever; `E05` `18.3 → 13.6 ms`, `E06` `20.6 → 18.6 ms`).
+- **LUBM 2.91M OWL/RDFS (40/40):** all 8 reasoning shapes improved (`I07` `152.8 → 148.4 ms`, `I03` `5.6 → 5.0 ms`, `I02` `1.5 → 1.4 ms`, `I08` `1.4 → 1.2 ms`).
+
+**Verified:** full `tripatha.api`, `tripatha.store`, `tripatha.rocksdb`, `tripatha.sail`, and `tripatha.sparql` suites, `ServiceDescriptionAndGuardrailsIT` (result cache HIT/MISS/invalidation/`NOW()` bypass + Prometheus metrics), and native `smoke-test.sh` (`73/73`).
 
 ### 20.4 Stars: merged, then intersected in the servers
 
