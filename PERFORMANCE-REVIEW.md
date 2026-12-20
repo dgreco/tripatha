@@ -1,5 +1,24 @@
 # Tripatha performance review
 
+## Phase 8.28 O50 top-K order heap & FastGroupStep (7.93× vs Oxigraph), Service Description, OpenAPI 3.1, guardrails, and UI polish
+
+**20 December 2026 · Client `1.1.11-SNAPSHOT` (Oracle GraalVM 25 PGO native executable, RocksDB)**
+
+**O50 adds two lazy, cancellation-safe execution steps in `RyaEvaluationStrategy` — a bounded top-K max-heap (`TopKOrderStep`, `O50a`) for `ORDER BY ... LIMIT K [OFFSET M]` and a primitive single-key aggregation fast path (`FastGroupStep`, `O50b`) for non-distinct `COUNT`/`SUM`/`AVG` with fused `xsd:float(xsd:string(?v))`/`xsd:double(xsd:string(?v))` casts — cutting BSBM BI `B04` by `1.74×` (`164.9 → 94.9 ms`, now `2.32×` faster than QLever's `220.2 ms` and `6.55×` faster than Oxigraph's `621.6 ms`; all 4 completed `B04` instances `654.4 → 383.2 ms`), `B03` `56.3 → 52.4 ms`, `B07` `134.8 → 126.5 ms`, and `B08` `1,545.1 → 1,457.5 ms`, bringing overall BSBM BI (20 comparable) from `71.8` to `67.3 ms` (`7.93×` faster than Oxigraph's `534.0 ms`; all 39 succeeded queries `83.0 → 77.7 ms`, `0` row-count mismatches) while BSBM Explore holds `1.2 ms`. Alongside O50, Tripatha adds W3C SPARQL 1.1 Service Description (`GET /sparql` with RDF `Accept` & `GET /sparql/service-description`), an OpenAPI 3.1 specification (`GET /openapi.yaml`), production query guardrails (`max-concurrent-queries` returning `503` and `slow-query-threshold` warnings), a Helm scheduled backup `CronJob` + `existingApiKeySecret` wiring, and YASGUI's SHACL Validator dialog + session-scoped API-key header field.**
+
+### BSBM BI after O50 (`compare-20261220-092106.md`, 10.1M triples)
+
+| Template | Comparable | Tripatha O49 (ms) | Tripatha O50 (ms) | Oxigraph 0.5.14 (ms) | QLever v0.7.0 (ms) | O49 / O50 | Oxigraph / O50 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `B01` (multi-country reviews) | 3/3 | 387.7 | **388.5** | 1,771.2 | **15.4** | 1.00× | **4.56×** |
+| `B02` (shared features) | 3/3 | 13.6 | **13.9** | 13,774.6 | 91.8 | 0.98× | **993.3×** (**6.62×** vs QLever) |
+| `B03` (bounded `xsd:date`) | 3/3 | 56.3 | **52.4** | 2,312.9 | **6.4** | **1.07×** | **44.15×** |
+| `B04` (feature price ratio) | 2/3 | 164.9 | **94.9** | 621.6 | 220.2 | **1.74×** | **6.55×** (**2.32×** vs QLever) |
+| `B05` (country ratings) | 3/3 | 13.3 | **13.7** | 16.1 | 25.1 | 0.98× | **1.18×** (**1.84×** vs QLever) |
+| `B06` (reviewer avg ratio) | 3/3 | 12.9 | **13.2** | **7.7** | 13.5 | 0.98× | 0.58× (**1.03×** vs QLever) |
+| `B08` (vendor price ratio) | 3/3 | 1,545.1 | **1,457.5** | 3,019.2 | **354.2** | **1.06×** | **2.07×** |
+| **Overall geo-mean p50** | **20/24** | 71.8 | **67.3** | 534.0 | **38.9** | **1.07×** | **7.93×** |
+
 ## Phase 8.27 O49 join-seed calibration (7.44× vs Oxigraph), SHACL validation, endpoint hardening, hot-backup, and OCI Helm
 
 **20 December 2026 · Client `1.1.10-SNAPSHOT` (Oracle GraalVM 25 PGO native executable, RocksDB)**

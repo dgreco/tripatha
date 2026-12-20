@@ -6119,6 +6119,9 @@
     },
     {
       "glob": "META-INF/services/org.eclipse.rdf4j.common.transaction.TransactionSettingFactory"
+    },
+    {
+      "glob": "static/openapi.yaml"
     }
   ]
 }

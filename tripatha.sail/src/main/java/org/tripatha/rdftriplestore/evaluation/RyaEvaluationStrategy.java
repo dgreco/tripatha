@@ -39,6 +39,8 @@ import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
@@ -46,9 +48,13 @@ import org.eclipse.rdf4j.query.algebra.BinaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.Exists;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
+import org.eclipse.rdf4j.query.algebra.Group;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
 import org.eclipse.rdf4j.query.algebra.Not;
+import org.eclipse.rdf4j.query.algebra.Order;
+import org.eclipse.rdf4j.query.algebra.Projection;
+import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TripleRef;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
@@ -60,10 +66,12 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
+import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.LeftJoinQueryEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.ProjectionQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.StatementPatternQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.JoinIterator;
 
@@ -495,13 +503,82 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
                 : super.prepare(node, context);
     }
 
-    /** Constant-shape GeoSPARQL relations reuse one prepared JTS geometry per query (O43). */
+    /** Bounded top-K heap for {@code ORDER BY ... LIMIT K [OFFSET M]} (ARCH.md 20.3.18, O50a). */
+    @Override
+    protected QueryEvaluationStep prepare(final Slice node, final QueryEvaluationContext context)
+            throws QueryEvaluationException {
+        if (!isTrackResultSize() && !isTrackTime() && node.hasLimit() && node.getLimit() > 0) {
+            final long offset = node.hasOffset() ? node.getOffset() : 0L;
+            final long limit = node.getLimit();
+            if (offset >= 0 && offset + limit <= TopKOrderStep.MAX_K) {
+                final TupleExpr arg = node.getArg();
+                if (arg instanceof Order order) {
+                    final QueryEvaluationStep inner = precompile(order.getArg(), context);
+                    return new TopKOrderStep(inner, order, expr -> precompile(expr, context), (int) offset, (int) limit);
+                }
+                if (arg instanceof Projection proj && proj.getArg() instanceof Order order) {
+                    final QueryEvaluationStep inner = precompile(order.getArg(), context);
+                    final QueryEvaluationStep topK = new TopKOrderStep(inner, order, expr -> precompile(expr, context),
+                            (int) offset, (int) limit);
+                    return new ProjectionQueryEvaluationStep(proj, topK, context);
+                }
+            }
+        }
+        return super.prepare(node, context);
+    }
+
+    /** Primitive single-key {@code GROUP BY} fast path for {@code COUNT}/{@code SUM}/{@code AVG} (ARCH.md 20.3.18, O50b). */
+    @Override
+    protected QueryEvaluationStep prepare(final Group node, final QueryEvaluationContext context)
+            throws QueryEvaluationException {
+        if (!isTrackResultSize() && !isTrackTime() && FastGroupStep.supports(node)) {
+            final QueryEvaluationStep input = precompile(node.getArg(), context);
+            final FastGroupStep fast = FastGroupStep.tryCreate(node, input, tripleSource.getValueFactory());
+            if (fast != null) {
+                return fast;
+            }
+        }
+        return super.prepare(node, context);
+    }
+
+    /** Constant-shape GeoSPARQL relations reuse one prepared JTS geometry per query (O43), and fused float/double string casts (O50b). */
     @Override
     public QueryValueEvaluationStep prepare(final FunctionCall node, final QueryEvaluationContext context)
             throws QueryEvaluationException {
-        final QueryValueEvaluationStep geo = PreparedGeoFunction.prepare(node, tripleSource.getValueFactory(),
-                arg -> precompile(arg, context));
-        return geo != null ? geo : super.prepare(node, context);
+        final ValueFactory vf = tripleSource.getValueFactory();
+        final QueryValueEvaluationStep geo = PreparedGeoFunction.prepare(node, vf, arg -> precompile(arg, context));
+        if (geo != null) {
+            return geo;
+        }
+        final String floatVar = FastGroupStep.unwrapStringCast(node, XSD.FLOAT.stringValue());
+        if (floatVar != null) {
+            return bs -> {
+                final Value v = bs.getValue(floatVar);
+                if (v == null) {
+                    throw new ValueExprEvaluationException("Unbound variable " + floatVar);
+                }
+                try {
+                    return vf.createLiteral(FastGroupStep.parseXsdFloat(v.stringValue()));
+                } catch (final NumberFormatException e) {
+                    throw new ValueExprEvaluationException("Invalid xsd:float: " + v.stringValue(), e);
+                }
+            };
+        }
+        final String doubleVar = FastGroupStep.unwrapStringCast(node, XSD.DOUBLE.stringValue());
+        if (doubleVar != null) {
+            return bs -> {
+                final Value v = bs.getValue(doubleVar);
+                if (v == null) {
+                    throw new ValueExprEvaluationException("Unbound variable " + doubleVar);
+                }
+                try {
+                    return vf.createLiteral(FastGroupStep.parseXsdDouble(v.stringValue()));
+                } catch (final NumberFormatException e) {
+                    throw new ValueExprEvaluationException("Invalid xsd:double: " + v.stringValue(), e);
+                }
+            };
+        }
+        return super.prepare(node, context);
     }
 
     /**

@@ -100,6 +100,11 @@ html, body {
     width: 7em;
 }
 
+.tripatha-field input.tripatha-apikey {
+    min-width: 0;
+    width: 9em;
+}
+
 .tripatha-field select:focus,
 .tripatha-field input:focus {
     outline: 2px solid var(--tripatha-accent);
@@ -206,7 +211,8 @@ html, body {
 }
 
 .tripatha-dialog-field input,
-.tripatha-dialog-field select {
+.tripatha-dialog-field select,
+.tripatha-dialog-field textarea {
     padding: 7px 10px;
     border: 1px solid #cbd5e1;
     border-radius: 6px;
@@ -214,6 +220,35 @@ html, body {
     font-size: 13px;
     color: #0f172a;
     background: #ffffff;
+}
+
+.tripatha-dialog-field textarea {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    resize: vertical;
+}
+
+.tripatha-dialog-wide {
+    width: min(640px, calc(100vw - 32px));
+}
+
+.tripatha-dialog-row {
+    display: grid;
+    grid-template-columns: 1fr 1.4fr;
+    gap: 10px;
+}
+
+.tripatha-shacl-report {
+    margin: 0;
+    padding: 10px;
+    max-height: 220px;
+    overflow: auto;
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+    background: #f8fafc;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    white-space: pre-wrap;
 }
 
 .tripatha-dialog-actions {
