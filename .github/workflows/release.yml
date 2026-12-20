@@ -262,6 +262,32 @@ jobs:
           mvn -B -ntp deploy -DskipTests -DskipITs \
             -pl .,tripatha.api,tripatha.store,tripatha.accumulo,tripatha.accumulo.iterators,tripatha.hbase,tripatha.hbase.coprocessor,tripatha.hbase.bulk,tripatha.rocksdb,tripatha.sail
 
+  publish-helm:
+    name: Publish Helm chart to GHCR OCI
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Package and push Helm chart to GHCR
+        env:
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          VER="${TAG#v}"
+          REPO_LOWER="${REPO,,}"
+          helm version
+          helm lint deploy/helm/tripatha
+          helm package deploy/helm/tripatha --version "$VER" --app-version "$VER" -d /tmp/helm
+          echo "$GITHUB_TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          helm push "/tmp/helm/tripatha-${VER}.tgz" "oci://ghcr.io/${REPO_LOWER}/charts"
+
   publish-release:
     name: Attach artifacts to GitHub Release
     if: ${{ startsWith(github.ref, 'refs/tags/v') }}

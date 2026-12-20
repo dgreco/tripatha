@@ -18,6 +18,9 @@ tripatha:
   sparql:
     authorizations: ""
     allowRequestVisibility: false
+    readOnly: false
+    corsAllowedOrigins: []
+    backupDir: ""
     queryTimeout: "60s"
     maxQueryTimeout: "300s"
   # Extra CLI arguments appended verbatim (e.g. --tripatha.join-batch-size=1000)

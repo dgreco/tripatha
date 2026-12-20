@@ -2170,7 +2170,16 @@ sequenceDiagram
 - **`POST` / `PUT`**: streams plain or `Content-Encoding: gzip` RDF payloads through `SparqlOperations.ingest` (forcing the target graph; `PUT` clears the target graph first) with optional `visibility=` and `base=`, returning `200 OK` JSON `{"statements": N, "elapsedMs": M}`.
 - **`DELETE`**: clears the target graph under the request's authorizations (`204 No Content`, or `404` if a named graph has no visible statements).
 - **YASGUI upload dialog:** the query page header (`index.html`, `ui/tripatha-ui.js`) adds a **Load RDF** dialog with file-extension format/gzip detection and Append (`POST /sparql/data`) or Replace (`PUT /sparql/graph-store`) modes.
-- **Production deployment kit:** `deploy/helm/tripatha/` provides a Kubernetes Helm chart (RocksDB `StatefulSet` + PVC, or stateless Accumulo/HBase replicas, with optional Prometheus `ServiceMonitor`), and `deploy/monitoring/` provides a ready-to-run Docker Compose stack with Prometheus and a pre-provisioned Grafana dashboard.
+- **Production deployment kit:** `deploy/helm/tripatha/` provides a Kubernetes Helm chart (RocksDB `StatefulSet` + PVC, or stateless Accumulo/HBase replicas, with optional Prometheus `ServiceMonitor`, published to `oci://ghcr.io/dgreco/tripatha/charts/tripatha` on release tags), and `deploy/monitoring/` provides a ready-to-run Docker Compose stack with Prometheus and a pre-provisioned Grafana dashboard.
+
+### 17.9 SHACL validation, production hardening, and online RocksDB hot-backup
+
+- **SHACL validation (`POST /sparql/validate`, `ShaclValidationController`):** accepts a SHACL shapes graph (Turtle, N-Triples, N-Quads, TriG, RDF/XML, or JSON-LD; plain or `gzip`) and validates visible store statements (all graphs by default, or scoped with `?default` / `?graph=<iri>`, honouring `auths=`) in an isolated in-memory RDF4J `ShaclSail`, returning the W3C `sh:ValidationReport` in the negotiated RDF format with header `X-SHACL-Conforms: true|false` (capped at 1M statements per request).
+- **Endpoint production hardening (`EndpointSecurityConfig`, `RyaProperties.Sparql`):**
+  - `tripatha.sparql.read-only=true`: rejects SPARQL updates, `/sparql/data`, and `/sparql/graph-store` writes/deletes with `403 Forbidden`.
+  - `tripatha.sparql.api-key=<secret>`: enforces constant-time `Authorization: Bearer <key>` or `X-API-Key: <key>` checks on `/sparql/**` and `/admin/**` (`401 Unauthorized` otherwise), leaving static UI assets and `/metrics` open for Prometheus scraping.
+  - `tripatha.sparql.cors-allowed-origins=...`: enables CORS for `/sparql/**` and `/metrics` (exposing `X-SHACL-Conforms`).
+- **Online hot-backup (`POST /admin/backup`, `AdminBackupController`, `Store.checkpoint`):** disabled by default until `tripatha.sparql.backup-dir` is configured (`403` when unset). Validates safe snapshot names (`[A-Za-z0-9._-]{1,64}`, no `..`), flushes pending writes, and creates a zero-downtime hard-linked RocksDB `Checkpoint` (`43 ms` on the native binary; returns `501` on distributed backends without local snapshots).
 
 ---
 
@@ -2417,6 +2426,7 @@ Each optimization has a short tag, such as `O26`, by which the code, the commit 
 | 20.3.14 | Bounded `xsd:date` value ranges and batched correlated `EXISTS` filters | O46 | [12.9](#129-comparisons-as-value-ranges), [13.2](#132-batched-joins) |
 | 20.3.15 | Composite inferred cardinality and inference-aware join ordering | O47 | [11.2](#112-how-a-patterns-cardinality-is-estimated), [12.3](#123-the-optimizer-pipeline) |
 | 20.3.16 | Sorted RocksDB multi-range scans, query-scoped lookup caching, multi-seed join ordering, and subquery-scoped counted patterns | O48 | [12.3](#123-the-optimizer-pipeline), [13.2](#132-batched-joins), [20.5.1](#2051-the-rocksdb-backend) |
+| 20.3.17 | Calibrated multi-seed join selectivity and skewed reverse-lookup fan-out | O49 | [12.3](#123-the-optimizer-pipeline) |
 | **20.4** | **Stars: merged, then intersected in the servers** | | |
 | 20.4.1 | Merge joins | O22 | [13.6](#136-merge-joins-a-stars-constant-patterns-intersected) |
 | 20.4.2 | Slices, and subjects only | O24 | [13.6](#136-merge-joins-a-stars-constant-patterns-intersected) |
@@ -3063,6 +3073,21 @@ With `query.join.mergeratio=35` (Accumulo's default `lookupCost`) on 10M RocksDB
 
 **Verified:** `JoinSeedOptimizerTest`, `RocksStoreTest`, full `tripatha.rocksdb`, `tripatha.sail`, and `tripatha.sparql` RocksDB suites, plus native `smoke-test.sh` (`63/63`).
 
+#### 20.3.17 Calibrated multi-seed join selectivity and skewed reverse-lookup fan-out (O49)
+
+**The problem.** Under O48 (`MAX_SEED_RATIO = 10.0`), BSBM BI `B01-02` (`<...#US>`, `6,080` rows vs `585` `ProductType`s, ratio `10.39×`) missed the seed cutoff and stayed at `2,248.2 ms`. Simply raising `MAX_SEED_RATIO` to `25.0` fixed `B01-02` but regressed asymmetric two-country `B01-03` (`US` producer `6,080` + `CN` reviewer `1,500`) from `220.2` to `1,063.3 ms`, because `JoinSeedOptimizer`'s unbounded check selectivity (`585 / 1,000,000 = 0.000585`) let `?pt a bsbm:ProductType` pretend to eliminate 99.94% of rows after `US`.
+
+**How it works (`JoinSeedOptimizer`):**
+- Raise `MAX_SEED_RATIO` from `10.0` to `25.0`.
+- Floor single-variable check selectivity at `0.05` so schema-hierarchy checks cannot collapse estimated cardinality to near-zero.
+- Model skewed reverse (object-bound) lookup fan-out as `rows^0.4 × card^0.6` (capped at `card`), matching real Zipfian degree skew (`585` `ProductType`s → `50.9k` estimated vs `114k` actual; `6,080` `US` → `15.3k` estimated vs `11.4k` actual).
+
+**Measured (RocksDB PGO native executable, BSBM BI `10,102,032` triples, 1 warm-up + 3 timed runs, 30 s cap, 12-core macOS, exact row-count parity, [Phase 8.27](PERFORMANCE-REVIEW.md#phase-827-o49-join-seed-calibration-744-vs-oxigraph-shacl-validation-endpoint-hardening-hot-backup-and-oci-helm)):**
+- **`B01` (3 comparable):** **`498.8 → 387.7 ms`** (`1.29×` faster than O48, **`5.62×` faster than O46**, **`4.57×` faster than Oxigraph `1,771.2 ms`**; `B01-02` `2,248.2 → 1,050.3 ms` `2.14×`, `B01-03` held at `221.0 ms`, `B01-04` `301.6 → 204.7 ms`; 5-instance `B01` geomean `411.6 → 326.6 ms`).
+- **Overall BSBM BI (20 comparable):** **`75.4 → 71.8 ms`** (**`7.44×` faster than Oxigraph `534.0 ms`**; all 39 succeeded Tripatha queries **`88.1 → 83.0 ms`**).
+
+**Verified:** `JoinSeedOptimizerTest` (including asymmetric two-country and `25×` anchor tests), full `tripatha.sail` RocksDB suite, and native `smoke-test.sh` (`65/65`).
+
 ### 20.4 Stars: merged, then intersected in the servers
 
 The workload chosen as the target at 10^12 (on 2026-11-16) is "all entities matching X": entities of large classes selected by several properties and values, such as the people of one nationality who work for one company:
@@ -3541,6 +3566,7 @@ At 10^12 what must not happen is a client reading billions of cells to keep a fe
 - **The hashed row layout is deprecated** (O9, [section 7.6](#76-alternative-hashed-layout)). It prefixes `spo` rows with the MD5 of the subject and `po` rows with that of the predicate. So every row of a hot predicate such as `rdf:type` gets the same prefix and stays one range: it spreads nothing that sorted IRIs and quantile splits don't spread already. It costs 33 bytes per `spo` and `po` row, and graph sizes and merge joins refuse it. Its setter and resolver are deprecated, and a store on it logs a warning and keeps working.
 
 **Decided against:**
+- **In-memory per-query predicate hash index (`O49b` trial, 2026-12-20, rejected).** Materializing full `po` predicate scans (`bsbm:vendor`, `bsbm:price`, `bsbm:product`, 570k triples each) into query-scoped `HashMap`s once batched lookups crossed `card / (3 × lookupCost)` shaved only ~13% off `B08-02`/`B08-03` (`6,741 → 5,875 ms` — the remaining ~5.1 s is RDF4J `GroupIterator` + `xsd:float` CPU, not RocksDB I/O) while quadrupling native RSS (`627 → 2,444 MB`) and hurting cached queries (`B04-02` `45.9 → 564.6 ms`). Reverted; keep `O48b`'s bounded query-scoped lookup cache and `O49`'s zero-memory join-seed calibration.
 - **Short-jump `next()` before `seek()` in `EntityIntersectingIterator`** (tried on 2026-12-17 and rejected). Stepping up to 16 `next()` calls before calling `seekList()` (plus passing the term CF in `seekList`) was measured on 1B `b1b_` across 1–32 clients (`server-default-opt2` vs `server-default-opt`): tablet-server CPU increased by **+7–12%** at every concurrency level (`462–577 s → 515–627 s`) and 32-client throughput dropped from `1.69 → 1.08 req/s`. On sparse-vs-dense star intersections (`~2.5k` vs `~218k` vs `~2.17M` postings/shard), average jumps are ~87 and ~2,840 postings (`≫ 16`), so the 16 `next()` steps rarely land on the target and add pure overhead before the inevitable RFile `seek()`. Keep direct `seekList()` with O39's shortest-first short-circuit.
 - **Graph drops in time proportional to the graph** (O4). A drop deletes by column from every table, so at 10^12 dropping even a small graph reads about 5 trillion cells: about a day at 50M cells a second across a cluster. Two designs were weighed:
   - a graph-first table, `gspo`, optional like the indexes: a drop would read only its graph, for 21 more bytes per triple on disk (13 %) and one more cell per write;

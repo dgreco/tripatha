@@ -204,6 +204,10 @@ public record RyaProperties(
      * @param maxQueryTimeout the longest a request may ask for with {@code timeout}; zero for no limit.
      * @param allowTrace whether a request may be traced ({@code trace} parameter and the
      *        {@code /sparql/trace} stream), showing the storage operations it causes.
+     * @param readOnly when {@code true}, rejects SPARQL updates, bulk ingest, and Graph Store writes with HTTP 403.
+     * @param apiKey optional shared secret required via {@code Authorization: Bearer <key>} or {@code X-API-Key: <key>} on {@code /sparql/**} and {@code /admin/**}.
+     * @param corsAllowedOrigins optional CORS allowed origins for {@code /sparql/**} and {@code /metrics}.
+     * @param backupDir optional directory under which {@code POST /admin/backup} creates online checkpoints (empty disables online backup).
      */
     public record Sparql(
             @DefaultValue List<String> authorizations,
@@ -211,9 +215,14 @@ public record RyaProperties(
             @DefaultValue("false") boolean allowRequestVisibility,
             @DefaultValue("120s") Duration queryTimeout,
             @DefaultValue("30m") Duration maxQueryTimeout,
-            @DefaultValue("true") boolean allowTrace) {
+            @DefaultValue("true") boolean allowTrace,
+            @DefaultValue("false") boolean readOnly,
+            @DefaultValue("") String apiKey,
+            @DefaultValue List<String> corsAllowedOrigins,
+            @DefaultValue("") String backupDir) {
         public Sparql {
             authorizations = List.copyOf(authorizations);
+            corsAllowedOrigins = corsAllowedOrigins == null ? List.of() : List.copyOf(corsAllowedOrigins);
             if (StringUtils.hasText(defaultVisibility)) {
                 try {
                     VisibilityExpression.parse(defaultVisibility);

@@ -129,6 +129,10 @@ public class SparqlController {
     }
 
     private void update(final String updateString, final MultiValueMap<String, String> params) throws IOException {
+        if (settings.readOnly()) {
+            throw new SparqlRequestException(HttpStatus.FORBIDDEN,
+                    "This endpoint is configured as read-only (tripatha.sparql.read-only=true)");
+        }
         final String[] status = {"error"};
         try {
             traced(params, "update", updateString, status, channel -> operations.update(updateString,

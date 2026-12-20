@@ -1,5 +1,24 @@
 # Tripatha performance review
 
+## Phase 8.27 O49 join-seed calibration (7.44× vs Oxigraph), SHACL validation, endpoint hardening, hot-backup, and OCI Helm
+
+**20 December 2026 · Client `1.1.10-SNAPSHOT` (Oracle GraalVM 25 PGO native executable, RocksDB)**
+
+**O49 calibrated `JoinSeedOptimizer` (`MAX_SEED_RATIO = 25.0`, `0.05` check-selectivity floor, and skewed `rows^0.4 × card^0.6` reverse-lookup fan-out), cutting BSBM BI `B01-02` (`<...#US>`) by `2.14×` (`2,248.2 → 1,050.3 ms`) and `B01-04` by `1.47×` (`301.6 → 204.7 ms`) while keeping asymmetric `B01-03` (`US/CN`) at `221.0 ms` — lowering `B01` comparable p50 from `498.8` to `387.7 ms` (`4.57×` faster than Oxigraph) and overall BSBM BI (20 comparable) from `75.4` to `71.8 ms` (`7.44×` faster than Oxigraph's `534.0 ms`; all 39 succeeded queries `88.1 → 83.0 ms`). A parallel `O49b` trial caching full 570k-triple predicate hash indexes in `StoreTripleSource` was rejected after measuring only ~13% gain on `B08-02`/`B08-03` (`6,741 → 5,875 ms`) at the cost of `4×` RSS (`627 → 2,444 MB`). Alongside O49, Tripatha adds W3C SHACL validation (`POST /sparql/validate`), endpoint production hardening (`read-only`, constant-time `api-key` auth, configurable CORS), zero-downtime RocksDB hot-backup checkpoints (`POST /admin/backup`, `43 ms` natively), and automated OCI Helm chart publishing (`oci://ghcr.io/dgreco/tripatha/charts/tripatha`) in `release.yml`.**
+
+### BSBM BI after O49 (`compare-20261220-075550.md`, 10.1M triples)
+
+| Template | Comparable | Tripatha O48 (ms) | Tripatha O49 (ms) | Oxigraph 0.5.14 (ms) | QLever v0.7.0 (ms) | O48 / O49 | Oxigraph / O49 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `B01` (multi-country reviews) | 3/3 | 498.8 | **387.7** | 1,771.2 | **15.4** | **1.29×** | **4.57×** |
+| `B02` (shared features) | 3/3 | 13.7 | **13.6** | 13,774.6 | 91.8 | 1.01× | **1,015.5×** (**6.75×** vs QLever) |
+| `B03` (bounded `xsd:date`) | 3/3 | 55.3 | **56.3** | 2,312.9 | **6.4** | 0.98× | **41.10×** |
+| `B04` (feature price ratio) | 2/3 | 165.9 | **164.9** | 621.6 | 220.2 | 1.01× | **3.77×** (**1.34×** vs QLever) |
+| `B05` (country ratings) | 3/3 | 13.6 | **13.3** | 16.1 | 25.1 | 1.02× | **1.20×** (**1.89×** vs QLever) |
+| `B06` (reviewer avg ratio) | 3/3 | 13.4 | **12.9** | **7.7** | 13.5 | 1.04× | 0.60× (**1.05×** vs QLever) |
+| `B08` (vendor price ratio) | 3/3 | 1,579.8 | **1,545.1** | 3,019.2 | **354.2** | 1.02× | **1.95×** |
+| **Overall geo-mean p50** | **20/24** | 75.4 | **71.8** | 534.0 | **38.9** | **1.05×** | **7.44×** |
+
 ## Phase 8.26 O48 BSBM BI analytics (1.53× speedup, 7.09× vs Oxigraph), W3C Graph Store Protocol, and deployment kit
 
 **20 December 2026 · Client `1.1.9-SNAPSHOT` (Oracle GraalVM 25 PGO native executable, RocksDB)**

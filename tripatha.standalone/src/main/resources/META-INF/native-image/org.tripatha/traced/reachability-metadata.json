@@ -6110,6 +6110,15 @@
     },
     {
       "glob": "static/vendor/yasgui/yasgui.min.js"
+    },
+    {
+      "glob": "shacl-sparql-inference/dashConstants.ttl"
+    },
+    {
+      "glob": "shacl-sparql-inference/shaclVocabulary.ttl"
+    },
+    {
+      "glob": "META-INF/services/org.eclipse.rdf4j.common.transaction.TransactionSettingFactory"
     }
   ]
 }
