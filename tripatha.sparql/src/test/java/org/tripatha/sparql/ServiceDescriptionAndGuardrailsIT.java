@@ -85,5 +85,30 @@ class ServiceDescriptionAndGuardrailsIT {
                 HttpRequest.newBuilder(URI.create(base + "/sparql?query=ASK%20%7B%7D")).GET().build(),
                 HttpResponse.BodyHandlers.ofString());
         assertEquals(200, ask.statusCode(), ask.body());
+
+        // Explain endpoint (POST text/plain & GET application/json) returns optimized plan without scans
+        final HttpResponse<String> explainText = http.send(HttpRequest.newBuilder(URI.create(base + "/sparql/explain"))
+                .header("Content-Type", "application/sparql-query")
+                .header("Accept", "text/plain")
+                .POST(HttpRequest.BodyPublishers.ofString("SELECT ?s ?o WHERE { ?s <http://example.org/p> ?o }"))
+                .build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, explainText.statusCode(), explainText.body());
+        assertTrue(explainText.body().contains("StatementPattern"), explainText.body());
+
+        final HttpResponse<String> explainJson = http.send(
+                HttpRequest.newBuilder(URI.create(base + "/sparql/explain?query=SELECT%20*%20WHERE%20%7B%20%3Fs%20%3Fp%20%3Fo%20%7D"))
+                        .header("Accept", "application/json").GET().build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, explainJson.statusCode(), explainJson.body());
+        assertTrue(explainJson.body().contains("\"plan\":"), explainJson.body());
+
+        // Health & readiness probes
+        final HttpResponse<String> health = http.send(HttpRequest.newBuilder(URI.create(base + "/health"))
+                .GET().build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, health.statusCode(), health.body());
+        assertTrue(health.body().contains("\"status\":\"UP\""), health.body());
+        final HttpResponse<String> ready = http.send(HttpRequest.newBuilder(URI.create(base + "/ready"))
+                .GET().build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, ready.statusCode(), ready.body());
     }
 }

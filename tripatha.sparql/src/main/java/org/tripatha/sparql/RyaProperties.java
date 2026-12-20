@@ -208,6 +208,7 @@ public record RyaProperties(
      * @param apiKey optional shared secret required via {@code Authorization: Bearer <key>} or {@code X-API-Key: <key>} on {@code /sparql/**} and {@code /admin/**}.
      * @param corsAllowedOrigins optional CORS allowed origins for {@code /sparql/**} and {@code /metrics}.
      * @param backupDir optional directory under which {@code POST /admin/backup} creates online checkpoints (empty disables online backup).
+     * @param backupRetain maximum number of checkpoint subdirectories to retain under {@code backup-dir} ({@code 0} = keep all).
      * @param maxConcurrentQueries optional cap on concurrently executing SPARQL queries ({@code 0} = unlimited; excess requests receive HTTP 503).
      * @param slowQueryThreshold optional duration threshold above which completed queries are logged as warnings ({@code 0s} = disabled).
      */
@@ -222,6 +223,7 @@ public record RyaProperties(
             @DefaultValue("") String apiKey,
             @DefaultValue List<String> corsAllowedOrigins,
             @DefaultValue("") String backupDir,
+            @DefaultValue("0") int backupRetain,
             @DefaultValue("0") int maxConcurrentQueries,
             @DefaultValue("0s") Duration slowQueryThreshold) {
         public Sparql {
@@ -236,6 +238,7 @@ public record RyaProperties(
             }
             checkTimeout("query-timeout", queryTimeout);
             checkTimeout("max-query-timeout", maxQueryTimeout);
+            Assert.isTrue(backupRetain >= 0, "tripatha.sparql.backup-retain must be nonnegative");
             Assert.isTrue(maxConcurrentQueries >= 0, "tripatha.sparql.max-concurrent-queries must be nonnegative");
             Assert.isTrue(slowQueryThreshold != null && !slowQueryThreshold.isNegative(),
                     "tripatha.sparql.slow-query-threshold must be nonnegative");

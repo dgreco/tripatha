@@ -253,9 +253,20 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
         return var.hasValue() ? var.getValue() : bs.getValue(var.getName());
     }
 
-    @Override
-    protected CloseableIteration<? extends BindingSet> evaluateInternal(TupleExpr tupleExpr, final Dataset dataset,
-            final BindingSet bindings, final boolean includeInferred) throws SailException {
+    /**
+     * Plans {@code tupleExpr} through Tripatha's full optimizer pipeline and precompiler (annotating
+     * join algorithms and cardinality estimates) without executing any data scans.
+     */
+    public String explain(final TupleExpr tupleExpr, final Dataset dataset, final BindingSet bindings,
+            final boolean includeInferred) throws SailException {
+        return plan(tupleExpr, dataset, bindings, includeInferred).optimized().toString();
+    }
+
+    private record Planned(TupleExpr optimized, QueryEvaluationStep step) {
+    }
+
+    private Planned plan(TupleExpr tupleExpr, final Dataset dataset, final BindingSet bindings,
+            final boolean includeInferred) throws SailException {
         final C queryConf = queryConfiguration(bindings);
         if (!includeInferred) {
             queryConf.setInfer(false);
@@ -329,15 +340,25 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
             if (queryConf.isDisplayQueryPlan()) {
                 log.info("Tripatha query plan:\n{}", optimized);
             }
+            // Keep QueryRoot intact when calling precompile() so RDF4J 6 activates
+            // ArrayBindingBasedQueryEvaluationContext (O(1) array-backed bindings instead of
+            // LinkedHashMap QueryBindingSet on every intermediate row; ARCH.md 20.3.19, O51d).
+            final TupleExpr root = optimized instanceof QueryRoot ? optimized : new QueryRoot(optimized);
+            final QueryEvaluationStep step = strategy.precompile(root);
             if (StoreTrace.isActive()) {
-                // Prepare exactly what evaluate() would, then report the plan with the join
-                // algorithms preparing chose (RyaBatchedJoin or RDF4J's own).
-                final TupleExpr root = optimized instanceof QueryRoot q ? q.getArg() : optimized;
-                final QueryEvaluationStep step = strategy.precompile(root);
                 StoreTrace.plan("optimized", optimized::toString);
-                return step.evaluate(bindings);
             }
-            return strategy.evaluate(optimized, bindings);
+            return new Planned(optimized, step);
+        } catch (final QueryEvaluationException e) {
+            throw new SailException(e);
+        }
+    }
+
+    @Override
+    protected CloseableIteration<? extends BindingSet> evaluateInternal(final TupleExpr tupleExpr, final Dataset dataset,
+            final BindingSet bindings, final boolean includeInferred) throws SailException {
+        try {
+            return plan(tupleExpr, dataset, bindings, includeInferred).step().evaluate(bindings);
         } catch (final QueryEvaluationException e) {
             throw new SailException(e);
         }
@@ -660,60 +681,69 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
             // Consult the bounded query-scoped cache first so repeated keys across windows or
             // subqueries (e.g. Cartesian products or shared subqueries) never re-scan the store (O48b).
             Map<LookupKey, List<Statement>> cachedStmts = null;
-            List<LookupKey> missKeys = null;
+            Collection<LookupKey> reqKeys = List.of();
             long hitStatements = 0;
             if (!keys.isEmpty()) {
-                for (final LookupKey key : keys) {
-                    final List<Statement> hit = queryStatements.get(key);
-                    if (hit != null) {
-                        if (cachedStmts == null) {
-                            cachedStmts = new HashMap<>();
-                        }
-                        if (cachedStmts.put(key, hit) == null) {
-                            hitStatements += hit.size();
-                            if (hitStatements > prefetchLimit) {
-                                return null;
+                if (queryStatements.isEmpty()) {
+                    reqKeys = keys;
+                } else {
+                    List<LookupKey> missKeys = null;
+                    for (final LookupKey key : keys) {
+                        final List<Statement> hit = queryStatements.get(key);
+                        if (hit != null) {
+                            if (cachedStmts == null) {
+                                cachedStmts = HashMap.newHashMap(keys.size());
                             }
+                            if (cachedStmts.put(key, hit) == null) {
+                                hitStatements += hit.size();
+                                if (hitStatements > prefetchLimit) {
+                                    return null;
+                                }
+                            }
+                        } else {
+                            if (missKeys == null) {
+                                missKeys = new ArrayList<>(keys.size());
+                            }
+                            missKeys.add(key);
                         }
-                    } else {
-                        if (missKeys == null) {
-                            missKeys = new ArrayList<>();
-                        }
-                        missKeys.add(key);
                     }
+                    reqKeys = cachedStmts == null ? keys : (missKeys == null ? List.of() : missKeys);
                 }
             }
             Map<LookupKey, Long> cachedCnts = null;
-            List<LookupKey> missCounted = null;
+            Collection<LookupKey> reqCounted = List.of();
             if (!counted.isEmpty()) {
-                for (final LookupKey key : counted) {
-                    Long cnt = queryCounts.get(key);
-                    if (cnt == null) {
-                        final List<Statement> stmts = queryStatements.get(key);
-                        if (stmts != null) {
-                            cnt = (long) stmts.size();
+                if (queryCounts.isEmpty() && queryStatements.isEmpty()) {
+                    reqCounted = counted;
+                } else {
+                    List<LookupKey> missCounted = null;
+                    for (final LookupKey key : counted) {
+                        Long cnt = queryCounts.get(key);
+                        if (cnt == null) {
+                            final List<Statement> stmts = queryStatements.get(key);
+                            if (stmts != null) {
+                                cnt = (long) stmts.size();
+                            }
+                        }
+                        if (cnt != null) {
+                            if (cachedCnts == null) {
+                                cachedCnts = HashMap.newHashMap(counted.size());
+                            }
+                            cachedCnts.put(key, cnt);
+                        } else {
+                            if (missCounted == null) {
+                                missCounted = new ArrayList<>(counted.size());
+                            }
+                            missCounted.add(key);
                         }
                     }
-                    if (cnt != null) {
-                        if (cachedCnts == null) {
-                            cachedCnts = new HashMap<>();
-                        }
-                        cachedCnts.put(key, cnt);
-                    } else {
-                        if (missCounted == null) {
-                            missCounted = new ArrayList<>();
-                        }
-                        missCounted.add(key);
-                    }
+                    reqCounted = cachedCnts == null ? counted : (missCounted == null ? List.of() : missCounted);
                 }
             }
-            if (missKeys == null && missCounted == null) {
+            if (reqKeys.isEmpty() && reqCounted.isEmpty()) {
                 return new Batch(cachedStmts == null ? Map.of() : cachedStmts,
                         cachedCnts == null ? Map.of() : cachedCnts);
             }
-
-            final Collection<LookupKey> reqKeys = missKeys == null ? List.of() : missKeys;
-            final Collection<LookupKey> reqCounted = missCounted == null ? List.of() : missCounted;
             // A store that would send the cells to count them (Accumulo's and HBase's, until their
             // servers count) reads the counted lookups with the others, in the same scans: a count
             // of its own would be a second round trip for the same cells. Their lists' sizes are

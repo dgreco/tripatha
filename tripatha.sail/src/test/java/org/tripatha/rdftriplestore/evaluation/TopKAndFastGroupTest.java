@@ -100,6 +100,20 @@ class TopKAndFastGroupTest {
                 """);
         // Empty result set with GROUP BY must emit 0 rows
         assertParity(m, "SELECT ?g (COUNT(*) AS ?n) WHERE { ?s <urn:missing> ?g } GROUP BY ?g");
+        // Multi-key GROUP BY and MIN/MAX parity (O51c)
+        assertParity(m, """
+                SELECT ?g (MIN(?q) AS ?minQ) (MAX(?q) AS ?maxQ) (COUNT(?q) AS ?cntQ)
+                WHERE { ?s <urn:g> ?g OPTIONAL { ?s <urn:qty> ?q } }
+                GROUP BY ?g
+                ORDER BY ?g
+                """);
+        assertParity(m, """
+                PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+                SELECT ?g ?q (COUNT(?s) AS ?n) (AVG(xsd:float(xsd:string(?p))) AS ?avgP)
+                WHERE { ?s <urn:g> ?g ; <urn:price> ?p OPTIONAL { ?s <urn:qty> ?q } }
+                GROUP BY ?g ?q
+                ORDER BY ?g ?q
+                """);
     }
 
     @Test
