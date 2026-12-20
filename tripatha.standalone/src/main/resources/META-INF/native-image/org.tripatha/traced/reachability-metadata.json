@@ -6122,6 +6122,9 @@
     },
     {
       "glob": "static/openapi.yaml"
+    },
+    {
+      "glob": "static/docs.html"
     }
   ]
 }

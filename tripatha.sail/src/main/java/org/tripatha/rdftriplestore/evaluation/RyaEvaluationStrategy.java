@@ -67,6 +67,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
+import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceResolver;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.ArrayBindingBasedQueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
@@ -92,7 +93,13 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
 
     public RyaEvaluationStrategy(final TripleSource tripleSource, final Dataset dataset,
             final InferenceEngine inferenceEngine, final EvaluationStatistics statistics) {
-        super(tripleSource, dataset, null, 0, statistics);
+        this(tripleSource, dataset, inferenceEngine, statistics, null);
+    }
+
+    public RyaEvaluationStrategy(final TripleSource tripleSource, final Dataset dataset,
+            final InferenceEngine inferenceEngine, final EvaluationStatistics statistics,
+            final FederatedServiceResolver serviceResolver) {
+        super(tripleSource, dataset, serviceResolver, 0, statistics);
         this.inferenceEngine = inferenceEngine;
         storeStatistics = statistics instanceof RdfCloudTripleStoreEvaluationStatistics<?>;
     }
@@ -455,6 +462,13 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
             final String objectPrefix = objectPrefix(node);
             if (objectPrefix != null) {
                 return new StatementPatternQueryEvaluationStep(node, context, new ObjectPrefixSource(source, objectPrefix));
+            }
+            if (node.getClass() == StatementPattern.class
+                    && node.getContextVar() == null
+                    && node.getScope() == StatementPattern.Scope.DEFAULT_CONTEXTS
+                    && dataset == null
+                    && !isTrackResultSize() && !isTrackTime()) {
+                return new StoreStatementPatternStep(node, source, context);
             }
         }
         return super.prepare(node, context);

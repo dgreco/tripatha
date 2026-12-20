@@ -51,6 +51,10 @@ spec:
             - "--tripatha.sparql.max-concurrent-queries={{ .Values.tripatha.sparql.maxConcurrentQueries }}"
             - "--tripatha.sparql.slow-query-threshold={{ .Values.tripatha.sparql.slowQueryThreshold }}"
             - "--tripatha.sparql.result-cache-mb={{ .Values.tripatha.sparql.resultCacheMb }}"
+            - "--tripatha.sparql.allow-federation={{ .Values.tripatha.sparql.allowFederation }}"
+            {{- if .Values.tripatha.sparql.federationAllowedHosts }}
+            - "--tripatha.sparql.federation-allowed-hosts={{ join "," .Values.tripatha.sparql.federationAllowedHosts }}"
+            {{- end }}
             {{- if eq .Values.backend "rocksdb" }}
             - "--tripatha.rocksdb.path={{ .Values.rocksdb.path }}"
             {{- else if eq .Values.backend "accumulo" }}
