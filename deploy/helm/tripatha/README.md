@@ -4,6 +4,17 @@ Deploys the multi-arch Tripatha SPARQL 1.1/1.2 server (`ghcr.io/dgreco/tripatha`
 
 ## Quick Start (Embedded RocksDB)
 
+Install directly from GitHub Container Registry (OCI) without cloning the repository:
+
+```bash
+helm install tripatha oci://ghcr.io/dgreco/tripatha/charts/tripatha \
+  --version 1.1.10 \
+  --set persistence.size=50Gi \
+  --set heap=2g
+```
+
+Or from a local checkout:
+
 ```bash
 helm install tripatha deploy/helm/tripatha \
   --set persistence.size=50Gi \

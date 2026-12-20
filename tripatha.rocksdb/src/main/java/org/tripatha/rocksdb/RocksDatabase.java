@@ -331,4 +331,22 @@ final class RocksDatabase {
             throw new RyaDAOException(e);
         }
     }
+
+    /** Creates an online hard-linked RocksDB checkpoint at {@code target} without pausing reads or writes. */
+    void checkpoint(final Path target) {
+        if (Files.exists(target)) {
+            throw new IllegalArgumentException("Checkpoint directory already exists: " + target);
+        }
+        try {
+            final Path parent = target.getParent();
+            if (parent != null) {
+                Files.createDirectories(parent);
+            }
+            try (org.rocksdb.Checkpoint cp = org.rocksdb.Checkpoint.create(db)) {
+                cp.createCheckpoint(target.toString());
+            }
+        } catch (final IOException | RocksDBException e) {
+            throw new RyaDAOException("Failed to create RocksDB checkpoint at " + target, e);
+        }
+    }
 }

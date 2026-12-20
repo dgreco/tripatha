@@ -126,6 +126,10 @@ public class GraphStoreController {
 
     @DeleteMapping
     public ResponseEntity<Void> delete(@RequestParam final MultiValueMap<String, String> params) {
+        if (settings.readOnly()) {
+            throw new SparqlRequestException(HttpStatus.FORBIDDEN,
+                    "This endpoint is configured as read-only (tripatha.sparql.read-only=true)");
+        }
         final IRI graph = targetGraph(params);
         final SparqlRequest req = SparqlRequest.parse(params, settings, true);
         String status = "error";
@@ -144,6 +148,10 @@ public class GraphStoreController {
     private ResponseEntity<String> writeGraph(final HttpServletRequest request,
             final MultiValueMap<String, String> params, final String contentType, final String contentEncoding,
             final boolean replace) throws IOException {
+        if (settings.readOnly()) {
+            throw new SparqlRequestException(HttpStatus.FORBIDDEN,
+                    "This endpoint is configured as read-only (tripatha.sparql.read-only=true)");
+        }
         final IRI graph = targetGraph(params);
         final RDFFormat format = DataIngestController.resolveFormat(contentType);
         if (format == null) {

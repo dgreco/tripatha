@@ -66,6 +66,8 @@ chk "gsp get" 200 "$(code -H "Accept: application/n-triples" "$U/graph-store?gra
 chk "gsp post" 200 "$(code -X POST "$U/graph-store?graph=urn:ex:gsp" -H "Content-Type: application/n-triples" --data '<urn:ex:gs2> <urn:ex:p> "more" .')"
 chk "gsp delete" 204 "$(code -X DELETE "$U/graph-store?graph=urn:ex:gsp")"
 chk "gsp 404" 404 "$(code "$U/graph-store?graph=urn:ex:gsp")"
+chk "shacl validate" 200 "$(code -X POST "$U/validate?default" -H "Content-Type: text/turtle" -H "Accept: text/turtle" --data-raw '@prefix sh: <http://www.w3.org/ns/shacl#> . <urn:ex:S> a sh:NodeShape ; sh:targetClass <urn:ex:Monument> .')"
+chk "backup disabled 403" 403 "$(code -X POST "$B/admin/backup")"
 chk "metrics" 200 "$(code $B/metrics)"
 chk "cancel 404" 404 "$(code -X POST $U/cancel/01234567-89ab-cdef-0123-456789abcdef)"
 for a in / /ui/tripatha-ui.js /ui/tripatha-sparql12.js /ui/tripatha-map.js /ui/tripatha-trace.js /ui/wkt.js /ui/tripatha-ui.css /ui/favicon.svg /ui/tripatha-mark.svg /vendor/yasgui/yasgui.min.js /vendor/yasgui/yasgui.min.css /vendor/leaflet/leaflet.js /vendor/leaflet/leaflet.css /vendor/THIRD-PARTY-NOTICES.txt; do chk "asset $a" 200 "$(code $B$a)"; done
