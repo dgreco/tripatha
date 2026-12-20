@@ -1,11 +1,12 @@
 openapi: 3.1.0
 info:
   title: Tripatha SPARQL 1.1 / 1.2 HTTP API
-  version: 1.1.11
+  version: 1.1.14
   description: >
-    RDF 1.1 / 1.2 triple store HTTP API supporting SPARQL 1.1/1.2 Protocol, W3C Graph Store
-    Protocol, streaming bulk RDF ingest, W3C SHACL validation, live storage tracing and
-    cancellation, Prometheus metrics, and online RocksDB hot-backup checkpoints.
+    RDF 1.1 / 1.2 triple store HTTP API supporting SPARQL 1.1/1.2 Protocol (including optional
+    SSRF-hardened SERVICE federation), W3C Graph Store Protocol, streaming bulk RDF ingest,
+    W3C SHACL validation, query plan explain, live storage tracing and cancellation,
+    write-invalidating query result caching, Prometheus metrics, and online RocksDB hot backups.
   license:
     name: Apache-2.0
     url: https://www.apache.org/licenses/LICENSE-2.0
@@ -44,7 +45,8 @@ paths:
           description: Client-chosen trace ID (16-64 chars) paired with GET /sparql/trace/{id}.
           schema: { type: string }
       responses:
-        '200': { description: SPARQL results or Service Description RDF }
+        '200':
+          description: SPARQL results or Service Description RDF (includes X-Tripatha-Cache HIT|MISS when result cache is enabled)
         '400': { description: Malformed query or missing query parameter }
         '401': { description: Missing or invalid API key }
         '406': { description: Requested Accept media type is not supported }
@@ -203,6 +205,11 @@ paths:
         '200':
           description: Optimized query plan (text/plain or application/json)
         '400': { description: Missing or malformed SPARQL query }
+  /docs:
+    get:
+      summary: Self-hosted interactive OpenAPI 3.1 API documentation explorer
+      responses:
+        '200': { description: Interactive HTML API reference backed by /openapi.yaml }
   /health:
     get:
       summary: Lightweight liveness probe (no API key required, no store scans)

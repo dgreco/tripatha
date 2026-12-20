@@ -172,6 +172,7 @@ public class RyaStoreConfiguration {
     @Bean(initMethod = "init", destroyMethod = "shutDown")
     SailRepository ryaRepository(final Store store, final StoreRdfConfiguration conf, final RyaProperties props) {
         final RdfCloudTripleStore<StoreRdfConfiguration> sail = RyaSailFactory.createSail(store, conf);
+        sail.setFederatedServiceResolver(new SafeFederatedServiceResolver(props.sparql()));
         if (sail.getInferenceEngine() != null) {
             sail.getInferenceEngine().setRefreshGraphSchedule(props.inferenceRefresh().toMillis());
         }

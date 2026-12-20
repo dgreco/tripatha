@@ -1,5 +1,35 @@
 # Tripatha performance review
 
+## Phase 8.31 O53 direct prefetched joins, fast decimal parser & IRI BatchLookup (1,170 req/s @ 32c, 2.0 ms WatDiv, 51.0 ms BSBM BI / 10.47× vs Oxigraph), SERVICE federation, and /docs
+
+**20 December 2026 · Client `1.1.14-SNAPSHOT` (Oracle GraalVM 25 PGO native executable, RocksDB)**
+
+**O53 eliminates four hot-path bottlenecks surfaced by JFR profiles of `B01-02`, `B04-01`, and `B08-02`: replacing RDF4J 6's `StatementPatternQueryEvaluationStep` (`DirectLookupKey`) with a slot-compiled `StoreStatementPatternStep` and direct `LookupKey[]` matching in `BatchedJoinStep` (`O53a`), an exact bit-identical IEEE-754 fast ASCII decimal parser in `FastGroupStep` (`O53b`), `RyaIRI` `String` object keys (skipping `serializeType` + `ByteBuffer.hashCode`) and single-shape loop hoisting in `BatchLookup` (`O53c`), and `AtomicLong` key counters + zero-copy 100%-hit batch returns in `StoreTripleSource` (`O53d`, keeping the `2 × prefetchLimit` cap to avoid native Serial GC old-gen sweeps observed during a 2M-entry trial). Re-benchmarking all six suites on the Oracle GraalVM 25 PGO native binary sets new all-time records across the board: BSBM BI (20 comparable) breaks past `10× vs Oxigraph` at `50.98 ms` (`10.47×` faster than Oxigraph `534.0 ms`, `0.76×` of QLever `38.9 ms`; all 39 succeeded `59.9 ms`; `B04` `-33.6%` to `46.4 ms`, `B02` `8.6 ms`), 32-client HTTP concurrency jumps to `1,169.8 req/s` (`0` errors, `7.9 ms` p50 — `14.94×` QLever `78.3 req/s` and `4.78×` pre-O50), WatDiv 10M drops to `2.0 ms` (`2.10×` faster than Oxigraph, `4.81×` faster than QLever — winning all four shapes including complex at `47.9 ms`), RDF 1.2 drops to `0.65 ms` (`245.1×` faster than Oxigraph), and LUBM `I07` (300k inferred `COUNT`) drops to `139.5 ms`. Alongside O53, Tripatha adds opt-in SSRF-hardened SPARQL 1.1 `SERVICE` / `SERVICE SILENT` federation (`tripatha.sparql.allow-federation` + `federation-allowed-hosts`), a self-hosted interactive OpenAPI 3.1 explorer at `/docs`, YASGUI `X-Tripatha-Cache` badges + Backups dialog, and Node 24 GitHub Actions workflow modernization.**
+
+### All-Suite Summary after O53 (Oracle GraalVM 25 PGO native binary, RocksDB, 12-core macOS)
+
+| Suite | Metric | O52 | Tripatha O53 | Oxigraph 0.5.14 | QLever v0.7.0 | Speedup |
+|---|---|---:|---:|---:|---:|---:|
+| **HTTP Concurrency** (10.1M BSBM Explore) | 1c / 8c / 32c req/s (`0` err) | 230.8 / 854.6 / 1,050.1 | **241.2 / 937.4 / 1,169.8** (7.9 ms p50) | 57.8 / 286.2 / 85.3* | 47.6 / 102.9 / 78.3 | **14.9×** vs QLever, **4.1×** vs Oxigraph peak |
+| **WatDiv 10M** (100/100) | Geo-mean p50 (L/S/F/C) | 2.2 ms (1.7/1.0/1.3/50.1) | **2.0 ms** (**1.6/0.9/1.2/47.9**) | 4.21 ms (2.3/2.0/1.4/397.7) | 9.61 ms (3.9/6.0/15.5/58.2) | **2.10×** vs Oxigraph, **4.81×** vs QLever |
+| **BSBM BI** (10.1M, 20 comparable) | Geo-mean p50 | 56.0 ms (39q: 64.7 ms) | **51.0 ms** (39q: **59.9 ms**) | 534.0 ms | **38.9 ms** | **10.47×** vs Oxigraph |
+| **BSBM Explore** (10.1M, 60/60) | Geo-mean p50 (55 comp) | 1.1 ms (1.15 ms) | **1.1 ms** (**1.25 ms**) | 1.63 ms | 13.44 ms | **1.31×** vs Oxigraph, **10.8×** vs QLever |
+| **RDF 1.2** (3.9M, 40/40) | Geo-mean p50 | 0.81 ms | **0.65 ms** | 160.1 ms | — | **245.1×** vs Oxigraph |
+| **LUBM OWL/RDFS** (2.91M, 40/40) | `I07` (300k inferred `COUNT`) | 148.4 ms | **139.5 ms** | — | — | Zero materialization |
+
+### BSBM BI after O53 (`compare-20261220-122505.md`, 10.1M triples)
+
+| Template | Comparable | Tripatha O52 (ms) | Tripatha O53 (ms) | Oxigraph 0.5.14 (ms) | QLever v0.7.0 (ms) | Oxigraph / O53 |
+|---|---:|---:|---:|---:|---:|---:|
+| `B01` (multi-country reviews) | 3/3 | 326.1 | **305.9** | 1,771.2 | **15.4** | **5.79×** |
+| `B02` (shared features) | 3/3 | 10.4 | **8.6** | 13,774.6 | 91.8 | **1,602×** (**10.67×** vs QLever) |
+| `B03` (bounded `xsd:date`) | 3/3 | 49.8 | **47.3** | 2,312.9 | **6.4** | **48.9×** |
+| `B04` (feature price ratio) | 2/3 | 69.9 | **46.4** | 621.6 | 220.2 | **13.40×** (**4.75×** vs QLever) |
+| `B05` (country ratings) | 3/3 | 10.8 | **9.9** | 16.1 | 25.1 | **1.63×** (**2.54×** vs QLever) |
+| `B06` (reviewer avg ratio) | 3/3 | 11.9 | **13.2** | **7.7** | 13.5 | 0.58× (**1.02×** vs QLever) |
+| `B08` (vendor price ratio) | 3/3 | 1,233.3 | **1,146.3** | 3,019.2 | **354.2** | **2.63×** |
+| **Overall geo-mean p50** | **20/24** | 56.0 | **51.0** | 534.0 | **38.9** | **10.47×** |
+
 ## Phase 8.30 O52 in-place decoding, StatementMetadata fix & adaptive cache (1,050 req/s @ 32c, 2.2 ms WatDiv, 56.0 ms BSBM BI), result cache, and Grafana refresh
 
 **20 December 2026 · Client `1.1.13-SNAPSHOT` (Oracle GraalVM 25 PGO native executable, RocksDB)**
