@@ -76,6 +76,10 @@ public class DataIngestController {
             @RequestHeader(value = HttpHeaders.CONTENT_TYPE, required = false) final String contentType,
             @RequestHeader(value = HttpHeaders.CONTENT_ENCODING, required = false) final String contentEncoding)
             throws IOException {
+        if (settings.readOnly()) {
+            throw new SparqlRequestException(HttpStatus.FORBIDDEN,
+                    "This endpoint is configured as read-only (tripatha.sparql.read-only=true)");
+        }
         final RDFFormat format = resolveFormat(contentType);
         if (format == null) {
             return ResponseEntity.status(HttpStatus.UNSUPPORTED_MEDIA_TYPE)

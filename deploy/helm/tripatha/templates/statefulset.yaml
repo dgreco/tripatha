@@ -35,10 +35,17 @@ spec:
             - "--tripatha.text-index={{ .Values.tripatha.textIndex }}"
             - "--tripatha.geo-index={{ .Values.tripatha.geoIndex }}"
             - "--tripatha.sparql.allow-request-visibility={{ .Values.tripatha.sparql.allowRequestVisibility }}"
+            - "--tripatha.sparql.read-only={{ .Values.tripatha.sparql.readOnly }}"
             - "--tripatha.sparql.query-timeout={{ .Values.tripatha.sparql.queryTimeout }}"
             - "--tripatha.sparql.max-query-timeout={{ .Values.tripatha.sparql.maxQueryTimeout }}"
             {{- if .Values.tripatha.sparql.authorizations }}
             - "--tripatha.sparql.authorizations={{ .Values.tripatha.sparql.authorizations }}"
+            {{- end }}
+            {{- if .Values.tripatha.sparql.corsAllowedOrigins }}
+            - "--tripatha.sparql.cors-allowed-origins={{ join "," .Values.tripatha.sparql.corsAllowedOrigins }}"
+            {{- end }}
+            {{- if .Values.tripatha.sparql.backupDir }}
+            - "--tripatha.sparql.backup-dir={{ .Values.tripatha.sparql.backupDir }}"
             {{- end }}
             {{- if eq .Values.backend "rocksdb" }}
             - "--tripatha.rocksdb.path={{ .Values.rocksdb.path }}"

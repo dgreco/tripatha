@@ -211,6 +211,12 @@ public final class RocksStore implements Store {
     }
 
     @Override
+    public boolean checkpoint(final Path target) {
+        database.checkpoint(target);
+        return true;
+    }
+
+    @Override
     public synchronized void close() {
         if (!closed) {
             closed = true;
