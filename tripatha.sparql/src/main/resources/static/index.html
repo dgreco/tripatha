@@ -51,9 +51,51 @@
             <input id="tripatha-trace-on" type="checkbox">
             <span>Trace</span>
         </label>
+        <button id="tripatha-load-open" class="tripatha-btn" type="button" title="Stream an RDF file (plain or .gz) into the store">Load RDF</button>
         <a class="tripatha-link" href="sparql?query=ASK%7B%7D" title="The SPARQL Protocol endpoint">/sparql</a>
     </div>
 </header>
+<dialog id="tripatha-upload-dialog" class="tripatha-dialog" aria-labelledby="tripatha-upload-title">
+    <form id="tripatha-upload-form" method="dialog">
+        <div class="tripatha-dialog-head">
+            <h2 id="tripatha-upload-title">Load RDF File</h2>
+            <button id="tripatha-upload-close" class="tripatha-dialog-x" type="button" aria-label="Close">&times;</button>
+        </div>
+        <div class="tripatha-dialog-body">
+            <label class="tripatha-dialog-field">
+                <span>RDF file (.nt, .nq, .ttl, .trig, .rdf, .jsonld, or .gz)</span>
+                <input id="tripatha-upload-file" type="file" accept=".nt,.nq,.ttl,.trig,.rdf,.xml,.jsonld,.gz" required>
+            </label>
+            <label class="tripatha-dialog-field">
+                <span>Format</span>
+                <select id="tripatha-upload-format">
+                    <option value="application/n-triples">N-Triples (.nt)</option>
+                    <option value="application/n-quads">N-Quads (.nq)</option>
+                    <option value="text/turtle" selected>Turtle (.ttl)</option>
+                    <option value="application/trig">TriG (.trig)</option>
+                    <option value="application/rdf+xml">RDF/XML (.rdf)</option>
+                    <option value="application/ld+json">JSON-LD (.jsonld)</option>
+                </select>
+            </label>
+            <label class="tripatha-dialog-field">
+                <span>Target graph IRI (optional; leave empty for default graph)</span>
+                <input id="tripatha-upload-graph" type="url" placeholder="http://example.org/graph" spellcheck="false" autocomplete="off">
+            </label>
+            <label class="tripatha-dialog-field">
+                <span>Mode</span>
+                <select id="tripatha-upload-mode">
+                    <option value="append" selected>Append (POST /sparql/data)</option>
+                    <option value="replace">Replace target graph (PUT /sparql/graph-store)</option>
+                </select>
+            </label>
+            <div id="tripatha-upload-status" class="tripatha-upload-status" role="status" aria-live="polite"></div>
+        </div>
+        <div class="tripatha-dialog-actions">
+            <button id="tripatha-upload-cancel" class="tripatha-btn-secondary" type="button">Close</button>
+            <button id="tripatha-upload-submit" class="tripatha-btn" type="submit">Upload</button>
+        </div>
+    </form>
+</dialog>
 <div class="tripatha-workspace">
     <main id="yasgui"></main>
     <div id="tripatha-trace-resizer" class="tripatha-trace-resizer" role="separator" aria-orientation="vertical"

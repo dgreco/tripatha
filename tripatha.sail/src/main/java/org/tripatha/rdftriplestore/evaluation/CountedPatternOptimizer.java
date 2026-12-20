@@ -17,8 +17,10 @@ package org.tripatha.rdftriplestore.evaluation;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
@@ -31,7 +33,9 @@ import org.eclipse.rdf4j.query.algebra.Group;
 import org.eclipse.rdf4j.query.algebra.GroupElem;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
+import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.ProjectionElem;
+import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
@@ -80,6 +84,7 @@ final class CountedPatternOptimizer implements QueryOptimizer {
                 uses.add(name);
             }
         }
+        final Map<Projection, ScopeUses> subqueryScopes = new HashMap<>();
         final List<StatementPattern> marked = new ArrayList<>();
         expr.visit(new AbstractQueryModelVisitor<RuntimeException>() {
             @Override
@@ -99,7 +104,8 @@ final class CountedPatternOptimizer implements QueryOptimizer {
                 while (arg instanceof Filter filter) {
                     arg = filter.getArg();
                 }
-                if (arg != null && arg.getClass() == StatementPattern.class && countable((StatementPattern) arg, uses)) {
+                if (arg != null && arg.getClass() == StatementPattern.class
+                        && countable((StatementPattern) arg, uses, subqueryScopes, bindings)) {
                     marked.add((StatementPattern) arg);
                 }
             }
@@ -109,9 +115,43 @@ final class CountedPatternOptimizer implements QueryOptimizer {
         }
     }
 
-    private static boolean countable(final StatementPattern sp, final Uses uses) {
+    private static boolean countable(final StatementPattern sp, final Uses globalUses,
+            final Map<Projection, ScopeUses> subqueryScopes, final BindingSet bindings) {
         final Var object = sp.getObjectVar();
-        return !sp.isVariableScopeChange() && object != null && !object.hasValue() && uses.count(object.getName()) == 1;
+        if (sp.isVariableScopeChange() || object == null || object.hasValue()) {
+            return false;
+        }
+        final String name = object.getName();
+        if (globalUses.count(name) == 1) {
+            return true;
+        }
+        if (bindings != null && bindings.hasBinding(name)) {
+            return false;
+        }
+        // Inside a subquery (Projection with variable scope change), variables not exported by
+        // its ProjectionElemList are strictly private to that subquery (O48).
+        for (QueryModelNode p = sp.getParentNode(); p != null; p = p.getParentNode()) {
+            if (p instanceof Projection proj && proj.isVariableScopeChange()) {
+                final ScopeUses scope = subqueryScopes.computeIfAbsent(proj, ScopeUses::of);
+                if (!scope.exported.contains(name) && !scope.uses.everyVariable && scope.uses.count(name) == 1) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private record ScopeUses(Set<String> exported, Uses uses) {
+        static ScopeUses of(final Projection proj) {
+            final Set<String> exported = new HashSet<>();
+            for (final ProjectionElem elem : proj.getProjectionElemList().getElements()) {
+                exported.add(elem.getName());
+                elem.getProjectionAlias().ifPresent(exported::add);
+            }
+            final Uses uses = new Uses();
+            proj.visit(uses);
+            return new ScopeUses(exported, uses);
+        }
     }
 
     /** How many times the query names each variable, and whether something reads every variable. */

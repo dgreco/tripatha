@@ -274,4 +274,108 @@
             yasgui.addTab(true, { name: example.name, yasqe: { value: PREFIXES + example.query } });
         }
     });
+
+    // ---- Load RDF dialog ----
+
+    const uploadDialog = document.getElementById("tripatha-upload-dialog");
+    const uploadOpen = document.getElementById("tripatha-load-open");
+    const uploadClose = document.getElementById("tripatha-upload-close");
+    const uploadCancel = document.getElementById("tripatha-upload-cancel");
+    const uploadForm = document.getElementById("tripatha-upload-form");
+    const uploadFile = document.getElementById("tripatha-upload-file");
+    const uploadFormat = document.getElementById("tripatha-upload-format");
+    const uploadGraph = document.getElementById("tripatha-upload-graph");
+    const uploadMode = document.getElementById("tripatha-upload-mode");
+    const uploadSubmit = document.getElementById("tripatha-upload-submit");
+    const uploadStatus = document.getElementById("tripatha-upload-status");
+
+    const EXT_MIME = {
+        ".nt": "application/n-triples",
+        ".nq": "application/n-quads",
+        ".ttl": "text/turtle",
+        ".trig": "application/trig",
+        ".rdf": "application/rdf+xml",
+        ".xml": "application/rdf+xml",
+        ".jsonld": "application/ld+json",
+    };
+
+    function detectFormat(filename) {
+        const lower = (filename || "").toLowerCase();
+        const gzip = lower.endsWith(".gz");
+        const base = gzip ? lower.slice(0, -3) : lower;
+        const dot = base.lastIndexOf(".");
+        const ext = dot >= 0 ? base.slice(dot) : "";
+        return { mime: EXT_MIME[ext] || null, gzip: gzip };
+    }
+
+    if (uploadDialog && uploadOpen) {
+        const closeDialog = () => uploadDialog.close();
+        uploadOpen.addEventListener("click", () => {
+            uploadStatus.textContent = "";
+            uploadStatus.className = "tripatha-upload-status";
+            uploadDialog.showModal();
+        });
+        uploadClose.addEventListener("click", closeDialog);
+        uploadCancel.addEventListener("click", closeDialog);
+        uploadFile.addEventListener("change", () => {
+            const file = uploadFile.files && uploadFile.files[0];
+            if (!file) return;
+            const info = detectFormat(file.name);
+            if (info.mime) {
+                uploadFormat.value = info.mime;
+            }
+        });
+        uploadForm.addEventListener("submit", async (ev) => {
+            ev.preventDefault();
+            const file = uploadFile.files && uploadFile.files[0];
+            if (!file) return;
+            const info = detectFormat(file.name);
+            const mime = uploadFormat.value;
+            const graph = uploadGraph.value.trim();
+            const replace = uploadMode.value === "replace";
+            let url;
+            let method;
+            if (replace) {
+                method = "PUT";
+                url = new URL("sparql/graph-store", window.location.href);
+                if (graph) {
+                    url.searchParams.set("graph", graph);
+                } else {
+                    url.searchParams.set("default", "");
+                }
+            } else {
+                method = "POST";
+                url = new URL("sparql/data", window.location.href);
+                if (graph) {
+                    url.searchParams.set("graph", graph);
+                }
+            }
+            const headers = { "Content-Type": mime };
+            if (info.gzip) {
+                headers["Content-Encoding"] = "gzip";
+            }
+            uploadSubmit.disabled = true;
+            uploadStatus.className = "tripatha-upload-status";
+            uploadStatus.textContent = "Uploading " + file.name + "…";
+            try {
+                const resp = await window.fetch(url.href, { method: method, headers: headers, body: file });
+                const text = await resp.text();
+                if (!resp.ok) {
+                    uploadStatus.className = "tripatha-upload-status tripatha-upload-error";
+                    uploadStatus.textContent = "HTTP " + resp.status + ": " + text.trim();
+                    return;
+                }
+                const data = JSON.parse(text);
+                const count = Number(data.statements || 0).toLocaleString();
+                const ms = Number(data.elapsedMs || 0).toLocaleString();
+                uploadStatus.className = "tripatha-upload-status tripatha-upload-ok";
+                uploadStatus.textContent = "Loaded " + count + " statements in " + ms + " ms.";
+            } catch (err) {
+                uploadStatus.className = "tripatha-upload-status tripatha-upload-error";
+                uploadStatus.textContent = "Upload failed: " + (err && err.message ? err.message : String(err));
+            } finally {
+                uploadSubmit.disabled = false;
+            }
+        });
+    }
 })();
