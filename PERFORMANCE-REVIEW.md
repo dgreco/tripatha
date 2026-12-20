@@ -1,5 +1,43 @@
 # Tripatha performance review
 
+## Phase 8.33 Live 8-RS Apache HBase 2.6.6 validation of `v1.1.15` (multi-tenant API keys, `VisibilityController`, `/admin/compact`, `O54`, and multi-tenant HTTP concurrency)
+
+**20 December 2026 · Client `1.1.15` (JVM JDK 25, 4-node ARM64 k3s, 8 × Apache HBase 2.6.6 RegionServers, `VisibilityController` + `CounterObserver`, 3 ZooKeepers, 100 GiB CephFS)**
+
+**End-to-end cluster validation of `v1.1.15` on an 8-RegionServer Apache HBase 2.6.6 cluster (`hbase.security.authorization=true`, `VisibilityController` active) confirmed 27/27 multi-tenant API key, cell-level visibility, cache isolation, distributed `/admin/compact`, and structured JSON audit-log checks, then loaded, verified (`0` missing / `0` unexpected / `0` counter mismatches), and benchmarked `1,996,290` labeled triples (`PUBLIC,TENANT_A,TENANT_B`, `text`, `geo`, `entity` 16 shards, 10% RDF 1.2) spread across all 8 RegionServers. Under 32 concurrent multi-tenant HTTP clients (`ops-admin`, `tenant-a`, `tenant-b`), the 8-RS HBase cluster sustained `190.6 req/s` uncached (`0` errors, `128.4 ms` p50) and `5,950.8 req/s` with the authorization-isolated 64 MB result cache (`0` errors, `3.7 ms` p50, `16.1 ms` p95).**
+
+### 1. Live Multi-Tenant API Keys & Admin Compaction (`mt_live_`, 27/27 PASS)
+- Same subject `<urn:doc:shared>` annotated simultaneously by `ops-admin` (`PUBLIC`), `tenant-a` (`TENANT_A` auto-stamped via SPARQL Update + `POST /sparql/data`), and `tenant-b` (`TENANT_B` auto-stamped via W3C Graph Store `POST /sparql/graph-store`).
+- Verified HBase `VisibilityController` cell isolation across plain triples, RDF 1.2 annotations, indexed `text:matches`, and indexed `geof:distance`; zero cross-tenant `QueryResultCache` bleed (`tenant-a` `MISS`→`HIT`, `tenant-b` `MISS`); `?visibility=` spoofing (`403`), `?auths=` widening (`403`) vs narrowing (`200`), `reader-ro` writes blocked (`403`) + Service Description omitting `SPARQL11Update`; non-admin `/admin/compact` blocked (`403`); `ops-admin` `POST /admin/compact?wait=true` compacted all 10 tables in `11.8 s`; 15 structured JSON audit lines under `org.tripatha.sparql.audit` with `0` leaked secrets.
+
+### 2. 2M Labeled Store (`hb2m_`) — Load, Verify, Per-Tenant Isolation & Distributed Compaction
+- **Load & verify:** pre-split (`31` splits for statement/eval/text, `15` geo, `16` entity shards) across 8 RegionServers; loaded `1,996,290` triples in `7m 30s` (`4,431 triples/s`, 8 writer threads). Verified `500` entities (`3,656` visible statements): `0` missing, `0` unexpected, `0` counter mismatches.
+- **Per-tenant `VisibilityController` `COUNT(?s)` (`ont:Person` + `country/0`):** `ops-admin` (`PUBLIC,TENANT_A,TENANT_B`) = **`8,759`**, `tenant-a` (`PUBLIC,TENANT_A`) = **`8,576`**, `tenant-b` (`PUBLIC,TENANT_B`) = **`8,497`**.
+- **Distributed compaction:** `POST /admin/compact?wait=true` compacted all 10 tables (`hb2m_spo..hb2m_entity`) across 8 RegionServers in **`16.1 s`**.
+
+### 3. Single-Client Latencies on 2M Labeled 8-RS HBase (2 warm-up + 5 timed)
+
+| Query | Uncached `All` p50 | Uncached `TenA` p50 | Uncached `TenB` p50 | Cached (`64 MB`) p50 |
+|---|---:|---:|---:|---:|
+| `Q1` `stats:approxInstances` (`O8`) | 70.6 ms | 80.5 ms | 80.6 ms | **8.5–9.1 ms** |
+| `Q2` Person star + `OPTIONAL` (`O54c`) | 54.8 ms | 44.2 ms | 52.9 ms | **7.0–8.9 ms** |
+| `Q3` 2-hop `ont:knows` | 72.3 ms | 66.7 ms | 61.1 ms | **6.6–7.5 ms** |
+| `Q4` Entity-index star `COUNT` (`O23`) | 209.3 ms | 227.1 ms | 251.2 ms | **6.7–7.0 ms** |
+| `Q5` `FILTER NOT EXISTS` (`O54a`, 100 rows) | 295.1 ms | 291.3 ms | 280.3 ms | **5.8–7.7 ms** |
+| `Q6` `GROUP BY` country (`O54b`/`FastGroupStep`) | 2,820.1 ms | 2,668.6 ms | 2,699.5 ms | **6.1–8.9 ms** |
+| `Q7` Indexed `text:matches` | **23.1 ms** | **24.9 ms** | **20.4 ms** | **5.9–6.8 ms** |
+| `Q8` Indexed `geof:distance` (50 km) | **59.4 ms** | **66.0 ms** | **61.7 ms** | **5.8–6.5 ms** |
+| `Q9` RDF 1.2 `rdf:reifies` triple terms (50 rows) | **47.9 ms** | **50.8 ms** | **49.3 ms** | **6.0–6.4 ms** |
+
+### 4. Multi-Tenant HTTP Concurrency on 8-RS HBase (mixing `ops-admin`, `tenant-a`, `tenant-b`, 10 s timed/level)
+
+| Clients | Uncached (`0 MB`) req/s | Uncached p50 / p95 / p99 | Cached (`64 MB`) req/s | Cached p50 / p95 / p99 | Errors |
+|---:|---:|---:|---:|---:|---:|
+| **1** | 21.4 | 44.1 / 83.6 / 105.8 ms | **275.9** | 3.2 / 6.6 / 10.9 ms | **0** |
+| **8** | 128.3 | 53.1 / 134.7 / 183.2 ms | **3,211.3** | 1.3 / 7.2 / 30.1 ms | **0** |
+| **16** | 157.9 | 83.4 / 244.3 / 315.2 ms | **5,454.8** | 2.0 / 6.9 / 27.0 ms | **0** |
+| **32** | **190.6** | 128.4 / 434.0 / 515.9 ms | **5,950.8** | 3.7 / 16.1 / 36.5 ms | **0** |
+
 ## Phase 8.32 O54 adaptive hash `EXISTS` & eager partial `GROUP BY` (40/40 BSBM BI including `B04-03`, 45.2 ms / 11.82× vs Oxigraph), multi-tenant API keys, and Full-Text + GeoSPARQL benchmark
 
 **20 December 2026 · Client `1.1.15-SNAPSHOT` (Oracle GraalVM 25 PGO native executable, RocksDB)**
