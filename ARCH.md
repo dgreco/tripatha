@@ -2191,6 +2191,13 @@ sequenceDiagram
 - **Helm backup CronJob & API-key Secret (`deploy/helm/tripatha/`):** optional `backup.cronjob` renders a Kubernetes `CronJob` (`templates/backup-cronjob.yaml`) invoking `POST /admin/backup?name=scheduled-<timestamp>` against the headless service; `security.existingApiKeySecret` wires `TRIPATHA_SPARQL_API_KEY` into both the `StatefulSet` and `CronJob` without storing keys in Helm values.
 - **YASGUI UI (`static/index.html`, `ui/tripatha-ui.js`, `ui/tripatha-ui.css`):** adds a **Validate SHACL** dialog calling `POST /sparql/validate` (displaying `Conforms: true|false` and the Turtle report), a session-scoped (`sessionStorage`) **API Key** input that attaches `X-API-Key` to YASGUI queries, Load RDF uploads, and SHACL validation calls, and an **API** link to `/openapi.yaml`.
 
+### 17.11 Query plan explain, backup lifecycle, Kubernetes health probes, and HTTP compression
+
+- **Query plan explain (`GET` / `POST /sparql/explain`, `ExplainController`, `RdfCloudTripleStoreConnection.explain`):** runs Tripatha's full optimizer pipeline and precompiler (annotating cardinality estimates and join algorithms such as `RyaBatchedJoin`, `RyaEntityPrefetch`, `SubjectMergeJoin`, and `CountedPattern`) without scanning any statement tables, returning `text/plain` or `application/json`. Exposed in YASGUI via the **Explain** toolbar button and modal dialog (with copy-to-clipboard).
+- **Backup listing & retention (`GET /admin/backups`, `tripatha.sparql.backup-retain`, `AdminBackupController`):** lists existing checkpoint subdirectories (newest-first, with creation timestamp and total byte size) and optionally prunes the oldest checkpoints beyond `backup-retain` after each `POST /admin/backup` (returning `"pruned": K`), wired with default `backupRetain: 7` in `deploy/helm/tripatha/`.
+- **Kubernetes health/readiness probes (`GET /health`, `GET /ready`, `HealthController`):** return instant JSON (`status`, `backend`, `tablePrefix`, `activeQueries`, `readOnly`, enabled `indexes`) without store scans or API-key auth, wired into the Helm `StatefulSet` probes so API-key-protected deployments pass probes reliably.
+- **HTTP response compression (`application.yaml`):** enables Tomcat `gzip` compression for SPARQL JSON/XML/TSV/CSV and RDF responses ≥ 2 KB.
+
 ---
 
 ## 18. The synthetic-data loader
@@ -2438,6 +2445,7 @@ Each optimization has a short tag, such as `O26`, by which the code, the commit 
 | 20.3.16 | Sorted RocksDB multi-range scans, query-scoped lookup caching, multi-seed join ordering, and subquery-scoped counted patterns | O48 | [12.3](#123-the-optimizer-pipeline), [13.2](#132-batched-joins), [20.5.1](#2051-the-rocksdb-backend) |
 | 20.3.17 | Calibrated multi-seed join selectivity and skewed reverse-lookup fan-out | O49 | [12.3](#123-the-optimizer-pipeline) |
 | 20.3.18 | Bounded top-K `ORDER BY ... LIMIT` heap and low-allocation single-key `GROUP BY` | O50 | [12.4](#124-evaluation-of-the-plan) |
+| 20.3.19 | Array-backed bindings, SWAR key escaping, zero-resize batch lookups, and multi-key/MIN/MAX `FastGroupStep` | O51 | [12.4](#124-evaluation-of-the-plan) |
 | **20.4** | **Stars: merged, then intersected in the servers** | | |
 | 20.4.1 | Merge joins | O22 | [13.6](#136-merge-joins-a-stars-constant-patterns-intersected) |
 | 20.4.2 | Slices, and subjects only | O24 | [13.6](#136-merge-joins-a-stars-constant-patterns-intersected) |
@@ -3114,6 +3122,27 @@ With `query.join.mergeratio=35` (Accumulo's default `lookupCost`) on 10M RocksDB
 - **Overall BSBM BI (20 comparable):** **`71.8 → 67.3 ms`** (**`7.93×` faster than Oxigraph `534.0 ms`**; all 39 succeeded Tripatha queries **`83.0 → 77.7 ms`**). BSBM Explore (60/60) held at **`1.2 ms`**.
 
 **Verified:** `TopKAndFastGroupTest` (exact parity against stock `DefaultEvaluationStrategy`, cast-error handling, and lazy `close()` cancellation), full `tripatha.sail` & `tripatha.sparql` RocksDB suites, and native `smoke-test.sh` (`68/68`).
+
+#### 20.3.19 Array-backed bindings, SWAR key escaping, zero-resize batch lookups, and multi-key/`MIN`/`MAX` `FastGroupStep` (O51)
+
+**The problem.** JFR profiles of BSBM `B08-02` and `B01-02` under O50 revealed four general-purpose CPU hotspots across every batched-join query:
+1. `DefaultEvaluationStrategy.evaluate(QueryRoot, bindings)` unwraps `QueryRoot` before calling `precompile()`, which prevented RDF4J 6's `ArrayBindingBasedQueryEvaluationContext` from ever activating — leaving every intermediate row on `LinkedHashMap`-backed `QueryBindingSet` (`20–25%` of total CPU in `QueryBindingSet.addAll`/`getValue`/`hasBinding`).
+2. `RocksCodec` ran two full byte-by-byte passes over every row (`escapedLength` + `escape`) and allocated a varargs `int[]` on every range bound (`13%` of total CPU on `B08-02`, `8%` on `B01-02`).
+3. `BatchLookup` called `strategy.defineRange(...).getKey()` just to discover the `TABLE_LAYOUT` (encoding and discarding UTF-8 ranges on every lookup key), copied `Set<LookupKey>` inputs into a fresh default-sized `LinkedHashSet`, re-hashed `LookupKey` components across 5–7 maps, resized default-cap `HashMap`/`ArrayList` containers on every 1,000-row window, and copied matched chunk lists into fresh `ArrayList`s in `scanInChunks`.
+4. `FastGroupStep` handled only single-key `COUNT`/`SUM`/`AVG`, leaving multi-key `GROUP BY` and `MIN`/`MAX` (e.g. `B05`, `B06`) on stock `GroupIterator`.
+
+**How it works (`O51a`–`O51d`):**
+- **`O51a` (`RocksCodec`):** single-pass 64-bit SWAR (`VarHandle` little-endian `long`) zero-byte scanning (`escapeWithTail`) remembering up to 4 zero offsets (`z0..z3`) and verifying `row[pos] == 0` on hits (eliminating borrow false positives on `00 01`), plus allocation-free `escaped(row)` / `escaped(row, s0, s1)`.
+- **`O51b` (`LookupKey`, `BatchLookup`, `BatchedJoinStep`, `EntityPrefetchStep`, `RdfCloudTripleStoreConnection`):** cache `LookupKey.hashCode()` at construction without varargs allocation; use `strategy.getLayout()` in `BatchLookup.layoutOf()`; skip redundant `LinkedHashSet` copy for `Set` inputs; pre-size all per-window maps/sets/lists and replace `Object[3] + ArrayList(3)` path keys with a 3-field `PathKey` record; move chunk `ArrayList<Statement>`s directly into `results` (`putIfAbsent` + `List.of()` for misses); fast-path empty query cache in `StoreTripleSource.fetch`.
+- **`O51c` (`FastGroupStep`):** extend to 1- and 2-key `GROUP BY` and `MIN`/`MAX` (via `ValueComparator`), using `QueryEvaluationContext` slot getters/setters and `context.createBindingSet`.
+- **`O51d` (`RdfCloudTripleStoreConnection`, `RyaEvaluationStrategy`, `BatchedJoinStep`, `EntityPrefetchStep`):** keep `QueryRoot` intact in `strategy.precompile(root)` so RDF4J 6 activates `ArrayBindingBasedQueryEvaluationContext` (preserving `StatementPattern.getCardinality()` estimates across `findAllVariablesUsedInQuery`), and precompile O(1) slot getters (`LookupExtractor`) for batched joins and entity prefetch.
+
+**Measured (RocksDB PGO native executable, BSBM BI `10,102,032` triples, 1 warm-up + 3 timed runs, 30 s cap, 12-core macOS, 0 row-count mismatches across all 39 succeeded queries, [Phase 8.29](PERFORMANCE-REVIEW.md#phase-829-o51-arraybindingset-swar-escaping--zero-resize-batch-lookups-938-vs-oxigraph-explain-backup-retention-health-and-gzip)):**
+- **Overall BSBM BI (20 comparable):** **`67.3 → 57.0 ms`** (**`1.18×` faster than O50**, **`9.38×` faster than Oxigraph `534.0 ms`**, `0.68×` of QLever `38.9 ms`; all 39 succeeded Tripatha queries **`77.7 → 67.0 ms`**, `1.16×`).
+- **Every comparable BI template improved:** `B01` `388.5 → 327.4 ms` (`1.19×`, `5.41×` vs Oxigraph), `B02` `13.9 → 11.3 ms` (`1.23×`, **`8.11×` vs QLever**, **`1,218×` vs Oxigraph**), `B03` `52.4 → 47.4 ms` (`1.11×`, `48.8×` vs Oxigraph), `B04` `94.9 → 68.8 ms` (`1.38×`, **`3.20×` vs QLever**, **`9.04×` vs Oxigraph**; all 4 completed `B04` instances `383.2 → 281.3 ms`), `B05` `13.7 → 10.7 ms` (`1.28×`, **`2.35×` vs QLever**), `B06` `13.2 → 13.1 ms`, `B08` `1,457.5 → 1,228.0 ms` (`1.19×`, `2.46×` vs Oxigraph).
+- **BSBM Explore (60/60):** held at **`1.2 ms`** (`E05` improved `18.4 → 15.0 ms`, `1.23×`; `E06` `21.2 → 20.1 ms`).
+
+**Verified:** `RocksCodecTest`, `TopKAndFastGroupTest` (including 2-key & `MIN`/`MAX` parity), `EntityPrefetchIT`, full `tripatha.rocksdb`, `tripatha.sail`, and `tripatha.sparql` RocksDB suites, and native `smoke-test.sh` (`73/73`).
 
 ### 20.4 Stars: merged, then intersected in the servers
 

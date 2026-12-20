@@ -57,6 +57,7 @@ class ShaclAndBackupIT {
         TestBackends.current().endpointProperties().forEach((key, value) -> registry.add(key, () -> value));
         registry.add("tripatha.table-prefix", () -> PREFIX);
         registry.add("tripatha.sparql.backup-dir", () -> backupBase.toAbsolutePath().toString());
+        registry.add("tripatha.sparql.backup-retain", () -> "2");
     }
 
     @Test
@@ -142,6 +143,20 @@ class ShaclAndBackupIT {
             assertEquals(409, http.send(HttpRequest.newBuilder(URI.create(base + "/admin/backup?name=snap1"))
                     .POST(HttpRequest.BodyPublishers.noBody()).build(),
                     HttpResponse.BodyHandlers.ofString()).statusCode());
+            // Backup list & retention pruning (backup-retain=2 -> snap1 pruned after snap2 & snap3)
+            assertEquals(200, http.send(HttpRequest.newBuilder(URI.create(base + "/admin/backup?name=snap2"))
+                    .POST(HttpRequest.BodyPublishers.noBody()).build(),
+                    HttpResponse.BodyHandlers.ofString()).statusCode());
+            final HttpResponse<String> third = http.send(HttpRequest.newBuilder(URI.create(base + "/admin/backup?name=snap3"))
+                    .POST(HttpRequest.BodyPublishers.noBody()).build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, third.statusCode(), third.body());
+            assertTrue(third.body().contains("\"pruned\":1"), third.body());
+            final HttpResponse<String> list = http.send(HttpRequest.newBuilder(URI.create(base + "/admin/backups"))
+                    .GET().build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, list.statusCode(), list.body());
+            assertTrue(list.body().contains("snap2") && list.body().contains("snap3"), list.body());
+            assertTrue(!list.body().contains("snap1"), list.body());
         } else {
             assertEquals(501, res.statusCode(), res.body());
         }

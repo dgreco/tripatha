@@ -15,6 +15,8 @@
  */
 package org.tripatha.rocksdb;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Arrays;
@@ -43,6 +45,9 @@ import org.tripatha.store.spi.KeyRange;
 final class RocksCodec {
     private static final byte[] EMPTY = new byte[0];
     private static final int TIMESTAMP_BYTES = Long.BYTES;
+    private static final VarHandle LONG_LE = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
+    private static final long LO_BITS = 0x0101010101010101L;
+    private static final long HI_BITS = 0x8080808080808080L;
 
     private RocksCodec() {
     }
@@ -52,8 +57,9 @@ final class RocksCodec {
         checkNoZero(family, "column family");
         checkNoZero(qualifier, "column qualifier");
         checkNoZero(visibility, "visibility");
-        final byte[] out = new byte[escapedLength(row) + 2 + family.length + 1 + qualifier.length + 1 + visibility.length];
-        int pos = escape(row, out, 0);
+        final int tail = 2 + family.length + 1 + qualifier.length + 1 + visibility.length;
+        final byte[] out = escapeWithTail(row, tail);
+        int pos = out.length - tail;
         out[pos++] = 0;
         out[pos++] = 1;
         pos = append(family, out, pos);
@@ -67,8 +73,9 @@ final class RocksCodec {
     /** The start of every key of one row and family: {@code esc(row) 00 01 family 00}, the qualifier next. */
     static byte[] familyPrefix(final byte[] row, final byte[] family) {
         checkNoZero(family, "column family");
-        final byte[] out = new byte[escapedLength(row) + 2 + family.length + 1];
-        int pos = escape(row, out, 0);
+        final int tail = 2 + family.length + 1;
+        final byte[] out = escapeWithTail(row, tail);
+        int pos = out.length - tail;
         out[pos++] = 0;
         out[pos++] = 1;
         pos = append(family, out, pos);
@@ -77,26 +84,90 @@ final class RocksCodec {
     }
 
     private static void checkNoZero(final byte[] part, final String what) {
-        for (final byte b : part) {
-            if (b == 0) {
+        final int len = part.length;
+        int i = 0;
+        for (; i + Long.BYTES <= len; i += Long.BYTES) {
+            final long w = (long) LONG_LE.get(part, i);
+            long mask = (w - LO_BITS) & ~w & HI_BITS;
+            while (mask != 0L) {
+                if (part[i + (Long.numberOfTrailingZeros(mask) >>> 3)] == 0) {
+                    throw new IllegalArgumentException("A " + what + " can't hold the byte 00 on RocksDB");
+                }
+                mask &= mask - 1L;
+            }
+        }
+        for (; i < len; i++) {
+            if (part[i] == 0) {
                 throw new IllegalArgumentException("A " + what + " can't hold the byte 00 on RocksDB");
             }
         }
     }
 
-    /** The length of a row once escaped: each {@code 00} becomes {@code 00 FF}. */
-    private static int escapedLength(final byte[] row) {
-        int length = row.length;
-        for (final byte b : row) {
-            if (b == 0) {
-                length++;
+    /**
+     * Escapes {@code row} ({@code 00} -> {@code 00 FF}) in a single SWAR pass and allocates {@code tail}
+     * trailing bytes for the caller to fill (ARCH.md 20.3.19, O51a).
+     */
+    private static byte[] escapeWithTail(final byte[] row, final int tail) {
+        final int len = row.length;
+        int zeros = 0;
+        int z0 = 0;
+        int z1 = 0;
+        int z2 = 0;
+        int z3 = 0;
+        int i = 0;
+        for (; i + Long.BYTES <= len; i += Long.BYTES) {
+            final long w = (long) LONG_LE.get(row, i);
+            long mask = (w - LO_BITS) & ~w & HI_BITS;
+            while (mask != 0L) {
+                final int pos = i + (Long.numberOfTrailingZeros(mask) >>> 3);
+                if (row[pos] == 0) {
+                    switch (zeros) {
+                        case 0 -> z0 = pos;
+                        case 1 -> z1 = pos;
+                        case 2 -> z2 = pos;
+                        case 3 -> z3 = pos;
+                        default -> {
+                        }
+                    }
+                    zeros++;
+                }
+                mask &= mask - 1L;
             }
         }
-        return length;
+        for (; i < len; i++) {
+            if (row[i] == 0) {
+                switch (zeros) {
+                    case 0 -> z0 = i;
+                    case 1 -> z1 = i;
+                    case 2 -> z2 = i;
+                    case 3 -> z3 = i;
+                    default -> {
+                    }
+                }
+                zeros++;
+            }
+        }
+        final byte[] out = new byte[len + zeros + tail];
+        if (zeros == 0) {
+            System.arraycopy(row, 0, out, 0, len);
+        } else if (zeros <= 4) {
+            int dst = 0;
+            int from = 0;
+            for (int k = 0; k < zeros; k++) {
+                final int z = k == 0 ? z0 : k == 1 ? z1 : k == 2 ? z2 : z3;
+                dst = copy(row, from, z + 1, out, dst);
+                out[dst++] = (byte) 0xff;
+                from = z + 1;
+            }
+            copy(row, from, len, out, dst);
+        } else {
+            escapeSlow(row, out, 0);
+        }
+        return out;
     }
 
-    /** Writes the escaped row at {@code pos}, copying the runs between {@code 00} bytes whole; returns the next position. */
-    private static int escape(final byte[] row, final byte[] out, int pos) {
+    /** Fallback for rows with more than four {@code 00} bytes. */
+    private static int escapeSlow(final byte[] row, final byte[] out, int pos) {
         int from = 0;
         for (int i = 0; i < row.length; i++) {
             if (row[i] == 0) {
@@ -118,12 +189,14 @@ final class RocksCodec {
         return pos + end - start;
     }
 
-    private static byte[] escaped(final byte[] row, final int... suffix) {
-        final byte[] out = new byte[escapedLength(row) + suffix.length];
-        int pos = escape(row, out, 0);
-        for (final int b : suffix) {
-            out[pos++] = (byte) b;
-        }
+    private static byte[] escaped(final byte[] row) {
+        return escapeWithTail(row, 0);
+    }
+
+    private static byte[] escaped(final byte[] row, final int s0, final int s1) {
+        final byte[] out = escapeWithTail(row, 2);
+        out[out.length - 2] = (byte) s0;
+        out[out.length - 1] = (byte) s1;
         return out;
     }
 
@@ -279,8 +352,9 @@ final class RocksCodec {
     private static byte[] cellPrefix(final KeyRange range, final int last) {
         checkNoZero(range.family(), "column family");
         checkNoZero(range.qualifier(), "column qualifier");
-        final byte[] out = new byte[escapedLength(range.start()) + 2 + range.family().length + 1 + range.qualifier().length + 1];
-        int pos = escape(range.start(), out, 0);
+        final int tail = 2 + range.family().length + 1 + range.qualifier().length + 1;
+        final byte[] out = escapeWithTail(range.start(), tail);
+        int pos = out.length - tail;
         out[pos++] = 0;
         out[pos++] = 1;
         pos = append(range.family(), out, pos);

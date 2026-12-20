@@ -24,6 +24,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.function.BiConsumer;
+import java.util.function.Function;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.model.Literal;
@@ -32,6 +34,7 @@ import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.MutableBindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.algebra.AggregateOperator;
@@ -41,13 +44,16 @@ import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Group;
 import org.eclipse.rdf4j.query.algebra.GroupElem;
 import org.eclipse.rdf4j.query.algebra.MathExpr.MathOp;
+import org.eclipse.rdf4j.query.algebra.Max;
+import org.eclipse.rdf4j.query.algebra.Min;
 import org.eclipse.rdf4j.query.algebra.Sum;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
-import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.MathUtil;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
 
 /**
  * Low-allocation primitive aggregation step for single-key {@code GROUP BY ?g} queries with
@@ -62,41 +68,53 @@ final class FastGroupStep implements QueryEvaluationStep {
     private static final Object UNBOUND_KEY = new Object();
 
     private final QueryEvaluationStep input;
-    private final String groupVar;
+    private final Function<BindingSet, Value> group1Get;
+    private final BiConsumer<Value, MutableBindingSet> group1Set;
+    private final Function<BindingSet, Value> group2Get;
+    private final BiConsumer<Value, MutableBindingSet> group2Set;
     private final AggSpec[] specs;
     private final ValueFactory vf;
+    private final QueryEvaluationContext context;
 
-    private FastGroupStep(final QueryEvaluationStep input, final String groupVar, final AggSpec[] specs,
-            final ValueFactory vf) {
+    private FastGroupStep(final QueryEvaluationStep input, final String groupVar, final String groupVar2,
+            final AggSpec[] specs, final ValueFactory vf, final QueryEvaluationContext context) {
         this.input = input;
-        this.groupVar = groupVar;
+        this.group1Get = context.getValue(groupVar);
+        this.group1Set = context.setBinding(groupVar);
+        this.group2Get = groupVar2 != null ? context.getValue(groupVar2) : null;
+        this.group2Set = groupVar2 != null ? context.setBinding(groupVar2) : null;
         this.specs = specs;
         this.vf = vf;
+        this.context = context;
     }
 
     /** Returns whether {@code group} can be handled by {@link FastGroupStep}, without precompiling its child. */
     static boolean supports(final Group group) {
-        return parseSpecs(group) != null;
+        return parseSpecs(group, null) != null;
     }
 
-    /** Returns a {@link FastGroupStep} if {@code group} uses only supported single-key aggregates, else {@code null}. */
-    static FastGroupStep tryCreate(final Group group, final QueryEvaluationStep input, final ValueFactory vf) {
-        final AggSpec[] specs = parseSpecs(group);
+    /** Returns a {@link FastGroupStep} if {@code group} uses only supported 1- or 2-key aggregates, else {@code null}. */
+    static FastGroupStep tryCreate(final Group group, final QueryEvaluationStep input, final ValueFactory vf,
+            final QueryEvaluationContext context) {
+        final AggSpec[] specs = parseSpecs(group, context);
         if (specs == null) {
             return null;
         }
-        final String groupVar = group.getGroupBindingNames().iterator().next();
-        return new FastGroupStep(input, groupVar, specs, vf);
+        final Iterator<String> names = group.getGroupBindingNames().iterator();
+        final String g1 = names.next();
+        final String g2 = names.hasNext() ? names.next() : null;
+        return new FastGroupStep(input, g1, g2, specs, vf, context);
     }
 
-    private static AggSpec[] parseSpecs(final Group group) {
-        if (group.getGroupBindingNames().size() != 1) {
+    private static AggSpec[] parseSpecs(final Group group, final QueryEvaluationContext context) {
+        final int keys = group.getGroupBindingNames().size();
+        if (keys < 1 || keys > 2) {
             return null;
         }
         final List<GroupElem> elems = group.getGroupElements();
         final AggSpec[] specs = new AggSpec[elems.size()];
         for (int i = 0; i < elems.size(); i++) {
-            final AggSpec spec = parseElem(elems.get(i));
+            final AggSpec spec = parseElem(elems.get(i), context);
             if (spec == null) {
                 return null;
             }
@@ -105,42 +123,50 @@ final class FastGroupStep implements QueryEvaluationStep {
         return specs;
     }
 
-    private static AggSpec parseElem(final GroupElem elem) {
+    private static AggSpec parseElem(final GroupElem elem, final QueryEvaluationContext context) {
         final AggregateOperator op = elem.getOperator();
         if (op == null || op.isDistinct()) {
             return null;
         }
         final String outName = elem.getName();
+        final BiConsumer<Value, MutableBindingSet> outSet = context != null ? context.setBinding(outName) : null;
         if (op instanceof Count count) {
             final ValueExpr arg = count.getArg();
             if (arg == null) {
-                return new AggSpec(Kind.COUNT_ALL, outName, null, CastMode.NONE);
+                return new AggSpec(Kind.COUNT_ALL, outSet, null, CastMode.NONE);
             }
             if (arg instanceof Var v && !v.hasValue()) {
-                return new AggSpec(Kind.COUNT_VAR, outName, v.getName(), CastMode.NONE);
+                return new AggSpec(Kind.COUNT_VAR, outSet, context != null ? context.getValue(v.getName()) : null, CastMode.NONE);
             }
             return null;
         }
         if (op instanceof Avg avg) {
-            return parseNumeric(Kind.AVG, outName, avg.getArg());
+            return parseNumeric(Kind.AVG, outSet, avg.getArg(), context);
         }
         if (op instanceof Sum sum) {
-            return parseNumeric(Kind.SUM, outName, sum.getArg());
+            return parseNumeric(Kind.SUM, outSet, sum.getArg(), context);
+        }
+        if (op instanceof Min min && min.getArg() instanceof Var v && !v.hasValue()) {
+            return new AggSpec(Kind.MIN, outSet, context != null ? context.getValue(v.getName()) : null, CastMode.NONE);
+        }
+        if (op instanceof Max max && max.getArg() instanceof Var v && !v.hasValue()) {
+            return new AggSpec(Kind.MAX, outSet, context != null ? context.getValue(v.getName()) : null, CastMode.NONE);
         }
         return null;
     }
 
-    private static AggSpec parseNumeric(final Kind kind, final String outName, final ValueExpr arg) {
+    private static AggSpec parseNumeric(final Kind kind, final BiConsumer<Value, MutableBindingSet> outSet,
+            final ValueExpr arg, final QueryEvaluationContext context) {
         if (arg instanceof Var v && !v.hasValue()) {
-            return new AggSpec(kind, outName, v.getName(), CastMode.NONE);
+            return new AggSpec(kind, outSet, context != null ? context.getValue(v.getName()) : null, CastMode.NONE);
         }
         final String floatVar = unwrapStringCast(arg, XSD.FLOAT.stringValue());
         if (floatVar != null) {
-            return new AggSpec(kind, outName, floatVar, CastMode.FLOAT);
+            return new AggSpec(kind, outSet, context != null ? context.getValue(floatVar) : null, CastMode.FLOAT);
         }
         final String doubleVar = unwrapStringCast(arg, XSD.DOUBLE.stringValue());
         if (doubleVar != null) {
-            return new AggSpec(kind, outName, doubleVar, CastMode.DOUBLE);
+            return new AggSpec(kind, outSet, context != null ? context.getValue(doubleVar) : null, CastMode.DOUBLE);
         }
         return null;
     }
@@ -207,35 +233,59 @@ final class FastGroupStep implements QueryEvaluationStep {
             }
         }
 
+        private Object keyOf(final BindingSet bs) {
+            final Value g1 = group1Get.apply(bs);
+            final Object k1 = g1 != null ? g1 : UNBOUND_KEY;
+            if (group2Get == null) {
+                return k1;
+            }
+            final Value g2 = group2Get.apply(bs);
+            return new PairKey(k1, g2 != null ? g2 : UNBOUND_KEY);
+        }
+
+        private void bindKey(final MutableBindingSet row, final Object key) {
+            if (group2Set == null) {
+                if (key != UNBOUND_KEY) {
+                    group1Set.accept((Value) key, row);
+                }
+            } else {
+                final PairKey pk = (PairKey) key;
+                if (pk.k1 != UNBOUND_KEY) {
+                    group1Set.accept((Value) pk.k1, row);
+                }
+                if (pk.k2 != UNBOUND_KEY) {
+                    group2Set.accept((Value) pk.k2, row);
+                }
+            }
+        }
+
         private Iterator<BindingSet> materializeSingle(final CloseableIteration<BindingSet> it, final AggSpec spec) {
             final Map<Object, Acc> groups = new LinkedHashMap<>();
+            final ValueComparator vc = (spec.kind == Kind.MIN || spec.kind == Kind.MAX) ? new ValueComparator() : null;
             int checks = 0;
             while (!closed && it.hasNext()) {
                 if ((++checks & 0x3FF) == 0 && Thread.currentThread().isInterrupted()) {
                     throw new QueryInterruptedException("Query interrupted during aggregation");
                 }
                 final BindingSet bs = it.next();
-                final Value gv = bs.getValue(groupVar);
-                final Object key = gv != null ? gv : UNBOUND_KEY;
+                final Object key = keyOf(bs);
                 Acc acc = groups.get(key);
                 if (acc == null) {
                     acc = new Acc(spec);
                     groups.put(key, acc);
                 }
-                acc.add(bs);
+                acc.add(bs, vc);
             }
             if (closed) {
                 return Collections.emptyIterator();
             }
             final List<BindingSet> out = new ArrayList<>(groups.size());
             for (final Map.Entry<Object, Acc> entry : groups.entrySet()) {
-                final QueryBindingSet row = new QueryBindingSet(bindings);
-                if (entry.getKey() != UNBOUND_KEY) {
-                    row.setBinding(groupVar, (Value) entry.getKey());
-                }
+                final MutableBindingSet row = bindings.isEmpty() ? context.createBindingSet() : context.createBindingSet(bindings);
+                bindKey(row, entry.getKey());
                 final Value val = entry.getValue().finish(vf);
                 if (val != null) {
-                    row.setBinding(spec.outName, val);
+                    spec.outSet.accept(val, row);
                 }
                 out.add(row);
             }
@@ -244,14 +294,20 @@ final class FastGroupStep implements QueryEvaluationStep {
 
         private Iterator<BindingSet> materializeMulti(final CloseableIteration<BindingSet> it) {
             final Map<Object, Acc[]> groups = new LinkedHashMap<>();
+            ValueComparator vc = null;
+            for (final AggSpec spec : specs) {
+                if (spec.kind == Kind.MIN || spec.kind == Kind.MAX) {
+                    vc = new ValueComparator();
+                    break;
+                }
+            }
             int checks = 0;
             while (!closed && it.hasNext()) {
                 if ((++checks & 0x3FF) == 0 && Thread.currentThread().isInterrupted()) {
                     throw new QueryInterruptedException("Query interrupted during aggregation");
                 }
                 final BindingSet bs = it.next();
-                final Value gv = bs.getValue(groupVar);
-                final Object key = gv != null ? gv : UNBOUND_KEY;
+                final Object key = keyOf(bs);
                 Acc[] accs = groups.get(key);
                 if (accs == null) {
                     accs = new Acc[specs.length];
@@ -261,7 +317,7 @@ final class FastGroupStep implements QueryEvaluationStep {
                     groups.put(key, accs);
                 }
                 for (int i = 0; i < specs.length; i++) {
-                    accs[i].add(bs);
+                    accs[i].add(bs, vc);
                 }
             }
             if (closed) {
@@ -269,15 +325,13 @@ final class FastGroupStep implements QueryEvaluationStep {
             }
             final List<BindingSet> out = new ArrayList<>(groups.size());
             for (final Map.Entry<Object, Acc[]> entry : groups.entrySet()) {
-                final QueryBindingSet row = new QueryBindingSet(bindings);
-                if (entry.getKey() != UNBOUND_KEY) {
-                    row.setBinding(groupVar, (Value) entry.getKey());
-                }
+                final MutableBindingSet row = bindings.isEmpty() ? context.createBindingSet() : context.createBindingSet(bindings);
+                bindKey(row, entry.getKey());
                 final Acc[] accs = entry.getValue();
                 for (int i = 0; i < specs.length; i++) {
                     final Value val = accs[i].finish(vf);
                     if (val != null) {
-                        row.setBinding(specs[i].outName, val);
+                        specs[i].outSet.accept(val, row);
                     }
                 }
                 out.add(row);
@@ -345,11 +399,15 @@ final class FastGroupStep implements QueryEvaluationStep {
         return Double.parseDouble(s);
     }
 
-    private enum Kind { COUNT_ALL, COUNT_VAR, SUM, AVG }
+    private enum Kind { COUNT_ALL, COUNT_VAR, SUM, AVG, MIN, MAX }
 
     private enum CastMode { NONE, FLOAT, DOUBLE }
 
-    private record AggSpec(Kind kind, String outName, String varName, CastMode cast) {
+    private record PairKey(Object k1, Object k2) {
+    }
+
+    private record AggSpec(Kind kind, BiConsumer<Value, MutableBindingSet> outSet,
+            Function<BindingSet, Value> varGet, CastMode cast) {
     }
 
     private static final class Acc {
@@ -364,6 +422,7 @@ final class FastGroupStep implements QueryEvaluationStep {
         private BigDecimal decSum;
         private float floatSum;
         private double doubleSum;
+        private Value extreme;
 
         Acc(final AggSpec spec) {
             this.spec = spec;
@@ -374,17 +433,29 @@ final class FastGroupStep implements QueryEvaluationStep {
             }
         }
 
-        void add(final BindingSet bs) {
+        void add(final BindingSet bs, final ValueComparator vc) {
             if (spec.kind == Kind.COUNT_ALL) {
                 count++;
                 return;
             }
-            final Value v = bs.getValue(spec.varName);
+            final Value v = spec.varGet.apply(bs);
             if (v == null) {
                 return;
             }
             if (spec.kind == Kind.COUNT_VAR) {
                 count++;
+                return;
+            }
+            if (spec.kind == Kind.MIN) {
+                if (extreme == null || vc.compare(v, extreme) < 0) {
+                    extreme = v;
+                }
+                return;
+            }
+            if (spec.kind == Kind.MAX) {
+                if (extreme == null || vc.compare(v, extreme) > 0) {
+                    extreme = v;
+                }
                 return;
             }
             if (error) {
@@ -511,6 +582,9 @@ final class FastGroupStep implements QueryEvaluationStep {
         Value finish(final ValueFactory vf) {
             if (spec.kind == Kind.COUNT_ALL || spec.kind == Kind.COUNT_VAR) {
                 return vf.createLiteral(BigInteger.valueOf(count));
+            }
+            if (spec.kind == Kind.MIN || spec.kind == Kind.MAX) {
+                return extreme;
             }
             if (error) {
                 return null;

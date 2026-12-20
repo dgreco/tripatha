@@ -67,6 +67,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.ArrayBindingBasedQueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
@@ -126,7 +127,7 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
                 + ", window " + window.first() + " to " + window.maximum()
                 + ", up to " + source.getConf().getJoinLookupThreads() + " lookup threads, "
                 + (staged ? "one lookup left after the required check" : noChainReason()));
-        return new BatchedJoinStep(left, right, rightPattern, source, window);
+        return new BatchedJoinStep(left, right, rightPattern, source, window, context);
     }
 
     /**
@@ -294,7 +295,7 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
             return batchedJoin(join, context, true);
         }
         final EntityChain chain = stage ? candidate.afterFirst() : candidate;
-        QueryEvaluationStep step = new EntityPrefetchStep(precompile(chain.driver(), context), chain.patterns(), source, window);
+        QueryEvaluationStep step = new EntityPrefetchStep(precompile(chain.driver(), context), chain.patterns(), source, window, context);
         StoreTrace.planningNote("join", () -> "RyaEntityPrefetch for " + chain.links().size()
                 + " lookups bound by the driver (" + chain.links().stream().filter(LeftJoin.class::isInstance).count()
                 + " OPTIONAL), window " + window.first() + " to " + window.maximum()
@@ -459,6 +460,39 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
         return super.prepare(node, context);
     }
 
+    /**
+     * Activates RDF4J 6's {@link ArrayBindingBasedQueryEvaluationContext} for {@link org.eclipse.rdf4j.query.algebra.QueryRoot}
+     * while preserving {@link StatementPattern#getCardinality()} estimates (which RDF4J's
+     * {@code findAllVariablesUsedInQuery} clears when it interns non-constant {@code Var} children;
+     * ARCH.md 20.3.19, O51d).
+     */
+    @Override
+    public QueryEvaluationStep precompile(final TupleExpr expr) {
+        if (expr instanceof org.eclipse.rdf4j.query.algebra.QueryRoot root) {
+            final java.util.List<StatementPattern> patterns = new java.util.ArrayList<>();
+            final java.util.List<Double> cards = new java.util.ArrayList<>();
+            root.visit(new org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor<RuntimeException>() {
+                @Override
+                public void meet(final StatementPattern node) {
+                    if (node.isCardinalitySet()) {
+                        patterns.add(node);
+                        cards.add(node.getCardinality());
+                    }
+                }
+            });
+            final String[] allVars = ArrayBindingBasedQueryEvaluationContext.findAllVariablesUsedInQuery(root);
+            for (int i = 0; i < patterns.size(); i++) {
+                patterns.get(i).setCardinality(cards.get(i));
+            }
+            final QueryEvaluationContext minimal = new QueryEvaluationContext.Minimal(
+                    dataset, tripleSource.getValueFactory(), tripleSource.getComparator());
+            final QueryEvaluationContext context = new ArrayBindingBasedQueryEvaluationContext(
+                    minimal, allVars, tripleSource.getComparator());
+            return precompile(root, context);
+        }
+        return super.precompile(expr);
+    }
+
     /** Adds the node types RDF4J's dispatch doesn't know: a {@link SubjectMergeJoin} and a {@link SubjectMergeCount}. */
     @Override
     public QueryEvaluationStep precompile(final TupleExpr expr, final QueryEvaluationContext context) {
@@ -533,7 +567,7 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
             throws QueryEvaluationException {
         if (!isTrackResultSize() && !isTrackTime() && FastGroupStep.supports(node)) {
             final QueryEvaluationStep input = precompile(node.getArg(), context);
-            final FastGroupStep fast = FastGroupStep.tryCreate(node, input, tripleSource.getValueFactory());
+            final FastGroupStep fast = FastGroupStep.tryCreate(node, input, tripleSource.getValueFactory(), context);
             if (fast != null) {
                 return fast;
             }
@@ -552,8 +586,9 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
         }
         final String floatVar = FastGroupStep.unwrapStringCast(node, XSD.FLOAT.stringValue());
         if (floatVar != null) {
+            final java.util.function.Function<BindingSet, Value> getter = context.getValue(floatVar);
             return bs -> {
-                final Value v = bs.getValue(floatVar);
+                final Value v = getter.apply(bs);
                 if (v == null) {
                     throw new ValueExprEvaluationException("Unbound variable " + floatVar);
                 }
@@ -566,8 +601,9 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
         }
         final String doubleVar = FastGroupStep.unwrapStringCast(node, XSD.DOUBLE.stringValue());
         if (doubleVar != null) {
+            final java.util.function.Function<BindingSet, Value> getter = context.getValue(doubleVar);
             return bs -> {
-                final Value v = bs.getValue(doubleVar);
+                final Value v = getter.apply(bs);
                 if (v == null) {
                     throw new ValueExprEvaluationException("Unbound variable " + doubleVar);
                 }

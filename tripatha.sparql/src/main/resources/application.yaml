@@ -19,6 +19,25 @@
 # e.g. TRIPATHA_ACCUMULO_ZOOKEEPERS, or on the command line, e.g. --tripatha.table-prefix=mytripatha_.
 server:
   port: 8080
+  compression:
+    enabled: true
+    min-response-size: 2KB
+    mime-types:
+      - application/sparql-results+json
+      - application/sparql-results+xml
+      - text/tab-separated-values
+      - text/csv
+      - text/turtle
+      - application/n-triples
+      - application/n-quads
+      - application/trig
+      - application/rdf+xml
+      - application/ld+json
+      - application/json
+      - text/plain
+      - text/html
+      - text/css
+      - application/javascript
 
 tripatha:
   accumulo:
