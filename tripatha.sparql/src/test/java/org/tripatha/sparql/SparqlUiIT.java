@@ -81,6 +81,8 @@ class SparqlUiIT {
                 Map.entry("/ui/tripatha-ui.css", "text/css"),
                 Map.entry("/ui/favicon.svg", "image/svg+xml"),
                 Map.entry("/ui/tripatha-mark.svg", "image/svg+xml"),
+                Map.entry("/docs", "text/html"),
+                Map.entry("/docs.html", "text/html"),
                 Map.entry("/vendor/THIRD-PARTY-NOTICES.txt", "text/plain"));
         for (final Map.Entry<String, String> asset : assets.entrySet()) {
             final HttpResponse<String> r = get(asset.getKey(), "*/*");

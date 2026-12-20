@@ -41,7 +41,7 @@ import org.springframework.stereotype.Component;
 public final class QueryResultCache {
     private static final int MAX_ENTRY_CAP_BYTES = 4 * 1024 * 1024;
     private static final Pattern NONDETERMINISTIC = Pattern.compile(
-            "\\b(?:now|rand|uuid|struuid|bnode)\\s*\\(", Pattern.CASE_INSENSITIVE);
+            "\\b(?:now|rand|uuid|struuid|bnode)\\s*\\(|\\bservice\\b", Pattern.CASE_INSENSITIVE);
 
     private final long maxBytes;
     private final int maxEntryBytes;

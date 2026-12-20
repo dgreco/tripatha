@@ -27,6 +27,8 @@ tripatha:
     maxConcurrentQueries: 0
     slowQueryThreshold: "0s"
     resultCacheMb: 0
+    allowFederation: false
+    federationAllowedHosts: []
     queryTimeout: "60s"
     maxQueryTimeout: "300s"
   # Extra CLI arguments appended verbatim (e.g. --tripatha.join-batch-size=1000)
