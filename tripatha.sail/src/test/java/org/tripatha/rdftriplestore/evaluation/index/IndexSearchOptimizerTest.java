@@ -210,4 +210,47 @@ class IndexSearchOptimizerTest {
         final TupleExpr fine = parse("SELECT * { ?d rdfs:label ?l FILTER(text:matches(?l, ?q)) }");
         new TextQueryValidator().optimize(fine, null, EmptyBindingSet.getInstance()); // a query from a variable is checked per row
     }
+
+    @Test
+    void textCounterPopulatesEstimatedCardinality() {
+        final StoreRdfConfiguration conf = new StoreRdfConfiguration();
+        final IndexSearchOptimizer.TextCounter counts = (word, pred) -> switch (word) {
+            case "maritime" -> 14_600L;
+            case "rare" -> 12L;
+            default -> 1_000L;
+        };
+        final TupleExpr single = parse("SELECT * { ?d rdfs:label ?l FILTER(text:matches(?l, \"maritime\")) }");
+        new IndexSearchOptimizer(BOTH, conf, counts).optimize(single, null, EmptyBindingSet.getInstance());
+        final List<IndexedStatementPattern> singleFound = collectIndexed(single);
+        assertEquals(1, singleFound.size());
+        assertEquals(14_600L, singleFound.get(0).getEstimatedCardinality());
+        assertEquals(14_600d, singleFound.get(0).estimate(150_000d));
+        assertEquals(5_000d, singleFound.get(0).estimate(5_000d));
+
+        final TupleExpr andExpr = parse("SELECT * { ?d rdfs:label ?l FILTER(text:matches(?l, \"maritime AND rare\")) }");
+        new IndexSearchOptimizer(BOTH, conf, counts).optimize(andExpr, null, EmptyBindingSet.getInstance());
+        assertEquals(12L, collectIndexed(andExpr).get(0).getEstimatedCardinality());
+
+        final TupleExpr orExpr = parse("SELECT * { ?d rdfs:label ?l FILTER(text:matches(?l, \"maritime OR rare\")) }");
+        new IndexSearchOptimizer(BOTH, conf, counts).optimize(orExpr, null, EmptyBindingSet.getInstance());
+        assertEquals(14_612L, collectIndexed(orExpr).get(0).getEstimatedCardinality());
+
+        final TupleExpr prefixExpr = parse("SELECT * { ?d rdfs:label ?l FILTER(text:matches(?l, \"mari*\")) }");
+        new IndexSearchOptimizer(BOTH, conf, counts).optimize(prefixExpr, null, EmptyBindingSet.getInstance());
+        assertEquals(-1L, collectIndexed(prefixExpr).get(0).getEstimatedCardinality());
+        assertEquals(150d, collectIndexed(prefixExpr).get(0).estimate(150_000d));
+    }
+
+    private static List<IndexedStatementPattern> collectIndexed(final TupleExpr expr) {
+        final List<IndexedStatementPattern> found = new ArrayList<>();
+        expr.visit(new org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor<RuntimeException>() {
+            @Override
+            public void meet(final org.eclipse.rdf4j.query.algebra.StatementPattern sp) {
+                if (sp instanceof IndexedStatementPattern isp) {
+                    found.add(isp);
+                }
+            }
+        });
+        return found;
+    }
 }

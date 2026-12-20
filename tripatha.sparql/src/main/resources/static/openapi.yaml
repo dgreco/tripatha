@@ -1,14 +1,14 @@
 openapi: 3.1.0
 info:
   title: Tripatha SPARQL 1.1 / 1.2 HTTP API
-  version: 1.1.15
+  version: 1.1.16
   description: >
     RDF 1.1 / 1.2 triple store HTTP API supporting SPARQL 1.1/1.2 Protocol (including optional
     SSRF-hardened SERVICE federation), W3C Graph Store Protocol, streaming bulk RDF ingest,
     W3C SHACL validation, query plan explain, live storage tracing and cancellation,
-    write-invalidating query result caching, multi-tenant API keys with cell-level visibility
-    isolation, structured JSON audit logging, Prometheus metrics, online RocksDB hot backups,
-    and on-demand table compaction.
+    write-invalidating query result caching, OIDC/JWT (RS256/ES256 JWKS) and multi-tenant API
+    keys with cell-level visibility isolation, structured JSON audit logging, Prometheus metrics,
+    online RocksDB hot backups, and on-demand table compaction.
   license:
     name: Apache-2.0
     url: https://www.apache.org/licenses/LICENSE-2.0

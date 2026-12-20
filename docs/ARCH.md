@@ -2220,6 +2220,13 @@ sequenceDiagram
 - **Structured JSON audit logging (`AuditLogger`, `tripatha.sparql.audit-log=true`):** emits one single-line JSON record per completed operation under logger `org.tripatha.sparql.audit` (`ts`, `principal`, `op`, `method`, `path`, `remote`, `auths`, `status`, optional `cache`, `elapsedMs`, and compact escaped `detail`), never logging API key secrets.
 - **Live cluster validation ([Phase 8.33](../PERFORMANCE-REVIEW.md#phase-833-live-8-rs-apache-hbase-266-validation-of-v1115-multi-tenant-api-keys-visibilitycontroller-admincompact-o54-and-multi-tenant-http-concurrency)):** validated end-to-end on an 8-RegionServer Apache HBase 2.6.6 cluster (`VisibilityController` + `CounterObserver`, 27/27 multi-tenant/compact/audit checks, `2M` labeled triples with `0` verify mismatches, `16.1 s` distributed 10-table compaction, and `190.6 req/s` uncached / `5,950.8 req/s` cached at 32 multi-tenant clients with `0` errors).
 
+### 17.15 Enterprise OIDC / JWT Bearer Authentication (`JwtAuthenticator`)
+
+- **Pure-JDK cryptography & zero extra dependencies (`JwtAuthenticator`, `RyaProperties.Jwt`):** verifies `RS256`/`RS384`/`RS512` (RSA JWK `n`/`e`) and `ES256`/`ES384`/`ES512` (EC JWK `P-256`/`P-384`/`P-521` with IEEE P1363 → ASN.1 DER conversion) using standard JDK `Signature` + `KeyFactory` and a minimal zero-reflection RFC 8259 JSON parser (100% GraalVM Native Image compatible). Explicitly rejects `alg=none` and symmetric `HS*` tokens.
+- **Cached JWKS with live key rotation:** fetches keys from HTTP/HTTPS (`java.net.http.HttpClient`) or `file://` URIs, caches them for `tripatha.sparql.jwt.jwks-cache-ttl` (default `10m`), and triggers a rate-limited (10 s cooldown) refresh on unknown `kid` so IdP key rotation succeeds seamlessly without restarts.
+- **Claim-to-visibility clamping & RBAC:** maps `principal-claim` (`sub` → `jwt:<sub>`), `authorizations-claim` (`tripatha_auths`, string array or CSV), `default-visibility-claim` (`tripatha_visibility`, validated by `VisibilityExpression.parse`), and `roles-claim` (`roles` → `read-only-roles` / `admin-roles` / `allow-request-visibility-roles`) directly into `ApiKeyPrincipal`. Claimed authorizations are **always clamped to the intersection with `tripatha.sparql.authorizations`**, guaranteeing zero privilege escalation from misconfigured IdP tokens.
+- **Coexistence with static API keys:** `EndpointSecurityConfig` routes 3-segment Bearer JWTs to `JwtAuthenticator` when `tripatha.sparql.jwt.enabled=true` and falls through to constant-time matching against `api-key` / `api-keys.*`. Verified end-to-end in `JwtAuthIT` (RS256, ES256, clamping, RBAC, 401 rejections, live JWKS key rotation, and static API-key coexistence).
+
 ---
 
 ## 18. The synthetic-data loader
@@ -2471,6 +2478,7 @@ Each optimization has a short tag, such as `O26`, by which the code, the commit 
 | 20.3.20 | In-place row decoding, zero-alloc RocksDB cells/prefix bounds, `StatementMetadata` fix, 1-var join seeds, and adaptive lookup cache | O52 | [12.4](#124-evaluation-of-the-plan) |
 | 20.3.21 | Direct prefetched join & `StoreStatementPatternStep`, exact fast decimal parser, IRI `BatchLookup` keys, and zero-copy cache hits | O53 | [12.4](#124-evaluation-of-the-plan) |
 | 20.3.22 | Adaptive PO/SPO hash anti-join/semi-join (`BatchedExistsFilterStep`), Yan & Larson eager partial `GROUP BY`, and direct chain join | O54 | [12.4](#124-evaluation-of-the-plan), [13.5](#135-entity-prefetch-a-chain-of-joins-at-once) |
+| 20.3.23 | Cost-based text cardinality (`TextCounts`) and calibrated small-PO semi-join (`AdaptivePredicateCache`) | O55 | [11.2](#112-how-a-patterns-cardinality-is-estimated), [12.3](#123-the-optimizer-pipeline), [16.4](#164-how-a-search-query-runs) |
 | **20.4** | **Stars: merged, then intersected in the servers** | | |
 | 20.4.1 | Merge joins | O22 | [13.6](#136-merge-joins-a-stars-constant-patterns-intersected) |
 | 20.4.2 | Slices, and subjects only | O24 | [13.6](#136-merge-joins-a-stars-constant-patterns-intersected) |
@@ -2497,7 +2505,7 @@ Each optimization has a short tag, such as `O26`, by which the code, the commit 
 | 20.6.10 | The DAO's counter sums keyed by bytes | O35 | [9.3](#93-counters-are-summed-before-they-are-written) |
 | 20.6.11 | File compression | O34 | `TableAdmin.setCompression` |
 | **20.7** | **10^12 triples: the work goes to the servers** (a summary across the entries) | | |
-| **20.8** | **Not done, and why** | O4, O9, O11, O12, O18, O31 | |
+| **20.8** | **Not done, and why** *(plus `O12` Spark DataSource V2, implemented in `v1.1.16`)* | O4, O9, O11, O12, O18, O31 | |
 
 ### 20.1 Words, measurements, and where Tripatha stands
 
@@ -3240,6 +3248,28 @@ With `query.join.mergeratio=35` (Accumulo's default `lookupCost`) on 10M RocksDB
 
 **Verified:** `TopKAndFastGroupTest`, `BatchedExistsFilterIT` (including `GROUP BY` over `FILTER NOT EXISTS` parity test), `BatchedJoinIT`, `EntityPrefetchIT`, full 5-module RocksDB verification, and native `smoke-test.sh`.
 
+#### 20.3.23 Cost-based text cardinality (`TextCounts`) and calibrated small-PO semi-joins (O55)
+
+**The problem.** Two remaining planning and join-execution overheads surfaced in Phase 8.32:
+1. `IndexSearchOptimizer` emitted `IndexedStatementPattern` with no real cardinality estimate, causing `QueryJoinOptimizer` to anchor on `text:matches` even when a sibling pattern was far smaller (e.g., Search/Geo `T05`: `"maritime"` had `14,600` postings while `ex:city` had `6,000`, making indexed `T05` `3.5×` slower than unindexed; hybrid `H01` ran the broad `text:matches` before the `~30`-row `geof:distance` filter).
+2. Repeated ground-object checks `(?s, <p>, <o>)` inside nested queries (e.g., BSBM BI `B01`'s `bsbm:country` with `~6,000` subjects and `rdf:type ProductType` with `585` subjects) issued thousands of per-subject `SPO` point lookups even when the entire `PO` posting list was tiny.
+
+**How it works (`O55a`–`O55b`):**
+- **`O55a` (`IndexedStatementPattern`, `IndexSearchOptimizer.TextCounter`, `RdfCloudTripleStoreEvaluationStatistics`):** passes `TextCounts.count(...)` into `IndexSearchOptimizer` to populate `IndexedStatementPattern.estimatedCardinality()` from real `<prefix>textcount` posting counts (`Word` exact count, `AllOf` `min(counts)`, `AnyOf` `sum(counts)`). `RdfCloudTripleStoreEvaluationStatistics` uses `indexed.estimate(plain)` so `QueryJoinOptimizer` compares text-index selectivity honestly against sibling triple patterns and GeoSPARQL filters — choosing the geo or property anchor whenever it is smaller, and still falling back gracefully when `<prefix>textcount` is unavailable.
+- **`O55b` (`AdaptivePredicateCache`, `StoreStatementPatternStep`, `BatchedJoinStep`, `RdfCloudTripleStoreConnection`):** tracks per-query probe counts for ground-object `(?s, <p>, <o>)` patterns whose `PO` counter is `<= 20,000` (`MAX_SEMIJOIN_CARD`). Once probes exceed `max(256, poCard / lookupCost)`, a single sequential `PO` scan builds a compact `HashSet<Resource>` (preserving multi-graph multiplicity when needed, aborting cleanly above `MAX_SEMIJOIN_SCAN = 40,000`), turning remaining probes into `O(1)` hash checks with a volatile `anyActive` fast path so non-qualifying queries pay zero overhead. Also fixes `hasMultiBlockReuse` to count only pattern-owning `Projection` scopes (excluding linear nested projections) and fixes `RyaEvaluationStrategy` so top-level SPARQL 1.1 `DESCRIBE` named constant `Var`s are never swallowed by `StoreStatementPatternStep`.
+- **Rejected experiment (`O55c` whole-predicate `PredTable` scan):** materializing `570k–1M`-row predicates (`bsbm:vendor`, `bsbm:price`, `bsbm:product`) into an in-memory map sped up `B08-02` on JVM (`4.8 → 2.1 s`), but promoted ~80 MB per query into old-gen under GraalVM Native Image Serial GC and regressed selective multi-block queries (`B08-01` `85 → 1,276 ms`, `B04-03` `2.68 → 13.56 s`). Removed cleanly; only the `< 1 MB` calibrated `O55b` semi-join is kept.
+
+**Measured (RocksDB PGO native executable, 12-core macOS, 0 row-count mismatches, [Phase 8.35](../PERFORMANCE-REVIEW.md#phase-835-o55-cost-based-text-cardinality--small-po-semi-joins-38-ms--329-searchgeo-528-ms-all-40-bsbm-bi-o12-spark-datasource-v2-live-on-hbase--accumulo-and-w3c-sparql-1112-compliance)):**
+- **Full-Text + GeoSPARQL (`compare-search.sh`, 1.2M triples, 40/40 parity):**
+  - Overall geo-mean: **`6.3 → 3.8 ms`** (**`32.88×` faster** than unindexed `123.9 ms`, up from `19.70×`).
+  - `H01` (hybrid text + geo + rating): **`32.5 → 2.9 ms`** (**`11.2×` faster** than `v1.1.15`, **`88.0×` faster** than unindexed `252.0 ms`).
+  - `T05` (`ex:city` + `maritime AND NOT cargo`): **`53.2 → 14.1 ms`** (**`3.77×` faster** than `v1.1.15`, now **`1.10×` faster** than unindexed `15.5 ms` — zero slowdowns on any template).
+- **BSBM BI 10.1M:** all `40/40` geo-mean **`54.4 → 52.8 ms`** (`B01` all-5 **`208.4 ms`**, `B03` all-5 **`45.0 ms`**, `B04-03` **`2,677.9 ms`**, `B08` all-5 **`418.2 ms`**); `20`-comparable **`45.2 → 45.0 ms`** (**`11.86×` faster than Oxigraph `534.0 ms`**, `B04` **`14.5 ms`** = **`15.22×` vs QLever** / **`42.96×` vs Oxigraph**).
+- **BSBM Explore 10.1M:** **`1.1 ms`** across all `60/60` (`E05` `12.6 ms`, `E06` `19.4 ms`, `E09` `DESCRIBE` `0.4 ms`).
+- **RDF 1.2 3.9M:** **`0.62 ms`** across all `40/40` (**`258.2×` faster than Oxigraph `160.1 ms`**, `R05` **`0.48 ms`** = `31,558×`).
+
+**Verified:** `IndexSearchOptimizerTest`, `AdaptivePredicateCacheTest`, `W3cSparqlComplianceIT`, official W3C `w3c/rdf-tests` SPARQL 1.1 & 1.2 runner (`708 / 761` = `93.0%`), full 5-module RocksDB verification, and native `smoke-test.sh` (`75/75`).
+
 ### 20.4 Stars: merged, then intersected in the servers
 
 The workload chosen as the target at 10^12 (on 2026-11-16) is "all entities matching X": entities of large classes selected by several properties and values, such as the people of one nationality who work for one company:
@@ -3760,8 +3790,22 @@ At 10^12 what must not happen is a client reading billions of cells to keep a fe
   - **Label & write-path cost:** under 3 visibility labels, `id2term` grew **+29%** (`1.29×` cells) to guard shared terms per label, and deleting statements cannot safely purge dictionary entries without global reference counting (risking lingering secret strings). `Seq64` also requires a distributed read-before-write allocator and creates an append hotspot at the end of `spo`.
   - **Decision:** **Rejected.** Keep Tripatha's inline full-term encoding (`WholeRowTripleResolver` + RFile prefix/`gz` compression + `O52a` in-place decoding + `O53` direct prefetched joins).
 
-**Not started:**
-- **An analytics engine** (O12): no single process can stream a large share of 10^12 rows interactively. Whole-store analytics would mean Spark or Trino reading the tables, with filters and partial aggregates pushed down. The target workload doesn't need it.
+**Implemented in `v1.1.16` (moved out of "Not started"):**
+- **Distributed analytics engine — Spark 4.2 DataSource V2 reader (O12, `org.tripatha.spark.sql.TripathaDataSource`):** registered via `DataSourceRegister` (`shortName = "tripatha"`) in `tripatha.spark-<version>-job.jar`. Exposes a fixed 7-column RDF quad + visibility schema `(subject, predicate, object, datatype, language, graph, visibility)` directly over the backend-agnostic `Store` SPI (`hbase`, `accumulo`, and `rocksdb`):
+  - **Predicate pushdown (`SupportsPushDownFilters`):** pushes `EqualTo` on `subject`, `predicate`, `object`+`datatype`, and `graph` directly into `RyaTripleContext` index selection (`spo`/`po`/`osp` range bounds + `ScanSpec.family`).
+  - **Column projection pruning (`SupportsPushDownRequiredColumns`):** skips triple decoding or visibility extraction when not requested.
+  - **Split-aligned parallel partitions (`TripathaScan.sliceRange`):** intersects the pushed `KeyRange` with `TableAdmin.splitRows(tableName, maxPartitions)` in unsigned byte order, assigning one Spark partition per HBase region or Accumulo tablet covering the range.
+  - **Native cell-level visibility (`auths`):** enforces HBase `VisibilityController`, Accumulo `Authorizations`, and RocksDB visibility evaluation inside every partition scanner before rows reach Spark.
+  - **Measured live across BOTH 8-server clusters (`500K` labeled RDF 1.2 triples, 16 pre-splits, `PUBLIC`/`TENANT_A`/`TENANT_B`, 100% identical row counts):**
+
+    | Spark SQL Query (`format("tripatha")`, 8 threads) | Live 8-RS Apache HBase 2.6.6 | Live 8-TS Apache Accumulo 2.1.6 | Exact Rows |
+    |---|---:|---:|---:|
+    | **Q1 Full-store `COUNT(*)` (`17` split-aligned `spo` partitions)** | **3.744 s** (`133,794 rows/s`) | **5.206 s** (`96,222 rows/s`) | **500,957** |
+    | **Q2 Full-store `GROUP BY predicate ORDER BY cnt DESC LIMIT 10`** | **3.943 s** | **5.986 s** | Top: `rdf:type` (`62,770`) |
+    | **Q3 Predicate pushdown (`WHERE predicate = o#datePublished`, `2` `po` partitions)** | **0.933 s** | **3.025 s** | **13,740** |
+    | **Q4 Server-side visibility filtering (`auths=PUBLIC`)** | **1.553 s** (`VisibilityController`) | **2.678 s** (native `Authorizations`) | **394,380** |
+
+  - **Verified:** `TripathaDataSourceV2Test` (local Spark 4.2.1 SQL unit/integration tests on RocksDB covering pushdown plan verification, split slicing, SQL self-joins, and visibility isolation) + live `TripathaSparkSqlBench` runs on 8-RS HBase 2.6.6 and 8-TS Accumulo 2.1.6.
 
 
 **Open questions, for the cluster:**

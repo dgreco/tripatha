@@ -308,6 +308,16 @@ final class BatchedJoinStep implements QueryEvaluationStep {
         private LookupKey currentKey;
         private List<Statement> currentStmts;
         private int stmtIdx;
+        private List<Value> rawValueList;
+        private int rawValueIdx;
+        private int rawSemiJoinLeft;
+        private Resource rawSubj;
+        private IRI rawPred;
+        private Value rawObj;
+        private boolean rawSFree;
+        private boolean rawOFree;
+        private final Value[] spoBuf = new Value[3];
+        private boolean adaptiveStreaming;
         private final AtomicReference<CloseableIteration<BindingSet>> fallback = new AtomicReference<>();
         private volatile boolean closed;
 
@@ -316,6 +326,7 @@ final class BatchedJoinStep implements QueryEvaluationStep {
         }
 
         @Override
+        @SuppressWarnings("unchecked")
         protected BindingSet getNextElement() {
             while (!closed) {
                 final CloseableIteration<BindingSet> fb = fallback.get();
@@ -324,6 +335,25 @@ final class BatchedJoinStep implements QueryEvaluationStep {
                         return fb.next();
                     }
                     closeFallback();
+                }
+                if (rawSemiJoinLeft > 0) {
+                    rawSemiJoinLeft--;
+                    final BindingSet bound = directRight.bindRawValue(currentLeft, false, false, null, rawSubj, rawPred, rawObj);
+                    if (bound != null) {
+                        return bound;
+                    }
+                    continue;
+                }
+                if (rawValueList != null) {
+                    final int size = rawValueList.size();
+                    while (rawValueIdx < size) {
+                        final BindingSet bound = directRight.bindRawValue(currentLeft, rawSFree, rawOFree,
+                                rawValueList.get(rawValueIdx++), rawSubj, rawPred, rawObj);
+                        if (bound != null) {
+                            return bound;
+                        }
+                    }
+                    rawValueList = null;
                 }
                 if (currentStmts != null) {
                     final int size = currentStmts.size();
@@ -343,6 +373,33 @@ final class BatchedJoinStep implements QueryEvaluationStep {
                     final LookupKey key = rowKeys[rowIdx++];
                     if (key == null) {
                         continue; // incompatible term kind (e.g. literal in subject position)
+                    }
+                    final Object adaptive = source.lookupAdaptiveRaw(key.subject(), key.predicate(), key.object());
+                    if (adaptive != null) {
+                        adaptiveStreaming = true;
+                        if (adaptive == AdaptivePredicateCache.NO_MATCH) {
+                            continue;
+                        }
+                        currentLeft = leftRow;
+                        rawSubj = key.subject();
+                        rawPred = key.predicate();
+                        rawObj = key.object();
+                        rawSFree = rawSubj == null;
+                        rawOFree = rawObj == null;
+                        if (adaptive instanceof Integer mult) {
+                            rawSemiJoinLeft = mult.intValue();
+                            continue;
+                        }
+                        if (adaptive instanceof Value v) {
+                            final BindingSet bound = directRight.bindRawValue(currentLeft, rawSFree, rawOFree, v, rawSubj, rawPred, rawObj);
+                            if (bound != null) {
+                                return bound;
+                            }
+                            continue;
+                        }
+                        rawValueList = (List<Value>) adaptive;
+                        rawValueIdx = 0;
+                        continue;
                     }
                     if (batchMap != null) {
                         final List<Statement> stmts = batchMap.get(key);
@@ -371,6 +428,46 @@ final class BatchedJoinStep implements QueryEvaluationStep {
                 batchMap = null;
                 if (closed || !leftRows.hasNext()) {
                     return null;
+                }
+                // Once an adaptive semi-join or predicate table covers this join, stream left rows
+                // directly through the hash map with zero window buffering or LookupKey boxing (O55b/c).
+                if (adaptiveStreaming) {
+                    final BindingSet leftRow = leftRows.next();
+                    final Object adaptive = directRight.lookupAdaptiveForRow(leftRow, spoBuf);
+                    if (adaptive != null) {
+                        if (adaptive == AdaptivePredicateCache.NO_MATCH) {
+                            continue;
+                        }
+                        currentLeft = leftRow;
+                        rawSubj = (Resource) spoBuf[0];
+                        rawPred = (IRI) spoBuf[1];
+                        rawObj = spoBuf[2];
+                        rawSFree = rawSubj == null;
+                        rawOFree = rawObj == null;
+                        if (adaptive instanceof Integer mult) {
+                            rawSemiJoinLeft = mult.intValue();
+                            continue;
+                        }
+                        if (adaptive instanceof Value v) {
+                            final BindingSet bound = directRight.bindRawValue(currentLeft, rawSFree, rawOFree, v, rawSubj, rawPred, rawObj);
+                            if (bound != null) {
+                                return bound;
+                            }
+                            continue;
+                        }
+                        rawValueList = (List<Value>) adaptive;
+                        rawValueIdx = 0;
+                        continue;
+                    }
+                    // Shape changed (e.g. a previously bound variable became unbound): fall back to batching.
+                    adaptiveStreaming = false;
+                    final CloseableIteration<BindingSet> nextRight = directRight.evaluate(leftRow);
+                    fallback.set(nextRight);
+                    if (closed) {
+                        closeFallback();
+                        return null;
+                    }
+                    continue;
                 }
                 final List<BindingSet> nextRows = new ArrayList<>(window);
                 final LookupKey[] nextKeys = new LookupKey[window];
@@ -414,6 +511,8 @@ final class BatchedJoinStep implements QueryEvaluationStep {
         protected void handleClose() {
             closed = true;
             currentStmts = null;
+            rawValueList = null;
+            rawSemiJoinLeft = 0;
             rows = null;
             rowKeys = null;
             batchMap = null;

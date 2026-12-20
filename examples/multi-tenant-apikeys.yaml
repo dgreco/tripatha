@@ -70,3 +70,21 @@ tripatha:
         read-only: false
         allow-request-visibility: true
         allow-admin: true
+
+    # Optional OIDC / JWT Bearer authentication (coexists with static api-keys above).
+    # Verifies RS256/RS384/RS512 and ES256/ES384/ES512 tokens against a cached JWKS endpoint
+    # using pure JDK cryptography (GraalVM Native Image compatible).
+    jwt:
+      enabled: false
+      issuer: "https://idp.example.com/realms/tripatha"
+      jwks-uri: "https://idp.example.com/realms/tripatha/protocol/openid-connect/certs"
+      audience: "tripatha-sparql"
+      principal-claim: "sub"
+      # Claim holding cell-level visibility labels (JSON array or comma-separated string).
+      # Always clamped to the intersection with tripatha.sparql.authorizations above.
+      authorizations-claim: "tripatha_auths"
+      default-visibility-claim: "tripatha_visibility"
+      roles-claim: "roles"
+      read-only-roles: [viewer]
+      admin-roles: [tripatha-admin]
+      jwks-cache-ttl: 10m

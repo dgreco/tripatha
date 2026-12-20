@@ -67,6 +67,7 @@ import org.tripatha.api.persist.RyaDAO;
 import org.tripatha.api.persist.RyaDAOException;
 import org.tripatha.api.resolver.RdfToRyaConversions;
 import org.tripatha.api.resolver.RyaToRdfConversions;
+import org.tripatha.rdftriplestore.evaluation.AdaptivePredicateCache;
 import org.tripatha.rdftriplestore.evaluation.BatchLookup;
 import org.tripatha.rdftriplestore.evaluation.LookupKey;
 import org.tripatha.rdftriplestore.evaluation.PredicateSliceSource;
@@ -266,19 +267,32 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
     }
 
     /**
-     * Returns {@code true} if {@code expr} has subqueries, {@code UNION}, {@code EXISTS}, or
-     * {@code MINUS} blocks that may re-probe the same lookups across blocks (ARCH.md 20.3.20, O52f).
+     * Returns {@code true} if {@code expr} has multiple pattern-owning projection scopes,
+     * {@code UNION}, {@code EXISTS}, or {@code MINUS} blocks that may re-probe the same lookups
+     * across blocks (ARCH.md 20.3.20, O52f; refined in O55b so wrapper projections like
+     * {@code SELECT ... { { SELECT ... GROUP BY ... } } ORDER BY ...} do not trigger multi-block
+     * caching).
      */
     private static boolean hasMultiBlockReuse(final TupleExpr expr) {
         final boolean[] multi = {false};
-        final int[] projections = {0};
+        final int[] patternScopes = {0};
         expr.visit(new org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor<RuntimeException>() {
+            private boolean scopeHasPattern = false;
+
             @Override
             public void meet(final org.eclipse.rdf4j.query.algebra.Projection node) {
-                if (++projections[0] > 1) {
+                final boolean parentHasPattern = scopeHasPattern;
+                scopeHasPattern = false;
+                super.meet(node);
+                if (scopeHasPattern && ++patternScopes[0] > 1) {
                     multi[0] = true;
                 }
-                super.meet(node);
+                scopeHasPattern = parentHasPattern;
+            }
+
+            @Override
+            public void meet(final StatementPattern node) {
+                scopeHasPattern = true;
             }
 
             @Override
@@ -310,10 +324,15 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
             tupleExpr = new QueryRoot(tupleExpr);
         }
 
-        final TripleSource tripleSource = new StoreTripleSource<>(queryConf, ryaDAO, hasMultiBlockReuse(tupleExpr));
         final EvaluationStatistics statistics = queryConf.isUseStats() && rdfEvalStatsDAO != null
                 ? new RdfCloudTripleStoreEvaluationStatistics<>(queryConf, rdfEvalStatsDAO)
                 : new RyaDefaultStatistics();
+        final AdaptivePredicateCache.Stats adaptiveStats = dataset == null
+                && queryConf.getLimit() == null
+                && queryConf.getJoinBatchSize() > 1
+                && statistics instanceof RdfCloudTripleStoreEvaluationStatistics<?> countedStats
+                ? countedStats::cachedPredicateObjectCount : null;
+        final TripleSource tripleSource = new StoreTripleSource<>(queryConf, ryaDAO, hasMultiBlockReuse(tupleExpr), adaptiveStats);
         final InferenceEngine ontology = queryConf.isInfer() && inferenceEngine != null ? inferenceEngine.snapshot() : null;
         final RyaEvaluationStrategy strategy = new RyaEvaluationStrategy(tripleSource, dataset, ontology, statistics,
                 store.getFederatedServiceResolver());
@@ -644,6 +663,7 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
         private final AtomicLong countCacheHits = new AtomicLong();
         private final long queryCacheLimit;
         private final boolean multiBlock;
+        private final AdaptivePredicateCache adaptiveCache;
         private volatile boolean stmtCacheDisabled;
         private volatile boolean countCacheDisabled;
         private long prefetches;
@@ -652,15 +672,29 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
         private long storeLookups;
 
         public StoreTripleSource(final C conf, final RyaDAO<C> ryaDAO) {
-            this(conf, ryaDAO, true);
+            this(conf, ryaDAO, true, null);
         }
 
         public StoreTripleSource(final C conf, final RyaDAO<C> ryaDAO, final boolean multiBlock) {
+            this(conf, ryaDAO, multiBlock, null);
+        }
+
+        public StoreTripleSource(final C conf, final RyaDAO<C> ryaDAO, final boolean multiBlock,
+                final AdaptivePredicateCache.Stats adaptiveStats) {
             this.conf = conf;
             this.ryaDAO = ryaDAO;
             this.multiBlock = multiBlock;
             this.queryStatements = new ConcurrentHashMap<>(multiBlock ? 4096 : 256);
             this.queryCacheLimit = Math.max(0L, (long) conf.getJoinPrefetchLimit() * 2L);
+            if (adaptiveStats != null && this.queryCacheLimit > 0L) {
+                final int lookupCost = ryaDAO instanceof RyaStoreDAO dao
+                        ? (int) Math.round(dao.getStore().capabilities().lookupCost()) : 8;
+                this.adaptiveCache = new AdaptivePredicateCache(adaptiveStats,
+                        (p, o) -> inGraphs(new Resource[0], graph -> pattern(null, p, o, graph)),
+                        getValueFactory(), lookupCost);
+            } else {
+                this.adaptiveCache = null;
+            }
         }
 
         public C getConf() {
@@ -727,20 +761,32 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
          */
         public Batch fetch(final Collection<LookupKey> keys, final Collection<LookupKey> counted, final Supplier<String> reason) {
             final long prefetchLimit = conf.getJoinPrefetchLimit();
-            // Consult the bounded query-scoped cache first so repeated keys across windows or
-            // subqueries (e.g. Cartesian products or shared subqueries) never re-scan the store (O48b).
+            if (adaptiveCache != null && !keys.isEmpty()) {
+                adaptiveCache.observeKeys(keys);
+            }
+            final boolean hasAdaptive = adaptiveCache != null && adaptiveCache.hasTables();
+            // Consult the adaptive semi-join/predicate cache (O55b/O55c) and the bounded query-scoped
+            // cache (O48b) first so repeated or hot-predicate keys never re-scan the store.
             Map<LookupKey, List<Statement>> cachedStmts = null;
             Collection<LookupKey> reqKeys = List.of();
             long hitStatements = 0;
             boolean allStmtsFromCache = false;
             if (!keys.isEmpty()) {
-                if (stmtCacheDisabled || cachedStatementKeys.get() == 0) {
+                if (!hasAdaptive && (stmtCacheDisabled || cachedStatementKeys.get() == 0)) {
                     reqKeys = keys;
                 } else {
                     List<LookupKey> missKeys = null;
                     int hits = 0;
+                    int adaptiveHits = 0;
+                    final boolean checkQueryCache = !stmtCacheDisabled && cachedStatementKeys.get() > 0;
                     for (final LookupKey key : keys) {
-                        final List<Statement> hit = queryStatements.get(key);
+                        if (hasAdaptive && adaptiveCache.isCovered(key)) {
+                            // Answered directly from AdaptivePredicateCache without Statement/HashMap allocation (O55b/c).
+                            adaptiveHits++;
+                            hits++;
+                            continue;
+                        }
+                        final List<Statement> hit = checkQueryCache ? queryStatements.get(key) : null;
                         if (hit != null) {
                             hits++;
                             hitStatements += hit.size();
@@ -756,13 +802,17 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
                         } else {
                             if (missKeys == null) {
                                 missKeys = new ArrayList<>(keys.size());
-                                if (hits > 0) {
-                                    // Backfill earlier hits now that we know this batch is a partial hit.
+                                if (hits > adaptiveHits) {
+                                    // Backfill earlier queryStatements hits now that we know this batch is a partial hit.
                                     cachedStmts = HashMap.newHashMap(keys.size());
                                     int copied = 0;
+                                    final int targetCopies = hits - adaptiveHits;
                                     for (final LookupKey prev : keys) {
-                                        if (copied >= hits) {
+                                        if (copied >= targetCopies) {
                                             break;
+                                        }
+                                        if (hasAdaptive && adaptiveCache.isCovered(prev)) {
+                                            continue;
                                         }
                                         final List<Statement> prevHit = queryStatements.get(prev);
                                         if (prevHit != null) {
@@ -779,9 +829,8 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
                         stmtCacheHits.addAndGet(hits);
                     }
                     if (missKeys == null) {
-                        // 100% cache hit: queryStatements can never be cleared once stmtCacheHits > 0,
-                        // so expose it directly without copying keys into a new HashMap (O53d).
-                        allStmtsFromCache = true;
+                        // 100% cache hit: expose queryStatements directly when any queryStatements hits exist (O53d).
+                        allStmtsFromCache = hits > adaptiveHits;
                         reqKeys = List.of();
                     } else {
                         reqKeys = hits == 0 ? keys : missKeys;
@@ -1020,11 +1069,30 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
             cacheHits++;
         }
 
+        /** Zero-allocation raw lookup into {@link AdaptivePredicateCache}, or {@code null} on miss (O55b). */
+        public Object lookupAdaptiveRaw(final Resource subject, final IRI predicate, final Value object) {
+            if (adaptiveCache == null || !adaptiveCache.hasTables()) {
+                return null;
+            }
+            final Object raw = adaptiveCache.lookupRaw(subject, predicate, object);
+            if (raw != null) {
+                cacheHits++;
+            }
+            return raw;
+        }
+
         /**
          * Returns the backing list of statements if {@code (subject, predicate, object)} (all graphs)
          * is already held in a prefetched batch or the query-scoped cache, else {@code null} (O53a).
          */
         public List<Statement> getCachedStatements(final Resource subject, final IRI predicate, final Value object) {
+            if (adaptiveCache != null && adaptiveCache.hasTables()) {
+                final List<Statement> adaptive = adaptiveCache.lookupExisting(subject, predicate, object);
+                if (adaptive != null) {
+                    cacheHits++;
+                    return adaptive;
+                }
+            }
             if (prefetched.isEmpty() && cachedStatementKeys.get() == 0) {
                 return null;
             }
@@ -1069,6 +1137,13 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
         @Override
         public CloseableIteration<? extends Statement> getStatements(final Resource subject, final IRI predicate,
                 final Value object, final Resource... contexts) throws QueryEvaluationException {
+            if (adaptiveCache != null && adaptiveCache.hasTables() && (contexts == null || contexts.length == 0)) {
+                final List<Statement> adaptive = adaptiveCache.lookupExisting(subject, predicate, object);
+                if (adaptive != null) {
+                    cacheHits++;
+                    return new CloseableIteratorIteration<>(adaptive.iterator());
+                }
+            }
             if (!prefetched.isEmpty() || !queryStatements.isEmpty()) {
                 final LookupKey key = LookupKey.of(subject, predicate, object, contexts);
                 for (final Batch batch : prefetched) {

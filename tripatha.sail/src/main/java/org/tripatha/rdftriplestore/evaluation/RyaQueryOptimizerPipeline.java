@@ -24,8 +24,14 @@ import java.util.List;
 import java.util.ArrayList;
 
 
+import org.tripatha.store.RyaStoreDAO;
+import org.tripatha.store.StoreRdfConfiguration;
 import org.tripatha.store.index.IndexCatalog;
+import org.tripatha.store.index.TextCounts;
+import org.tripatha.store.spi.Auths;
+import org.tripatha.store.trace.StoreTrace;
 import org.tripatha.api.RdfCloudTripleStoreConfiguration;
+import org.tripatha.rdftriplestore.RdfCloudTripleStoreConnection.StoreTripleSource;
 import org.tripatha.rdftriplestore.evaluation.index.IndexSearchOptimizer;
 import org.tripatha.rdftriplestore.evaluation.index.TextQueryValidator;
 import org.tripatha.rdftriplestore.inference.InferenceOptimizer;
@@ -98,9 +104,28 @@ public class RyaQueryOptimizerPipeline implements QueryOptimizerPipeline {
         this.tripleSource = tripleSource;
         this.statistics = statistics;
         this.inference = inference;
-        this.indexSearch = indexes == IndexCatalog.NONE || conf == null ? null : new IndexSearchOptimizer(indexes, conf);
+        this.indexSearch = indexes == IndexCatalog.NONE || conf == null ? null
+                : new IndexSearchOptimizer(indexes, conf, textCounter(indexes, conf, tripleSource));
         this.graphSizes = graphSizes;
         this.conf = conf;
+    }
+
+    private static IndexSearchOptimizer.TextCounter textCounter(final IndexCatalog indexes,
+            final RdfCloudTripleStoreConfiguration conf, final TripleSource tripleSource) {
+        final String countsTable = indexes.textCounts();
+        if (countsTable == null || !conf.isTextCounts()
+                || !(tripleSource instanceof StoreTripleSource<?> source)
+                || !(source.getRyaDAO() instanceof RyaStoreDAO dao)
+                || !(conf instanceof StoreRdfConfiguration storeConf)) {
+            return null;
+        }
+        final Auths auths = storeConf.getStoreAuths();
+        return (word, predicate) -> {
+            try (StoreTrace.Reason why = StoreTrace.reason(
+                    () -> "text index: posting count for \"" + word + "\" for join ordering")) {
+                return TextCounts.count(dao.getStore(), countsTable, word, predicate, auths);
+            }
+        };
     }
 
     @Override
