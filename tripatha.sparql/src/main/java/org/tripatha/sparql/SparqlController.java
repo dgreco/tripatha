@@ -71,16 +71,18 @@ public class SparqlController {
     private final MetricsCollector metrics;
     private final ServiceDescriptionController serviceDescription;
     private final QueryResultCache resultCache;
+    private final AuditLogger audit;
 
     public SparqlController(final SparqlOperations operations, final RyaProperties props, final TraceHub traces,
             final MetricsCollector metrics, final ServiceDescriptionController serviceDescription,
-            final QueryResultCache resultCache) {
+            final QueryResultCache resultCache, final AuditLogger audit) {
         this.operations = operations;
         this.settings = props.sparql();
         this.traces = traces;
         this.metrics = metrics;
         this.serviceDescription = serviceDescription;
         this.resultCache = resultCache;
+        this.audit = audit;
     }
 
     @GetMapping
@@ -95,11 +97,12 @@ public class SparqlController {
             serviceDescription.write(request, params, accept, response);
             return;
         }
-        query(SparqlRequest.single(params, "query"), params, accept, response);
+        query(request, SparqlRequest.single(params, "query"), params, accept, response);
     }
 
     @PostMapping(consumes = MediaType.APPLICATION_FORM_URLENCODED_VALUE)
-    public void postForm(@RequestParam final MultiValueMap<String, String> params,
+    public void postForm(final HttpServletRequest request,
+            @RequestParam final MultiValueMap<String, String> params,
             @RequestHeader(value = HttpHeaders.ACCEPT, required = false) final String accept,
             final HttpServletResponse response) throws IOException {
         final boolean hasQuery = params.containsKey("query");
@@ -108,41 +111,48 @@ public class SparqlController {
             throw new SparqlRequestException(HttpStatus.BAD_REQUEST, "Send exactly one of 'query' or 'update'");
         }
         if (hasQuery) {
-            query(SparqlRequest.single(params, "query"), params, accept, response);
+            query(request, SparqlRequest.single(params, "query"), params, accept, response);
         } else {
-            update(SparqlRequest.single(params, "update"), params);
+            update(request, SparqlRequest.single(params, "update"), params);
             response.setStatus(HttpServletResponse.SC_NO_CONTENT);
         }
     }
 
     @PostMapping(consumes = SPARQL_QUERY)
-    public void postQuery(@RequestBody final String query, @RequestParam final MultiValueMap<String, String> params,
+    public void postQuery(final HttpServletRequest request, @RequestBody final String query,
+            @RequestParam final MultiValueMap<String, String> params,
             @RequestHeader(value = HttpHeaders.ACCEPT, required = false) final String accept,
             final HttpServletResponse response) throws IOException {
-        query(query, params, accept, response);
+        query(request, query, params, accept, response);
     }
 
     @PostMapping(consumes = SPARQL_UPDATE)
-    public ResponseEntity<Void> postUpdate(@RequestBody final String update,
+    public ResponseEntity<Void> postUpdate(final HttpServletRequest request, @RequestBody final String update,
             @RequestParam final MultiValueMap<String, String> params) throws IOException {
-        update(update, params);
+        update(request, update, params);
         return ResponseEntity.noContent().build();
     }
 
-    private void query(final String queryString, final MultiValueMap<String, String> params, final String accept,
+    private void query(final HttpServletRequest httpRequest, final String queryString,
+            final MultiValueMap<String, String> params, final String accept,
             final HttpServletResponse response) throws IOException {
+        final RyaProperties.Sparql eff = ApiKeyPrincipal.effectiveSettings(httpRequest, settings);
         final long t0 = System.nanoTime();
         metrics.queryStarted();
         final String[] status = {"error"};
+        String cacheStatus = null;
+        java.util.List<String> reqAuths = eff.authorizations();
         try {
+            final SparqlRequest request = SparqlRequest.parse(params, eff, false);
+            reqAuths = request.authorizations();
             final boolean tracedRequest = SparqlRequest.optional(params, "trace") != null;
             final boolean useCache = !tracedRequest && resultCache.isCacheable(queryString);
             if (useCache) {
-                final SparqlRequest request = SparqlRequest.parse(params, settings, false);
                 final QueryResultCache.CacheKey key = resultCache.keyOf(queryString, accept, request);
                 final QueryResultCache.Entry cached = resultCache.get(key);
                 if (cached != null) {
                     metrics.cacheHit();
+                    cacheStatus = "HIT";
                     response.setHeader("X-Tripatha-Cache", "HIT");
                     response.setContentType(cached.contentType());
                     response.getOutputStream().write(cached.body());
@@ -151,6 +161,7 @@ public class SparqlController {
                     return;
                 }
                 metrics.cacheMiss();
+                cacheStatus = "MISS";
                 final long gen = resultCache.currentGeneration();
                 response.setHeader("X-Tripatha-Cache", "MISS");
                 final SparqlResults results = new SparqlResults(accept, response, resultCache.maxEntryBytes());
@@ -161,11 +172,12 @@ public class SparqlController {
                 return;
             }
             traced(params, "query", queryString, status, channel -> operations.query(queryString,
-                    SparqlRequest.parse(params, settings, false), new SparqlResults(accept, response), channel));
+                    request, new SparqlResults(accept, response), channel));
         } finally {
             final long elapsedNanos = System.nanoTime() - t0;
             metrics.queryFinished(status[0], elapsedNanos);
-            final long slowThresholdNanos = settings.slowQueryThreshold().toNanos();
+            audit.record(httpRequest, "query", reqAuths, status[0], cacheStatus, elapsedNanos / 1_000_000L, queryString);
+            final long slowThresholdNanos = eff.slowQueryThreshold().toNanos();
             if (slowThresholdNanos > 0 && elapsedNanos >= slowThresholdNanos) {
                 metrics.slowQuery();
                 final String compact = queryString == null ? ""
@@ -176,17 +188,26 @@ public class SparqlController {
         }
     }
 
-    private void update(final String updateString, final MultiValueMap<String, String> params) throws IOException {
-        if (settings.readOnly()) {
+    private void update(final HttpServletRequest httpRequest, final String updateString,
+            final MultiValueMap<String, String> params) throws IOException {
+        final RyaProperties.Sparql eff = ApiKeyPrincipal.effectiveSettings(httpRequest, settings);
+        if (eff.readOnly()) {
             throw new SparqlRequestException(HttpStatus.FORBIDDEN,
-                    "This endpoint is configured as read-only (tripatha.sparql.read-only=true)");
+                    settings.readOnly()
+                            ? "This endpoint is configured as read-only (tripatha.sparql.read-only=true)"
+                            : "This API key is configured as read-only");
         }
+        final long t0 = System.nanoTime();
         final String[] status = {"error"};
+        java.util.List<String> reqAuths = eff.authorizations();
         try {
-            traced(params, "update", updateString, status, channel -> operations.update(updateString,
-                    SparqlRequest.parse(params, settings, true), channel));
+            final SparqlRequest req = SparqlRequest.parse(params, eff, true);
+            reqAuths = req.authorizations();
+            traced(params, "update", updateString, status, channel -> operations.update(updateString, req, channel));
         } finally {
             metrics.updateFinished(status[0]);
+            audit.record(httpRequest, "update", reqAuths, status[0], null, (System.nanoTime() - t0) / 1_000_000L,
+                    updateString);
         }
     }
 

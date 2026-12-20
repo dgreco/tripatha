@@ -21,6 +21,11 @@ tripatha:
     readOnly: false
     existingApiKeySecret: ""
     apiKeySecretKey: "api-key"
+    # Optional Secret containing a Spring Boot YAML file defining multi-tenant
+    # tripatha.sparql.api-keys.<name>.* entries (mounted read-only at /etc/tripatha/apikeys)
+    existingApiKeysConfigSecret: ""
+    apiKeysConfigSecretKey: "application.yaml"
+    auditLog: false
     corsAllowedOrigins: []
     backupDir: ""
     backupRetain: 7

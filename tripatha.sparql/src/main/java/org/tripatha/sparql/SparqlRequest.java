@@ -42,7 +42,7 @@ record SparqlRequest(int timeoutSeconds, List<String> authorizations, String vis
             throw new SparqlRequestException(HttpStatus.FORBIDDEN,
                     "'auths' may only narrow the endpoint's configured authorizations");
         }
-        final String visibility = optional(params, "visibility");
+        String visibility = optional(params, "visibility");
         if (visibility != null) {
             if (!write) {
                 throw new SparqlRequestException(HttpStatus.BAD_REQUEST, "'visibility' only applies to updates");
@@ -55,6 +55,8 @@ record SparqlRequest(int timeoutSeconds, List<String> authorizations, String vis
             } catch (final IllegalArgumentException e) {
                 throw new SparqlRequestException(HttpStatus.BAD_REQUEST, "Invalid visibility expression: " + visibility);
             }
+        } else if (write && settings.defaultVisibility() != null && !settings.defaultVisibility().isBlank()) {
+            visibility = settings.defaultVisibility();
         }
         return new SparqlRequest(timeout(params, settings), requested, visibility,
                 graphs(params, write ? "using-graph-uri" : "default-graph-uri"),
