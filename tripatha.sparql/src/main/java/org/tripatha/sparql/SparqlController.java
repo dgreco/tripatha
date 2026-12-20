@@ -70,14 +70,17 @@ public class SparqlController {
     private final TraceHub traces;
     private final MetricsCollector metrics;
     private final ServiceDescriptionController serviceDescription;
+    private final QueryResultCache resultCache;
 
     public SparqlController(final SparqlOperations operations, final RyaProperties props, final TraceHub traces,
-            final MetricsCollector metrics, final ServiceDescriptionController serviceDescription) {
+            final MetricsCollector metrics, final ServiceDescriptionController serviceDescription,
+            final QueryResultCache resultCache) {
         this.operations = operations;
         this.settings = props.sparql();
         this.traces = traces;
         this.metrics = metrics;
         this.serviceDescription = serviceDescription;
+        this.resultCache = resultCache;
     }
 
     @GetMapping
@@ -132,6 +135,31 @@ public class SparqlController {
         metrics.queryStarted();
         final String[] status = {"error"};
         try {
+            final boolean tracedRequest = SparqlRequest.optional(params, "trace") != null;
+            final boolean useCache = !tracedRequest && resultCache.isCacheable(queryString);
+            if (useCache) {
+                final SparqlRequest request = SparqlRequest.parse(params, settings, false);
+                final QueryResultCache.CacheKey key = resultCache.keyOf(queryString, accept, request);
+                final QueryResultCache.Entry cached = resultCache.get(key);
+                if (cached != null) {
+                    metrics.cacheHit();
+                    response.setHeader("X-Tripatha-Cache", "HIT");
+                    response.setContentType(cached.contentType());
+                    response.getOutputStream().write(cached.body());
+                    response.flushBuffer();
+                    status[0] = "ok";
+                    return;
+                }
+                metrics.cacheMiss();
+                final long gen = resultCache.currentGeneration();
+                response.setHeader("X-Tripatha-Cache", "MISS");
+                final SparqlResults results = new SparqlResults(accept, response, resultCache.maxEntryBytes());
+                traced(params, "query", queryString, status, channel -> operations.query(queryString, request, results, channel));
+                if ("ok".equals(status[0]) && results.capturedBytes() != null) {
+                    resultCache.put(key, results.capturedContentType(), results.capturedBytes(), gen);
+                }
+                return;
+            }
             traced(params, "query", queryString, status, channel -> operations.query(queryString,
                     SparqlRequest.parse(params, settings, false), new SparqlResults(accept, response), channel));
         } finally {
@@ -139,6 +167,7 @@ public class SparqlController {
             metrics.queryFinished(status[0], elapsedNanos);
             final long slowThresholdNanos = settings.slowQueryThreshold().toNanos();
             if (slowThresholdNanos > 0 && elapsedNanos >= slowThresholdNanos) {
+                metrics.slowQuery();
                 final String compact = queryString == null ? ""
                         : queryString.replaceAll("\\s+", " ").trim();
                 final String snippet = compact.length() > 300 ? compact.substring(0, 300) + "..." : compact;

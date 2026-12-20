@@ -137,6 +137,42 @@
       ],
       "title": "Cumulative Requests by Status",
       "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 20 },
+      "id": 9,
+      "targets": [
+        { "expr": "rate(tripatha_slow_queries_total[5m])", "legendFormat": "slow queries/s", "refId": "A" },
+        { "expr": "rate(tripatha_queries_rejected_total[5m])", "legendFormat": "rejected (503)/s", "refId": "B" }
+      ],
+      "title": "Guardrails & Slow Queries",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 20 },
+      "id": 10,
+      "targets": [
+        { "expr": "tripatha_result_cache_requests_total{outcome=\"hit\"}", "legendFormat": "cache hits", "refId": "A" },
+        { "expr": "tripatha_result_cache_requests_total{outcome=\"miss\"}", "legendFormat": "cache misses", "refId": "B" }
+      ],
+      "title": "SPARQL Result Cache",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 20 },
+      "id": 11,
+      "targets": [
+        { "expr": "tripatha_backups_total{status=\"ok\"}", "legendFormat": "backups ok", "refId": "A" },
+        { "expr": "tripatha_backups_total{status=\"error\"}", "legendFormat": "backups error", "refId": "B" }
+      ],
+      "title": "Online Checkpoint Backups",
+      "type": "timeseries"
     }
   ],
   "refresh": "5s",

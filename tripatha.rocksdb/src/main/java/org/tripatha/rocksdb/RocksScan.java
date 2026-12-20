@@ -74,7 +74,7 @@ final class RocksScan implements CellScanner {
                 upper[upper.length - 1] = 1; // esc(row) 00 01 family 01: above every key of the family
                 bounds.add(new byte[][] {lower, upper});
             } else {
-                bounds.add(new byte[][] {RocksCodec.lowerBound(r), RocksCodec.upperBound(r)});
+                bounds.add(RocksCodec.bounds(r));
             }
         }
         // Store.batchScan returns cells in no particular order: sorting ranges monotonically improves
