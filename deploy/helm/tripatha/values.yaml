@@ -19,12 +19,23 @@ tripatha:
     authorizations: ""
     allowRequestVisibility: false
     readOnly: false
+    existingApiKeySecret: ""
+    apiKeySecretKey: "api-key"
     corsAllowedOrigins: []
     backupDir: ""
+    maxConcurrentQueries: 0
+    slowQueryThreshold: "0s"
     queryTimeout: "60s"
     maxQueryTimeout: "300s"
   # Extra CLI arguments appended verbatim (e.g. --tripatha.join-batch-size=1000)
   extraArgs: []
+
+backupCronJob:
+  enabled: false
+  schedule: "0 2 * * *"
+  image: curlimages/curl:8.12.1
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
 
 # Native executable heap sizing (-Xms should equal -Xmx for Serial GC)
 heap: "1g"

@@ -208,6 +208,8 @@ public record RyaProperties(
      * @param apiKey optional shared secret required via {@code Authorization: Bearer <key>} or {@code X-API-Key: <key>} on {@code /sparql/**} and {@code /admin/**}.
      * @param corsAllowedOrigins optional CORS allowed origins for {@code /sparql/**} and {@code /metrics}.
      * @param backupDir optional directory under which {@code POST /admin/backup} creates online checkpoints (empty disables online backup).
+     * @param maxConcurrentQueries optional cap on concurrently executing SPARQL queries ({@code 0} = unlimited; excess requests receive HTTP 503).
+     * @param slowQueryThreshold optional duration threshold above which completed queries are logged as warnings ({@code 0s} = disabled).
      */
     public record Sparql(
             @DefaultValue List<String> authorizations,
@@ -219,7 +221,9 @@ public record RyaProperties(
             @DefaultValue("false") boolean readOnly,
             @DefaultValue("") String apiKey,
             @DefaultValue List<String> corsAllowedOrigins,
-            @DefaultValue("") String backupDir) {
+            @DefaultValue("") String backupDir,
+            @DefaultValue("0") int maxConcurrentQueries,
+            @DefaultValue("0s") Duration slowQueryThreshold) {
         public Sparql {
             authorizations = List.copyOf(authorizations);
             corsAllowedOrigins = corsAllowedOrigins == null ? List.of() : List.copyOf(corsAllowedOrigins);
@@ -232,6 +236,9 @@ public record RyaProperties(
             }
             checkTimeout("query-timeout", queryTimeout);
             checkTimeout("max-query-timeout", maxQueryTimeout);
+            Assert.isTrue(maxConcurrentQueries >= 0, "tripatha.sparql.max-concurrent-queries must be nonnegative");
+            Assert.isTrue(slowQueryThreshold != null && !slowQueryThreshold.isNegative(),
+                    "tripatha.sparql.slow-query-threshold must be nonnegative");
         }
 
         private static void checkTimeout(final String name, final Duration duration) {
