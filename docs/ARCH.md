@@ -3744,17 +3744,21 @@ At 10^12 what must not happen is a client reading billions of cells to keep a fe
   | On disk, gz | 22.5 / 22.8 | 21.6 / 21.6 (−4 / −5 %) |
 
   Scanning and decoding didn't change beyond noise. The files already store each key's shared prefix with the previous key once, and compress the rest, so the disk barely moves. The bar was 20 % on disk or 1.5 times the scan speed, so they aren't built. They would be worth another look if a cluster shows lookups bound by cache misses. On HBase, its `FAST_DIFF` block encoding keeps cached blocks prefix-encoded without a format change.
-- **Dictionary encoding** (O11, with a measurement to come first): replacing terms by integer IDs, as QLever and Oxigraph do.
-  - **Disk:** the statement tables send 446 bytes per triple but store about 21 each, compressed about 7 times. IDs plus a dictionary of up to 450 billion terms are estimated at 60 to 75 bytes per triple, against 63 today: about even, because most terms are literals that occur once.
-  - **What IDs would gain:** fewer bytes sent, more statements per cached block, cheaper key comparisons and hashing (where Oxigraph wins its four WatDiv templates, 20.2.6).
-  - **What they would cost:**
-    - one more batched lookup per join batch to decode, against a mostly cold table;
-    - a read before every write of a new term;
-    - labels on dictionary cells, since a term may not be revealed to those who can't see its statements;
-    - numbers, dates and triple terms kept inline, since range filters need value order;
-    - sequential IDs make a hot spot at the end of `spo`, and 64-bit hashes collide among 450 billion terms;
-    - a new storage format.
-  - **The decision:** a spike on a 1B-triple sample decides. Go only for at least 30 % less disk, or twice the scan speed, with the label design accepted.
+- **Dictionary encoding** (O11, **measured and rejected**, 2026-12-20, `DictionarySpike`, [Phase 8.34](../PERFORMANCE-REVIEW.md#phase-834-o11-dictionary-encoding-spike-measured-and-rejected--keep-inline-full-terms)): replacing IRIs and string literals with integer IDs (keeping numbers, dates, booleans, and triple terms inline for range scans), tested head-to-head against current inline `WholeRowTripleResolver` on four 1.5M-triple datasets (Tripatha's 1B-shaped `EntityGenerator` unlabelled and with 3 visibility labels, `WatDiv-SF100`, and `BSBM-10M`) using real Accumulo `RFile` (`gz`) and compacted RocksDB SSTs:
+  - **Bar:** go only for `≥ 30%` less disk OR `≥ 2.0×` scan speed, with the label design accepted.
+  - **Measured (Accumulo RFile `gz` B/triple, `spo+po+osp` + dictionary tables):**
+
+    | Dataset (1.5M triples) | Inline (baseline) | `Hash128` + `id2term` (distributed-safe) | `Seq64` + `id2term` + `term2id` (idealized lower bound) |
+    |---|---:|---:|---:|
+    | Synthetic 1B-shaped (unlabelled) | **63.4 B/t** | 82.6 B/t (**+30.1% larger**) | 39.2 B/t (−38.3%) |
+    | Synthetic 1B-shaped (3 labels) | **67.2 B/t** | 87.2 B/t (**+29.7% larger**) | 44.0 B/t (−34.4%) |
+    | WatDiv SF100 (1.43 triples/term) | **59.3 B/t** | 100.2 B/t (**+69.0% larger**) | 48.0 B/t (−19.0%) |
+    | BSBM 10M (4.34 triples/term) | **59.8 B/t** | 76.4 B/t (**+27.7% larger**) | 40.3 B/t (−32.5%) |
+
+  - **Why `Hash128` loses on RFile disk:** 128-bit content hashes (required to avoid both 64-bit birthday collisions at `4.5×10¹¹` terms and central ID-allocator hotspots) are maximum-entropy random bytes that defeat RFile prefix compression and `gz`, whereas full inline IRIs compress 6–12×; adding `id2term` (`20.8–33.2 B/t`) makes `Hash128` **+28% to +69% larger** on disk than inline terms.
+  - **Measured scan & lookup speed (compacted RocksDB, warm cache):** even **without** `id2term` decoding (pure ID-only intermediate scan/lookup), speedups were only `1.20–1.61×` (`Hash128`) and `0.99–1.34×` (`Seq64`) — missing the `2.0×` bar. Once `id2term` decoding is included to materialize output terms, both variants ran **1.4–5.6× slower** than inline (`Hash128`: `0.18–0.54×`; `Seq64`: `0.38–0.72×`), and distributed clusters would additionally pay a cold network round trip to `id2term`.
+  - **Label & write-path cost:** under 3 visibility labels, `id2term` grew **+29%** (`1.29×` cells) to guard shared terms per label, and deleting statements cannot safely purge dictionary entries without global reference counting (risking lingering secret strings). `Seq64` also requires a distributed read-before-write allocator and creates an append hotspot at the end of `spo`.
+  - **Decision:** **Rejected.** Keep Tripatha's inline full-term encoding (`WholeRowTripleResolver` + RFile prefix/`gz` compression + `O52a` in-place decoding + `O53` direct prefetched joins).
 
 **Not started:**
 - **An analytics engine** (O12): no single process can stream a large share of 10^12 rows interactively. Whole-store analytics would mean Spark or Trino reading the tables, with filters and partial aggregates pushed down. The target workload doesn't need it.

@@ -153,7 +153,7 @@ Tripatha is built to run on distributed stores, Accumulo and HBase clusters, wit
 **What Tripatha carries that the others don't.** Everything in it is designed so that the same plan holds on a cluster of servers:
 - **A storage interface three backends share.** Each call is one native operation of a distributed sorted store (a range scan, a batch of ranges, a write), and the query engine works on generic labelled cells, not on structures only one machine could hold.
 - **A visibility label on every statement,** checked on every cell read, with the same meaning on every backend.
-- **Terms stored whole in every key,** with no dictionary of integer IDs. At 10^12 triples a dictionary would hold hundreds of billions of terms, and whether one pays there is an open decision (ARCH.md 20.8, O11).
+- **Terms stored whole in every key,** with no dictionary of integer IDs. The [O11 dictionary-encoding spike](docs/ARCH.md#208-not-done-and-why) measured both 128-bit hash IDs and 64-bit sequential IDs on Accumulo RFiles and RocksDB and rejected dictionary encoding (`Hash128` grew RFiles `+28%` to `+69%`, and `id2term` decoding slowed scans `1.4–5.6×`).
 - **Every statement three times** (`spo`, `po`, `osp`), plus cardinality counters and an entity index, all kept up to date on every write: it takes updates online.
 - **RDF4J's evaluation,** binding set by binding set.
 
