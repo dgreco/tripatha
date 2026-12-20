@@ -18,18 +18,28 @@ package org.tripatha.sparql;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import org.eclipse.rdf4j.common.exception.ValidationException;
+import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Model;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Statement;
+import org.eclipse.rdf4j.model.impl.LinkedHashModel;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.RDF;
+import org.eclipse.rdf4j.model.vocabulary.RDF4J;
+import org.eclipse.rdf4j.model.vocabulary.SHACL;
 import org.eclipse.rdf4j.query.Operation;
 import org.eclipse.rdf4j.query.Query;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.Update;
 import org.eclipse.rdf4j.query.impl.SimpleDataset;
+import org.eclipse.rdf4j.repository.RepositoryException;
 import org.eclipse.rdf4j.repository.RepositoryResult;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
@@ -39,6 +49,8 @@ import org.eclipse.rdf4j.rio.RDFParseException;
 import org.eclipse.rdf4j.rio.RDFParser;
 import org.eclipse.rdf4j.rio.Rio;
 import org.eclipse.rdf4j.rio.helpers.AbstractRDFHandler;
+import org.eclipse.rdf4j.sail.memory.MemoryStore;
+import org.eclipse.rdf4j.sail.shacl.ShaclSail;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 
@@ -50,6 +62,7 @@ import org.tripatha.api.persist.RyaDAO;
 import org.tripatha.api.resolver.RdfToRyaConversions;
 import org.tripatha.rdftriplestore.RdfCloudTripleStore;
 import org.tripatha.rdftriplestore.RdfCloudTripleStoreConnection;
+import org.tripatha.store.RyaStoreDAO;
 import org.tripatha.store.trace.StoreTrace;
 
 /** Owns each connection through evaluation, including streaming the last result. */
@@ -272,6 +285,86 @@ final class SparqlOperations {
             conn.clear(contexts);
         }
         return ingest(input, format, baseUri, graph, true, visibility);
+    }
+
+    /** Result of SHACL validation against an ad-hoc shapes graph. */
+    record ShaclReport(boolean conforms, Model reportModel) {
+    }
+
+    private static final int MAX_SHACL_STATEMENTS = 1_000_000;
+
+    /**
+     * Validates visible store statements (all graphs when {@code defaultOnly} is false and
+     * {@code graph} is null; default graph only when {@code defaultOnly} is true; or named
+     * {@code graph}) against SHACL shapes parsed from {@code shapesInput}.
+     */
+    ShaclReport validateShacl(final InputStream shapesInput, final RDFFormat shapesFormat, final String baseUri,
+            final IRI graph, final boolean defaultOnly, final SparqlRequest request) throws IOException {
+        final Model shapes;
+        try {
+            shapes = Rio.parse(shapesInput, baseUri, shapesFormat);
+        } catch (final RDFParseException e) {
+            throw new SparqlRequestException(HttpStatus.BAD_REQUEST,
+                    "Malformed SHACL shapes (" + shapesFormat.getName() + "): " + e.getMessage());
+        }
+
+        final Resource[] contexts = graph != null ? new Resource[] { graph }
+                : defaultOnly ? new Resource[] { null } : new Resource[0];
+        final List<Statement> data = new ArrayList<>();
+        try (SailRepositoryConnection conn = repository.getConnection()) {
+            configureConnection(conn, request, false);
+            try (RepositoryResult<Statement> stmts = conn.getStatements(null, null, null, false, contexts)) {
+                while (stmts.hasNext()) {
+                    if (data.size() >= MAX_SHACL_STATEMENTS) {
+                        throw new SparqlRequestException(HttpStatus.PAYLOAD_TOO_LARGE,
+                                "SHACL validation target exceeds " + MAX_SHACL_STATEMENTS + " statements; scope with ?graph=<iri>");
+                    }
+                    data.add(stmts.next());
+                }
+            }
+        }
+
+        final ShaclSail shaclSail = new ShaclSail(new MemoryStore());
+        final SailRepository shaclRepo = new SailRepository(shaclSail);
+        shaclRepo.init();
+        try (SailRepositoryConnection shaclConn = shaclRepo.getConnection()) {
+            shaclConn.begin();
+            shaclConn.add(shapes, RDF4J.SHACL_SHAPE_GRAPH);
+            shaclConn.commit();
+
+            shaclConn.begin();
+            for (final Statement st : data) {
+                shaclConn.add(st.getSubject(), st.getPredicate(), st.getObject());
+            }
+            try {
+                shaclConn.commit();
+                final SimpleValueFactory vf = SimpleValueFactory.getInstance();
+                final Model ok = new LinkedHashModel();
+                ok.setNamespace("sh", SHACL.NAMESPACE);
+                final BNode report = vf.createBNode();
+                ok.add(report, RDF.TYPE, SHACL.VALIDATION_REPORT);
+                ok.add(report, SHACL.CONFORMS, vf.createLiteral(true));
+                return new ShaclReport(true, ok);
+            } catch (final RepositoryException e) {
+                if (e.getCause() instanceof ValidationException ve) {
+                    return new ShaclReport(false, ve.validationReportAsModel());
+                }
+                throw e;
+            }
+        } finally {
+            shaclRepo.shutDown();
+        }
+    }
+
+    /** Creates an online store checkpoint at {@code target} when supported by the backend (e.g. RocksDB). */
+    boolean backup(final Path target) {
+        if (!(repository.getSail() instanceof RdfCloudTripleStore<?> sail)) {
+            throw new IllegalStateException("Not a Tripatha repository");
+        }
+        if (sail.getRyaDAO() instanceof RyaStoreDAO dao) {
+            return dao.checkpoint(target);
+        }
+        return false;
     }
 
     private static RdfCloudTripleStoreConfiguration configureConnection(final SailRepositoryConnection conn,

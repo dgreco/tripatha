@@ -134,6 +134,16 @@ public interface Store extends AutoCloseable {
         return false;
     }
 
+    /**
+     * Creates an online point-in-time checkpoint at {@code target} when the backend supports local
+     * snapshots (such as RocksDB {@code Checkpoint}), without pausing reads or writes.
+     *
+     * @return {@code true} if the checkpoint was created, or {@code false} when unsupported.
+     */
+    default boolean checkpoint(final java.nio.file.Path target) {
+        return false;
+    }
+
     /** Releases what the store opened itself. A client supplied by the caller stays open. */
     @Override
     void close();
