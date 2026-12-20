@@ -41,11 +41,13 @@ public class QueryTimeoutIT extends RyaSailITBase {
     /** Nodes, each linked to every node by each of three predicates. */
     private static final int NODES = 60;
     /**
-     * A chain, so that each row looks the next pattern up in the store (a product of unrelated
-     * patterns is read once and joined in memory): 60⁴ rows and about 216,000 lookups, which no
-     * backend answers within the second the query gets.
+     * A 4-hop chain over the same 3 predicates, so that each row looks the next pattern up in the
+     * store (a product of unrelated patterns is read once and joined in memory): 60⁵ (777.6M) rows,
+     * which no backend answers within the 1-second time limit even with ArrayBindingSet and query
+     * lookup caching (O48b + O51).
      */
-    private static final String CHAIN = "SELECT * WHERE { ?a <urn:p0> ?b . ?b <urn:p1> ?c . ?c <urn:p2> ?d }";
+    private static final String CHAIN =
+            "SELECT * WHERE { ?a <urn:p0> ?b . ?b <urn:p1> ?c . ?c <urn:p2> ?d . ?d <urn:p0> ?e }";
 
     private SailRepository repo;
 
