@@ -31,7 +31,8 @@ class MetricsCollectorTest {
         return new RyaProperties("rocksdb", null, new RyaProperties.HBase(List.of(), Map.of(), "tripatha_labels", "coprocessor", null, null),
                 new RyaProperties.RocksDB("/tmp/tripatha-test"), "tripatha_", false, Duration.ofMinutes(5), true, 1000, true, false,
                 null, null, null, null, true, null, true, false, List.of(), false, false, null, true, false,
-                new RyaProperties.Sparql(List.of(), "", false, Duration.ofSeconds(120), Duration.ofMinutes(30), true));
+                new RyaProperties.Sparql(List.of(), "", false, Duration.ofSeconds(120), Duration.ofMinutes(30), true,
+                        false, "", List.of(), ""));
     }
 
     @Test

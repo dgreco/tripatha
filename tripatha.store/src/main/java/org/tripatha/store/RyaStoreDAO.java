@@ -156,6 +156,14 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
         return isInitialized.get();
     }
 
+    /** Flushes pending writes and creates an online store checkpoint if the backend supports it. */
+    public boolean checkpoint(final java.nio.file.Path target) {
+        if (isInitialized.get()) {
+            flush();
+        }
+        return store != null && store.checkpoint(target);
+    }
+
     @Override
     public synchronized void init() {
         if (isInitialized.get()) {

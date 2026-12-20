@@ -63,8 +63,8 @@ import org.tripatha.rdftriplestore.utils.FixedStatementPattern;
 final class JoinSeedOptimizer implements QueryOptimizer {
     private static final int MIN_PATTERNS = 3;
     private static final int MAX_PATTERNS = 12;
-    /** Only consider alternate seeds within this factor of the smallest pattern's cardinality. */
-    private static final double MAX_SEED_RATIO = 10.0;
+    /** Only consider alternate seeds within this factor of the smallest pattern's cardinality (O49a). */
+    private static final double MAX_SEED_RATIO = 25.0;
     /** Relative cost of one batched store lookup vs one sequential scan row. */
     private static final double LOOKUP_COST = 8.0;
     /** Rewrite only when an alternate seed beats the current order by at least 30%. */
@@ -304,9 +304,11 @@ final class JoinSeedOptimizer implements QueryOptimizer {
             return null;
         }
         if (unboundCount == 0) {
-            // Check / semi-join filter: all variables already bound.
+            // Check / semi-join filter: all variables already bound. Floor selectivity at 0.05 so
+            // schema checks (e.g. ?pt a bsbm:ProductType against 1M rdf:type) do not pretend to
+            // eliminate 99.9% of rows (O49).
             final double denom = Math.max(Math.max(maxBoundDom, p.card), 1.0);
-            final double selectivity = Math.min(1.0, p.card / denom);
+            final double selectivity = Math.max(0.05, Math.min(1.0, p.card / denom));
             final double nextRows = Math.max(1.0, rows * selectivity);
             final double stepCost = rows * LOOKUP_COST + nextRows;
             return new Step(0, nextRows, p.card, stepCost);
@@ -319,8 +321,8 @@ final class JoinSeedOptimizer implements QueryOptimizer {
             final double fanout = p.card > domS ? Math.min(4.0, Math.max(1.0, p.card / Math.max(domS, 1.0))) : 1.0;
             nextRows = rows * fanout;
         } else {
-            // Reverse (object-bound) lookup: scales with geometric mean of input rows and edge cardinality.
-            nextRows = Math.min(p.card, Math.max(rows, Math.sqrt(rows * p.card)));
+            // Reverse (object-bound) lookup: skewed fan-out scales super-linearly with edge cardinality (O49).
+            nextRows = Math.min(p.card, Math.max(rows, Math.pow(rows, 0.4) * Math.pow(p.card, 0.6)));
         }
         final double stepCost = rows * LOOKUP_COST + nextRows;
         return new Step(1, nextRows, p.card, stepCost);
