@@ -1,5 +1,24 @@
 # Tripatha performance review
 
+## Phase 8.29 O51 ArrayBindingSet, SWAR escaping & zero-resize batch lookups (9.38× vs Oxigraph), explain, backup retention, health, and gzip
+
+**20 December 2026 · Client `1.1.12-SNAPSHOT` (Oracle GraalVM 25 PGO native executable, RocksDB)**
+
+**O51 eliminates four general-purpose CPU bottlenecks identified in JFR profiles of `B08-02` and `B01-02`: activating RDF4J 6's `ArrayBindingBasedQueryEvaluationContext` by preserving `QueryRoot` in `strategy.precompile(...)` (plus O(1) slot-based `LookupExtractor` and cardinality preservation across `findAllVariablesUsedInQuery`, `O51d`), single-pass 64-bit SWAR zero-byte escaping in `RocksCodec` (`O51a`), cached `LookupKey.hashCode()` + direct `strategy.getLayout()` + pre-sized maps/zero-copy chunk merge in `BatchLookup` (`O51b`), and 2-key `GROUP BY` + `MIN`/`MAX` support in `FastGroupStep` (`O51c`). Across BSBM BI (`10.1M` triples), every comparable template improved (`0` row-count mismatches across all 39 succeeded queries), cutting overall geo-mean p50 from `67.3` to `57.0 ms` (`1.18×` faster than O50, now `9.38×` faster than Oxigraph's `534.0 ms` and within `1.47×` of QLever's `38.9 ms`; all 39 succeeded queries `77.7 → 67.0 ms`), with `B04` dropping `94.9 → 68.8 ms` (`3.20×` faster than QLever), `B02` `13.9 → 11.3 ms` (`8.11×` faster than QLever, `1,218×` vs Oxigraph), `B05` `13.7 → 10.7 ms` (`2.35×` faster than QLever), and `B08` `1,457.5 → 1,228.0 ms` (`2.46×` vs Oxigraph), while BSBM Explore `E05` improved `18.4 → 15.0 ms`. Alongside O51, Tripatha adds `GET`/`POST /sparql/explain` + YASGUI **Explain** dialog, `GET /admin/backups` + `tripatha.sparql.backup-retain` automatic pruning, lightweight `GET /health` & `GET /ready` probes (wired into the Helm `StatefulSet`), and HTTP `gzip` response compression.**
+
+### BSBM BI after O51 (`compare-20261220-095720.md`, 10.1M triples)
+
+| Template | Comparable | Tripatha O50 (ms) | Tripatha O51 (ms) | Oxigraph 0.5.14 (ms) | QLever v0.7.0 (ms) | O50 / O51 | Oxigraph / O51 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `B01` (multi-country reviews) | 3/3 | 388.5 | **327.4** | 1,771.2 | **15.4** | **1.19×** | **5.41×** |
+| `B02` (shared features) | 3/3 | 13.9 | **11.3** | 13,774.6 | 91.8 | **1.23×** | **1,218.0×** (**8.11×** vs QLever) |
+| `B03` (bounded `xsd:date`) | 3/3 | 52.4 | **47.4** | 2,312.9 | **6.4** | **1.11×** | **48.79×** |
+| `B04` (feature price ratio) | 2/3 | 94.9 | **68.8** | 621.6 | 220.2 | **1.38×** | **9.04×** (**3.20×** vs QLever) |
+| `B05` (country ratings) | 3/3 | 13.7 | **10.7** | 16.1 | 25.1 | **1.28×** | **1.51×** (**2.35×** vs QLever) |
+| `B06` (reviewer avg ratio) | 3/3 | 13.2 | **13.1** | **7.7** | 13.5 | 1.01× | 0.58× (**1.03×** vs QLever) |
+| `B08` (vendor price ratio) | 3/3 | 1,457.5 | **1,228.0** | 3,019.2 | **354.2** | **1.19×** | **2.46×** |
+| **Overall geo-mean p50** | **20/24** | 67.3 | **57.0** | 534.0 | **38.9** | **1.18×** | **9.38×** |
+
 ## Phase 8.28 O50 top-K order heap & FastGroupStep (7.93× vs Oxigraph), Service Description, OpenAPI 3.1, guardrails, and UI polish
 
 **20 December 2026 · Client `1.1.11-SNAPSHOT` (Oracle GraalVM 25 PGO native executable, RocksDB)**

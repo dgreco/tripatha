@@ -122,20 +122,22 @@ public final class BatchLookup {
             final C conf, final Collection<LookupKey> keys, final long limit) {
         final RyaTripleContext tripleContext = RyaTripleContext.getInstance(conf);
         final Map<GroupId, Group> groups = new LinkedHashMap<>();
+        final Collection<LookupKey> unique = keys instanceof Set<LookupKey> ? keys : new LinkedHashSet<>(keys);
+        final int expected = unique.size();
         // A key asked for twice is answered once: its statements would otherwise be given to it twice.
-        for (final LookupKey key : new LinkedHashSet<>(keys)) {
+        for (final LookupKey key : unique) {
             final Target target = Target.of(key);
             if (target == null) {
                 continue; // not something a single lookup would be asked for, or a full scan
             }
-            final TABLE_LAYOUT layout = layoutOf(tripleContext, target.pattern, conf);
+            final TABLE_LAYOUT layout = layoutOf(tripleContext, target.pattern);
             if (layout == null) {
                 continue;
             }
-            groups.computeIfAbsent(new GroupId(layout, target.namedGraph), g -> new Group(g.layout())).add(key, target);
+            groups.computeIfAbsent(new GroupId(layout, target.namedGraph), g -> new Group(g.layout(), expected)).add(key, target);
         }
 
-        final Map<LookupKey, List<Statement>> results = new HashMap<>();
+        final Map<LookupKey, List<Statement>> results = HashMap.newHashMap(expected);
         long held = 0;
         final boolean subjectRanges = conf.isJoinSubjectRanges();
         for (final Map.Entry<GroupId, Group> e : groups.entrySet()) {
@@ -180,27 +182,34 @@ public final class BatchLookup {
      */
     public static <C extends RdfCloudTripleStoreConfiguration> Map<LookupKey, Long> count(final RyaDAO<C> dao, final C conf,
             final Collection<LookupKey> keys) {
-        final Map<List<Object>, List<RyaStatement>> patterns = new LinkedHashMap<>();
-        final Map<List<Object>, Map<List<Object>, List<LookupKey>>> byPath = new LinkedHashMap<>();
-        for (final LookupKey key : new LinkedHashSet<>(keys)) {
+        final Collection<LookupKey> unique = keys instanceof Set<LookupKey> ? keys : new LinkedHashSet<>(keys);
+        final int expected = unique.size();
+        final Map<CountGroupKey, List<RyaStatement>> patterns = new LinkedHashMap<>();
+        final Map<CountGroupKey, Map<PathKey, List<LookupKey>>> byPath = new LinkedHashMap<>();
+        for (final LookupKey key : unique) {
             final Target target = Target.of(key);
             if (target == null || !target.shape().subject() || target.shape().object() || target.shape().defaultGraphOnly()) {
                 continue;
             }
             // A bound subject and a free object: an spo range, its subject then its predicate.
             final TABLE_LAYOUT layout = TABLE_LAYOUT.SPO;
-            final List<Object> path = target.projection().predicate() == null ? List.of(target.projection().subject())
-                    : List.of(target.projection().subject(), target.projection().predicate());
+            final String pred = target.projection().predicate();
+            final int pathLen = pred == null ? 1 : 2;
+            final PathKey path = new PathKey(target.projection().subject(), pred, null);
             // Its patterns share one context, which the count's spec takes (null for any graph).
-            final List<Object> group = java.util.Arrays.asList(layout, target.namedGraph(), path.size());
-            final Map<List<Object>, List<LookupKey>> paths = byPath.computeIfAbsent(group, g -> new LinkedHashMap<>());
-            if (!paths.containsKey(path)) {
-                patterns.computeIfAbsent(group, g -> new ArrayList<>()).add(target.pattern);
+            final CountGroupKey group = new CountGroupKey(layout, target.namedGraph(), pathLen);
+            final Map<PathKey, List<LookupKey>> paths = byPath.computeIfAbsent(group,
+                    g -> LinkedHashMap.newLinkedHashMap(expected));
+            List<LookupKey> sharing = paths.get(path);
+            if (sharing == null) {
+                sharing = new ArrayList<>(1);
+                paths.put(path, sharing);
+                patterns.computeIfAbsent(group, g -> new ArrayList<>(expected)).add(target.pattern);
             }
-            paths.computeIfAbsent(path, p -> new ArrayList<>()).add(key);
+            sharing.add(key);
         }
-        final Map<LookupKey, Long> counts = new HashMap<>();
-        for (final Map.Entry<List<Object>, List<RyaStatement>> e : patterns.entrySet()) {
+        final Map<LookupKey, Long> counts = HashMap.newHashMap(expected);
+        for (final Map.Entry<CountGroupKey, List<RyaStatement>> e : patterns.entrySet()) {
             // Each pattern is a range of its own, so the group can be counted in chunks on several
             // threads, as a disjoint group is read (O16).
             final int chunks = Math.min(conf.getJoinLookupThreads(), e.getValue().size() / conf.getJoinLookupThreadKeys());
@@ -427,7 +436,7 @@ public final class BatchLookup {
         // The chunks' scans say what this thread is doing (an entity prefetch's window, say), and which part they read.
         final String why = trace == null ? "" : trace.reason();
         for (int c = 0; c < chunks; c++) {
-            parts.add(new HashMap<>());
+            parts.add(HashMap.newHashMap(cut.get(c).size()));
         }
         for (int c = 1; c < chunks; c++) {
             final List<RyaStatement> chunk = cut.get(c);
@@ -472,11 +481,16 @@ public final class BatchLookup {
         if (held.get() > limit) {
             return OVER_LIMIT;
         }
-        for (final LookupKey key : group.keys) {
-            results.put(key, new ArrayList<>());
-        }
         for (final Map<LookupKey, List<Statement>> part : parts) {
-            part.forEach((key, statements) -> results.get(key).addAll(statements));
+            for (final Map.Entry<LookupKey, List<Statement>> entry : part.entrySet()) {
+                final List<Statement> existing = results.putIfAbsent(entry.getKey(), entry.getValue());
+                if (existing != null) {
+                    existing.addAll(entry.getValue());
+                }
+            }
+        }
+        for (final LookupKey key : group.keys) {
+            results.putIfAbsent(key, List.of());
         }
         return held.get();
     }
@@ -510,7 +524,7 @@ public final class BatchLookup {
                         converted = RyaToRdfConversions.convertStatement(stored);
                     }
                     for (final LookupKey key : matching) {
-                        part.computeIfAbsent(key, k -> new ArrayList<>()).add(converted);
+                        part.computeIfAbsent(key, k -> new ArrayList<>(2)).add(converted);
                         if (held.incrementAndGet() > limit) {
                             stop.set(true);
                             return;
@@ -538,18 +552,9 @@ public final class BatchLookup {
         }
     }
 
-    private static TABLE_LAYOUT layoutOf(final RyaTripleContext tripleContext, final RyaStatement pattern,
-            final RdfCloudTripleStoreConfiguration conf) {
-        try {
-            final TriplePatternStrategy strategy = tripleContext.retrieveStrategy(pattern);
-            if (strategy == null) {
-                return null;
-            }
-            return strategy.defineRange(pattern.getSubject(), pattern.getPredicate(), pattern.getObject(),
-                    pattern.getContext(), conf).getKey();
-        } catch (final Exception e) {
-            return null; // let the single lookup report the problem
-        }
+    private static TABLE_LAYOUT layoutOf(final RyaTripleContext tripleContext, final RyaStatement pattern) {
+        final TriplePatternStrategy strategy = tripleContext.retrieveStrategy(pattern);
+        return strategy == null ? null : strategy.getLayout();
     }
 
     private static ByteBuffer encode(final RyaType value) {
@@ -623,6 +628,14 @@ public final class BatchLookup {
         }
     }
 
+    /** Grouping key for {@link #count}. */
+    private record CountGroupKey(TABLE_LAYOUT layout, String namedGraph, int pathLength) {
+    }
+
+    /** Up to three bound parts in table order, replacing per-key {@code Object[] + ArrayList} allocations. */
+    private record PathKey(Object p0, Object p1, Object p2) {
+    }
+
     /** One batch scan: a table, and the named graph it is restricted to (null for none). */
     private record GroupId(TABLE_LAYOUT layout, String namedGraph) {
     }
@@ -640,8 +653,9 @@ public final class BatchLookup {
 
     private static final class Group {
         final TABLE_LAYOUT layout;
-        final List<LookupKey> keys = new ArrayList<>();
-        final List<RyaStatement> patterns = new ArrayList<>();
+        final List<LookupKey> keys;
+        final List<RyaStatement> patterns;
+        private final int expectedSize;
         private Boolean disjoint;
         /**
          * Each pattern's bound parts in the table's order: what its range holds, and so its
@@ -649,11 +663,14 @@ public final class BatchLookup {
          * object's type, the default graph or any graph, the creation time a RyaStatement keeps),
          * so no scan, and no two chunks, read a range twice.
          */
-        private final List<List<Object>> paths = new ArrayList<>();
-        private final Set<List<Object>> distinctPaths = new HashSet<>();
+        private final Set<PathKey> distinctPaths;
 
-        Group(final TABLE_LAYOUT layout) {
+        Group(final TABLE_LAYOUT layout, final int expectedSize) {
             this.layout = layout;
+            this.expectedSize = Math.max(1, expectedSize);
+            this.keys = new ArrayList<>(this.expectedSize);
+            this.patterns = new ArrayList<>(this.expectedSize);
+            this.distinctPaths = HashSet.newHashSet(this.expectedSize);
         }
         /** How many subjects {@link #subjectRanges()} read whole. */
         int collapsedSubjects;
@@ -672,22 +689,28 @@ public final class BatchLookup {
         }
 
         private boolean computeDisjoint() {
-            final Set<Integer> lengths = new HashSet<>();
+            int firstLen = -2;
+            boolean multiLen = false;
             for (final Shape shape : index.keySet()) {
                 final int length = length(shape);
                 if (length < 0) {
                     return false;
                 }
-                lengths.add(length);
+                if (firstLen == -2) {
+                    firstLen = length;
+                } else if (firstLen != length) {
+                    multiLen = true;
+                }
             }
-            if (lengths.size() <= 1) {
+            if (!multiLen) {
                 return true;
             }
-            for (final List<Object> path : distinctPaths) {
-                for (int i = 1; i < path.size(); i++) {
-                    if (distinctPaths.contains(path.subList(0, i))) {
-                        return false;
-                    }
+            for (final PathKey path : distinctPaths) {
+                if (path.p1 != null && distinctPaths.contains(new PathKey(path.p0, null, null))) {
+                    return false;
+                }
+                if (path.p2 != null && distinctPaths.contains(new PathKey(path.p0, path.p1, null))) {
+                    return false;
                 }
             }
             return true;
@@ -695,40 +718,27 @@ public final class BatchLookup {
 
         /** How many parts a shape binds in the table's order before the first free one; -1 for a layout not looked at. */
         private int length(final Shape shape) {
-            final boolean[] order = switch (layout) {
-                case SPO -> new boolean[] {shape.subject(), shape.predicate(), shape.object()};
-                case PO -> new boolean[] {shape.predicate(), shape.object(), shape.subject()};
-                case OSP -> new boolean[] {shape.object(), shape.subject(), shape.predicate()};
-                default -> null;
+            return switch (layout) {
+                case SPO -> !shape.subject() ? 0 : !shape.predicate() ? 1 : !shape.object() ? 2 : 3;
+                case PO -> !shape.predicate() ? 0 : !shape.object() ? 1 : !shape.subject() ? 2 : 3;
+                case OSP -> !shape.object() ? 0 : !shape.subject() ? 1 : !shape.predicate() ? 2 : 3;
+                default -> -1;
             };
-            if (order == null) {
-                return -1;
-            }
-            int n = 0;
-            while (n < order.length && order[n]) {
-                n++;
-            }
-            return n;
         }
 
         /** A pattern's bound parts in the table's order, up to the first free one: what its range holds. */
-        private List<Object> path(final Target t) {
+        private PathKey path(final Target t) {
             final Object s = t.projection().subject();
             final Object p = t.projection().predicate();
             final Object o = t.objectData();
-            final Object[] order = switch (layout) {
-                case SPO -> new Object[] {s, p, o};
-                case PO -> new Object[] {p, o, s};
-                default -> new Object[] {o, s, p};
+            return switch (layout) {
+                case SPO -> s == null ? new PathKey(null, null, null)
+                        : p == null ? new PathKey(s, null, null) : new PathKey(s, p, o);
+                case PO -> p == null ? new PathKey(null, null, null)
+                        : o == null ? new PathKey(p, null, null) : new PathKey(p, o, s);
+                default -> o == null ? new PathKey(null, null, null)
+                        : s == null ? new PathKey(o, null, null) : new PathKey(o, s, p);
             };
-            final List<Object> path = new ArrayList<>(3);
-            for (final Object part : order) {
-                if (part == null) {
-                    break;
-                }
-                path.add(part);
-            }
-            return path;
         }
 
         /**
@@ -747,14 +757,13 @@ public final class BatchLookup {
 
         void add(final LookupKey key, final Target target) {
             keys.add(key);
-            final List<Object> path = path(target);
+            final PathKey path = path(target);
             if (distinctPaths.add(path)) {
                 patterns.add(target.pattern);
-                paths.add(path);
                 disjoint = null;
             }
-            index.computeIfAbsent(target.shape, s -> new HashMap<>())
-                    .computeIfAbsent(target.projection, p -> new ArrayList<>()).add(key);
+            index.computeIfAbsent(target.shape, s -> HashMap.newHashMap(expectedSize))
+                    .computeIfAbsent(target.projection, p -> new ArrayList<>(1)).add(key);
         }
 
         /**
