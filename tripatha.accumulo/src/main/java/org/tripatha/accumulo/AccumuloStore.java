@@ -390,7 +390,8 @@ public final class AccumuloStore implements Store {
         }
     }
 
-    private static final int FENCED_DELETE_BATCH = 1000;
+    private static final int FENCED_DELETE_BATCH = 10_000;
+    private static final int FENCED_FAST_CHECK_MASK = 0x3FF; // every 1,024 scanned cells
     private static final ColumnVisibility EMPTY_CV = new ColumnVisibility(new byte[0]);
 
     @Override
@@ -421,8 +422,9 @@ public final class AccumuloStore implements Store {
 
     /**
      * Chunked, timestamp-exact deletion used while a transactional {@code TxLeaseFence} is active:
-     * re-checks lease ownership before every 1,000-cell flush so a stalled writer stops partway
-     * through a large graph drop instead of deleting newer committed cells.
+     * runs a fast in-memory lease check every 1,024 scanned cells and a store-backed ownership
+     * verification before every 10,000-cell flush so a stalled writer stops partway through a
+     * large graph drop instead of deleting newer committed cells, while avoiding per-1k RPC stalls.
      */
     private void deleteVisibleFenced(final String table, final Collection<KeyRange> ranges, final ScanSpec spec,
             final List<IteratorSetting> iterators, final WriterOptions options)
@@ -432,7 +434,11 @@ public final class AccumuloStore implements Store {
             scanner.setRanges(toRanges(ranges));
             configure(scanner, spec, iterators);
             final List<Mutation> pending = new ArrayList<>(FENCED_DELETE_BATCH);
+            int seen = 0;
             for (final Entry<Key, Value> entry : scanner) {
+                if ((++seen & FENCED_FAST_CHECK_MASK) == 0) {
+                    org.tripatha.store.tx.TxLeaseFence.checkFast();
+                }
                 final Key k = entry.getKey();
                 final Mutation m = new Mutation(k.getRowData().toArray());
                 final byte[] cv = k.getColumnVisibilityData().toArray();
