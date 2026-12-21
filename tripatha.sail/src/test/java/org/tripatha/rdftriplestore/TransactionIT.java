@@ -1636,6 +1636,9 @@ public class TransactionIT extends RyaSailITBase {
         final StoreRdfConfiguration conf1 = txConf("graph");
         conf1.setTxRecoveryIntervalMs(0L);
         final StoreRdfConfiguration conf2 = new StoreRdfConfiguration(conf1);
+        // Disable consistent-read retry on conf2 so this test explicitly exercises the commit-time
+        // live-lock fence even when a caller opts out of seqlock read retries.
+        conf2.setTxConsistentReads(false);
 
         final RdfCloudTripleStore<StoreRdfConfiguration> sail1 = RyaSailFactory.createSail(getStore(), conf1);
         final SailRepository repo1 = new SailRepository(sail1);
@@ -1979,6 +1982,180 @@ public class TransactionIT extends RyaSailITBase {
             }
         } finally {
             repo.shutDown();
+        }
+    }
+
+    /**
+     * Verifies seqlock read-verify-retry ({@code tx.consistentreads=true}) on non-snapshot stores
+     * (Accumulo, HBase, and simulated no-snapshot RocksDB): read-only queries never observe a
+     * half-applied commit, unrelated graphs do not block each other, exhausted retries fail safe
+     * with {@link SailConflictException}, crashed commits are recovered on read, multi-query
+     * transactions cannot mix versions, and the row buffer cap is enforced.
+     */
+    @Test
+    public void consistentReadNeverObservesHalfAppliedCommitOnCluster() throws Exception {
+        final org.tripatha.store.spi.Store noSnap = withoutSnapshots(getStore());
+        final StoreRdfConfiguration conf1 = txConf("graph");
+        conf1.setTxRecoveryIntervalMs(0L);
+        conf1.setTxConsistentReads(true);
+        conf1.setTxConsistentReadRetries(10);
+        final StoreRdfConfiguration conf2 = new StoreRdfConfiguration(conf1);
+
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail1 = RyaSailFactory.createSail(noSnap, conf1);
+        final SailRepository repo1 = new SailRepository(sail1);
+        repo1.init();
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail2 = RyaSailFactory.createSail(noSnap, conf2);
+        final SailRepository repo2 = new SailRepository(sail2);
+        repo2.init();
+
+        try {
+            final RyaStoreDAO dao1 = (RyaStoreDAO) sail1.getRyaDAO();
+            try (SailRepositoryConnection seed = repo1.getConnection()) {
+                seed.begin();
+                seed.add(ALICE, STATE, VF.createLiteral("v1"), G1);
+                seed.add(BOB, STATE, VF.createLiteral("unrelated-g2"), G2);
+                seed.commit();
+            }
+
+            // 1. Pause Tx1 mid-replace on G1 (Clear(G1) executed, Add("v2") not yet flushed).
+            //    - Unrelated read-only GRAPH <G2> must succeed immediately without blocking.
+            //    - Read-only GRAPH <G1> with low retry budget must throw SailConflictException (never return 0).
+            //    - Read-only GRAPH ?g COUNT(*), getStatements(G1), size(G1), getContextIDs() running while
+            //      Tx1 finishes after 40ms must retry and return exact consistent post-commit state (never 0).
+            final java.util.concurrent.CountDownLatch midReplace = new java.util.concurrent.CountDownLatch(1);
+            final java.util.concurrent.CountDownLatch releaseTx1 = new java.util.concurrent.CountDownLatch(1);
+            final java.util.concurrent.atomic.AtomicReference<Throwable> tx1Err =
+                    new java.util.concurrent.atomic.AtomicReference<>();
+
+            dao1.setBeforeTxFlushHookForTest(() -> {
+                dao1.setBeforeTxFlushHookForTest(null);
+                midReplace.countDown();
+                try {
+                    assertTrue(releaseTx1.await(10, java.util.concurrent.TimeUnit.SECONDS));
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException(e);
+                }
+            });
+
+            final Thread tx1 = new Thread(() -> {
+                try (SailRepositoryConnection c1 = repo1.getConnection()) {
+                    c1.begin();
+                    c1.clear(G1);
+                    c1.add(ALICE, STATE, VF.createLiteral("v2"), G1);
+                    c1.commit();
+                } catch (final Throwable t) {
+                    tx1Err.set(t);
+                }
+            });
+            tx1.start();
+            assertTrue(midReplace.await(10, java.util.concurrent.TimeUnit.SECONDS));
+
+            // 1a. Unrelated graph G2 query succeeds immediately while G1 is mid-replace.
+            try (SailRepositoryConnection cG2 = repo2.getConnection()) {
+                final int g2Count = selectInt(cG2,
+                        "SELECT (COUNT(*) AS ?n) WHERE { GRAPH <" + G2 + "> { ?s <urn:state> ?o } }");
+                assertEquals(1, g2Count);
+            }
+
+            // 1b. Read-only query on G1 with retries=1 fails safe with SailConflictException rather than returning 0.
+            final StoreRdfConfiguration lowRetryConf = new StoreRdfConfiguration(conf2);
+            lowRetryConf.setTxConsistentReadRetries(1);
+            final RdfCloudTripleStore<StoreRdfConfiguration> lowRetrySail =
+                    RyaSailFactory.createSail(noSnap, lowRetryConf);
+            final SailRepository lowRetryRepo = new SailRepository(lowRetrySail);
+            lowRetryRepo.init();
+            try (SailRepositoryConnection cFail = lowRetryRepo.getConnection()) {
+                final RuntimeException err = assertThrows(RuntimeException.class, () ->
+                        selectInt(cFail, "SELECT (COUNT(*) AS ?n) WHERE { GRAPH <" + G1 + "> { ?s <urn:state> ?o } }"));
+                assertTrue(hasCause(err, SailConflictException.class),
+                        () -> "Expected SailConflictException when consistent read retries exhaust, got: " + err);
+            } finally {
+                lowRetryRepo.shutDown();
+            }
+
+            // 1c. Release Tx1 after 40ms while a read-only GRAPH ?g query is executing -> waits/retries and sees 2 (never 1).
+            final Thread releaser = new Thread(() -> {
+                try {
+                    Thread.sleep(40L);
+                } catch (final InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                } finally {
+                    releaseTx1.countDown();
+                }
+            });
+            releaser.start();
+            try (SailRepositoryConnection cAll = repo2.getConnection()) {
+                final int total = selectInt(cAll,
+                        "SELECT (COUNT(*) AS ?n) WHERE { GRAPH ?g { ?s <urn:state> ?o } }");
+                assertEquals(2, total, "Consistent read-only GRAPH ?g must never observe half-applied count 1");
+                assertEquals(1L, cAll.size(G1));
+                assertTrue(cAll.hasStatement(ALICE, STATE, VF.createLiteral("v2"), false, G1));
+                assertEquals(Set.of(G1, G2), new HashSet<>(cAll.getContextIDs().stream().toList()));
+            }
+            releaser.join(5_000L);
+            tx1.join(10_000L);
+            assertEquals(null, tx1Err.get(), () -> "Tx1 failed: " + tx1Err.get());
+
+            // 2. Crashed mid-apply commit (expired journal entry) is recovered automatically by a read-only query.
+            final long now = System.currentTimeMillis();
+            final RyaStatement crashedStmt = new RyaStatement(new RyaIRI(ALICE.stringValue()),
+                    new RyaIRI(STATE.stringValue()), new RyaType("from-crashed-tx"), new RyaIRI(G1.stringValue()),
+                    null, null, null, now - 5_000L);
+            final TxBatch crashedBatch = new TxBatch("crashed-read-recover", "", List.of(
+                    new TxBatch.Clear(List.of(new RyaIRI(G1.stringValue()))),
+                    new TxBatch.Add(crashedStmt)));
+            dao1.txCoordinator().journal().writeCommittedAt(crashedBatch, now - 35_000L, now - 2_000L);
+            try (SailRepositoryConnection reader = repo2.getConnection()) {
+                final Set<String> vals = new HashSet<>();
+                try (TupleQueryResult res = reader.prepareTupleQuery(
+                        "SELECT ?v WHERE { GRAPH <" + G1 + "> { ?s <urn:state> ?v } }").evaluate()) {
+                    while (res.hasNext()) {
+                        vals.add(res.next().getValue("v").stringValue());
+                    }
+                }
+                assertEquals(Set.of("from-crashed-tx"), vals);
+            }
+
+            // 3. Multi-query read-only transaction detects concurrent commit between Q1 and Q2.
+            try (SailRepositoryConnection txRead = repo2.getConnection();
+                 SailRepositoryConnection writer = repo1.getConnection()) {
+                txRead.begin();
+                assertEquals(1, selectInt(txRead,
+                        "SELECT (COUNT(*) AS ?n) WHERE { GRAPH <" + G1 + "> { ?s <urn:state> ?o } }"));
+
+                writer.begin();
+                writer.add(BOB, STATE, VF.createLiteral("v3"), G1);
+                writer.commit();
+
+                final RuntimeException err = assertThrows(RuntimeException.class, () ->
+                        selectInt(txRead, "SELECT (COUNT(*) AS ?n) WHERE { GRAPH <" + G1 + "> { ?s <urn:state> ?o } }"));
+                assertTrue(hasCause(err, SailConflictException.class),
+                        () -> "Multi-query read tx must reject version drift between Q1 and Q2, got: " + err);
+                txRead.rollback();
+            }
+
+            // 4. Row cap enforcement: fails fast instead of silently dropping consistency.
+            try (SailRepositoryConnection addMore = repo1.getConnection()) {
+                addMore.begin();
+                addMore.add(VF.createIRI("urn:charlie"), STATE, VF.createLiteral("v4"), G1);
+                addMore.commit();
+            }
+            final StoreRdfConfiguration cappedConf = new StoreRdfConfiguration(conf2);
+            cappedConf.setTxConsistentReadMaxRows(2);
+            final RdfCloudTripleStore<StoreRdfConfiguration> cappedSail =
+                    RyaSailFactory.createSail(noSnap, cappedConf);
+            final SailRepository cappedRepo = new SailRepository(cappedSail);
+            cappedRepo.init();
+            try (SailRepositoryConnection cCap = cappedRepo.getConnection()) {
+                assertThrows(RuntimeException.class, () ->
+                        cCap.getStatements(null, STATE, null, false, G1).stream().toList());
+            } finally {
+                cappedRepo.shutDown();
+            }
+        } finally {
+            repo2.shutDown();
+            repo1.shutDown();
         }
     }
 
