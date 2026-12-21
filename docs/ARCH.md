@@ -49,6 +49,7 @@ To use Tripatha rather than change it, start with the [README](../README.md) and
 20. [Speed and scale: the optimizations](#20-speed-and-scale-the-optimizations)
 21. [Invariants](#21-invariants)
 22. [Glossary](#22-glossary)
+23. [Transactions and ACIDity across backends](#23-transactions-and-acidity-across-backends)
 
 ---
 
@@ -937,7 +938,7 @@ The batch is written early once it holds 50,000 keys (`MAX_PENDING_COUNTERS`), s
   1. **Level 1 — Connection-scoped write buffering (`TransactionBuffer`, `BufferedTripleSource`):** `add`, `remove`, and `clear` stay buffered in memory (up to `tx.maxbuffer`, default `100,000`) until `commit()`. `rollback()` discards the buffer with zero writes reaching the store. Queries, `getStatements`, `size`, and `getContextIDs` inside an open transaction overlay uncommitted adds and filter uncommitted deletes/clears (`O(|pendingAdds|)` streaming memory; zero overhead when a transaction has no staged writes).
   2. **Level 2 — Commit journal & serialized crash recovery (`<prefix>txlog`, `TxJournal`, `TxSerializer`):** before applying mutations, `TxCoordinator` validates the full batch pre-journal (rejecting invalid IRIs/values with `400` before touching `txlog`), performs a lease-ownership fencing check, and atomically writes a single `COMMITTED` record via `Store.compareAndSet` (claiming one of 32 bounded reusable `tx:s:00`..`tx:s:31` slots reset to `EMPTY` via ABA-safe CAS on completion so LSM stores never accumulate `tx:` tombstones, overflowing to `tx:<txId>` above 32 concurrent commits, while remaining backwards-compatible with legacy `tx:<txId>` rows). Format v2 records the concrete ordered adds (fixed timestamps strictly above any deleted statement in the same batch), resolved deletes, and graph clears (preserving full RDF 1.2 triple terms, directional language strings, escaped control bytes, and visibility labels) together with `lockScopes`, `bumpScopes`, and `preCommitVersions` (v1 records remain readable with inferred graph scopes). While a commit or recovery replay runs, a background heartbeat renews both `lock:<scope>` and `(j, lease)` (encoding `expiresAtMs + txId`) every `leaseMs / 3` so large commits (such as multi-million-triple graph drops) never lose their lease, and `TxLeaseFence` checks lease ownership before every flush, graph drop, batch delete, version bump, and journal completion (discarding local `CellWriter` buffers on every apply failure) so a stalled writer whose lock was stolen stops without overwriting a later commit. Recovery — whether triggered on startup, periodically (`tx.recoveryintervalms`, default `60,000` ms), via `POST /admin/tx/recover`, or **on-demand before a new transaction can take over an expired lock or commit to an overlapping scope** — replays surviving expired records oldest-first while holding exclusive recovery leases, re-checks the slot under lock (eliminating TOCTOU double-replays), advances optimistic version counters, refuses to replay any superseded record, and quarantines only strictly permanent encoding failures into `failed:<txId>` (preserving full raw entry bytes and leaving unexpired or unknown-format entries untouched).
   3. **Level 3 — Optimistic concurrency control & lease locking (`TxLockManager`, `Store.compareAndSet`):** backed by native single-row CAS on every backend (`ConditionalWriter` on Accumulo, `Table.checkAndMutate` on HBase, synchronized CAS on RocksDB). Configurable via `tx.locking=none|graph|subject` (default `graph`, `tx.maxsubjectlocks=1000`). Scope keys link each connection's readable authorizations so shared-auth writers using different labels serialize cleanly while disjoint tenants touching only their own labelled triples never collide; deletes of shared/unlabelled cells dynamically escalate locks to the deleted cell's visibility and clears lock/bump all readable labels including unlabelled `""`. Active commits register in a Dekker-ordered 32-slot `act:00`..`act:31` registry (with `RocksScan` `setIterateUpperBound`) so cross-graph/wildcard live-commit checks stay `O(1)` (`0.23 ms` after 100,000 distinct graphs). Commits acquire deadlock-free sorted-key leases (`lock:<scope>`, TTL `tx.lockleasems=30000`), recover any expired overlapping journal entry before stealing a stale lease, verify observed optimistic versions (`ver:<scope>` recorded for reads, queries including `GRAPH <g>`/`GRAPH ?g`, `size()`, and `getContextIDs()`) to prevent lost updates (`TxConflictException` → `SailConflictException` → HTTP `409 Conflict`, with automatic endpoint retries via `tripatha.tx.conflict-retries=3`), bump versions, and release leases via CAS (deleted on RocksDB; reset to `EMPTY` on Accumulo/HBase to avoid same-millisecond MVCC `Delete`-masks-`Put` shadowing). Once the commit is journaled or apply begins (including when `tx.journal=false`), any subsequent lease loss or write failure throws non-retryable `TxOutcomeUnknownException` (HTTP `503 Service Unavailable`, never retried by `runWithConflictRetry`) so non-idempotent updates cannot run twice. On Accumulo, transactional `deleteVisible` runs in 10,000-cell exact-timestamp chunks with lease fencing before every flush so a stalled writer cannot delete newer commits partway through a graph drop.
-  4. **Level 4a — Native RocksDB Snapshot Isolation & Cluster Seqlock Consistent Reads (`StoreSnapshot`, `RocksSnapshot`, `TxCoordinator.executeConsistentRead`):** on backends where `Store.supportsSnapshots()` is true (RocksDB), `startTransactionInternal()` opens a ref-counted native `org.rocksdb.Snapshot` passed via `StoreRdfConfiguration.getReadSnapshot()` → `ScanSpec.snapshot()` into `RocksScan`, `RocksCount`, and `RocksIntersection`, and `RocksCellWriter` keeps multi-table `DELETE`/`INSERT` batches inside a single atomic `WriteBatch`. Concurrent commits from other connections stay completely invisible for the lifetime of the transaction (`IsolationLevels.SNAPSHOT`), with automatic cleanup on `commit()`, `rollback()`, or `close()`. On Accumulo and HBase (`!supportsSnapshots()`), `tx.consistentreads=true` (default) wraps Sail reads (`evaluateInternal`, `getStatementsInternal`, `hasStatementInternal` stopping at the first match, `sizeInternal`, `getContextIDsInternal`) in two coalesced `store.batchScan` RPCs against `<prefix>txlog` (pre-read and post-read, covering `act:` / `lock:` / `tx:` / `ver:`), re-verifying all previously pinned scopes across multi-graph read-only transactions (including on read-only `commit()`), waiting up to `tx.consistentreadwaitms=5000` (throwing `TxReadBusyException` → HTTP `503` + `Retry-After` if exhausted), and enforcing `tx.consistentreadmaxrows=100000` (`TxConsistentReadLimitException` → HTTP `413`). Note: `tx.journal=false` disables crash recovery for mid-apply failures, and streaming bulk paths (`tripatha.loader`, `tripatha.spark`, `POST /sparql/data`, and `PUT /sparql/data` payloads reaching `tx.max-buffer`) bypass transactional isolation.
+  4. **Level 4a — Native RocksDB Snapshot Isolation & Cluster Seqlock Consistent Reads (`StoreSnapshot`, `RocksSnapshot`, `TxCoordinator.executeConsistentRead`):** on backends where `Store.supportsSnapshots()` is true (RocksDB), `startTransactionInternal()` opens a ref-counted native `org.rocksdb.Snapshot` passed via `StoreRdfConfiguration.getReadSnapshot()` → `ScanSpec.snapshot()` into `RocksScan`, `RocksCount`, and `RocksIntersection`, and `RocksCellWriter` keeps multi-table `DELETE`/`INSERT` batches inside a single atomic `WriteBatch`. Concurrent commits from other connections stay completely invisible for the lifetime of the transaction (`IsolationLevels.SNAPSHOT`), with automatic cleanup on `commit()`, `rollback()`, or `close()`. On Accumulo and HBase (`!supportsSnapshots()`), `tx.consistentreads=true` (default) wraps Sail reads (`evaluateInternal`, `getStatementsInternal`, `hasStatementInternal` stopping at the first match, `sizeInternal`, `getContextIDsInternal`) in a pre-read batched `txlog` scan plus two ordered post-read `txlog` scans (locks/active-slots/journal first, then versions strictly second so parallel `batchScan` reordering can never miss a finishing commit), re-verifying all previously pinned scopes across multi-graph read-only transactions (including on read-only `commit()`), waiting up to `tx.consistentreadwaitms=5000` (`TxReadBusyException` → HTTP `503` + `Retry-After`), and enforcing `tx.consistentreadmaxrows=100000` (`TxConsistentReadLimitException` → HTTP `413`). See [section 23](#23-transactions-and-acidity-across-backends) for the full design across all three backends.
 
   On the SPARQL endpoint (`SparqlOperations`), enabling `tripatha.tx.enabled=true` wraps SPARQL `UPDATE`, Graph Store `DELETE`, and Graph Store `PUT` (`replaceGraph`, parsing before clearing up to `tx.max-buffer`) in atomic transactions with automatic OCC conflict retries, while bulk tools (`tripatha.loader`, `tripatha.spark`, and large streaming `POST /sparql/data`) bypass the transaction buffer for full ingest speed.
 
@@ -3941,3 +3942,144 @@ Breaking any of these loses data or results, or makes the store refuse to start:
 | **TripleSource** | The RDF4J interface the evaluation reads statements through: `getStatements(s, p, o, contexts)`. |
 | **TupleExpr** | A node of RDF4J's query algebra tree. |
 | **Visibility** | A label expression on an Accumulo cell, such as `A&(B\|C)`. Tripatha gives every cell of a statement the statement's label. |
+
+---
+
+## 23. Transactions and ACIDity across backends
+
+Apache Accumulo and Apache HBase guarantee **single-row atomicity**, not distributed multi-table transactions, while Tripatha spreads every RDF statement across three statement tables (`spo`, `po`, `osp`), named-graph markers (`graphs`), cardinality counters (`eval`), and optional secondary indexes (`text`, `textcount`, `geo`, `entity`). By default (`tx.enabled=false`), writes stream directly to the DAO for maximum bulk ingest throughput (where `commit()` flushes and `rollback()` is a no-op).
+
+When `tx.enabled=true`, Tripatha layers a backend-agnostic transactional subsystem (`org.tripatha.store.tx` + `TransactionBuffer` in `tripatha.sail`) entirely above the `Store` SPI using each backend's native single-row compare-and-set (`Store.compareAndSet`), combined with native multi-table snapshots on RocksDB and ordered seqlock verification on Accumulo and HBase.
+
+### 23.1 Layered ACIDity model & backend matrix
+
+Tripatha decomposes transactional guarantees into four composable levels:
+
+1. **Level 1 — Connection-scoped write buffering (`TransactionBuffer`, `BufferedTripleSource`):** `add`, `remove`, and `clear` stay buffered in memory up to `tx.maxbuffer` (`100,000` operations) until `commit()`. `rollback()` discards the buffer with zero writes reaching storage. Reads inside an open transaction (`evaluate`, `getStatements`, `hasStatement`, `size`, `getContextIDs`) overlay uncommitted adds and hide uncommitted deletes/clears.
+2. **Level 2 — Durable commit journal & serialized crash recovery (`TxJournal`, `TxSerializer`):** before mutating any data table, a committing transaction validates the entire batch (failing invalid IRIs/values with `400` pre-journal) and durably writes a single `COMMITTED` record into `<prefix>txlog`. Crashed commits are recovered oldest-first under exclusive recovery leases before any later commit or consistent read can act on overlapping scopes.
+3. **Level 3 — Visibility-scoped Optimistic Concurrency Control & lease fencing (`TxLockManager`, `TxCoordinator`, `TxLeaseFence`):** commits acquire deadlock-free sorted-key leases, renew both locks and journal entries in the background (`leaseMs / 3`), verify observed optimistic version counters, fence every flush/delete/drop against lease loss, advance version counters, and release leases.
+4. **Level 4a — Read isolation (`RocksSnapshot` on RocksDB; ordered seqlock `TxCoordinator.executeConsistentRead` on Accumulo/HBase):** prevents readers from observing half-applied commits across tables and prevents multi-graph read-only transactions from mixing snapshots.
+
+| Guarantee (`tx.enabled=true`, `journal=true`, `locking=graph\|subject`) | RocksDB (single-node) | Accumulo (distributed) | HBase (distributed) |
+|---|---|---|---|
+| **Atomic rollback & read-your-own-writes** | Yes (`TransactionBuffer`) | Yes (`TransactionBuffer`) | Yes (`TransactionBuffer`) |
+| **Crash durability & serialized recovery** | Yes (`<prefix>txlog` WAL) | Yes (`<prefix>txlog` WAL) | Yes (`<prefix>txlog` WAL) |
+| **Single-batch atomic multi-table apply** | Yes (single `WriteBatch`) | Staged 10k-cell fenced flushes | Staged 10k-cell fenced flushes |
+| **Mid-apply lease fencing & buffer discard** | Yes (`TxLeaseFence` + `discard()`) | Yes (`TxLeaseFence` + staged `discard()`) | Yes (`TxLeaseFence` + staged `discard()`) |
+| **Non-retryable post-commit failure (`503`)** | Yes (`TxOutcomeUnknownException`) | Yes (`TxOutcomeUnknownException`) | Yes (`TxOutcomeUnknownException`) |
+| **Lost-update OCC & multi-tenant labels** | Yes (synchronized CAS) | Yes (`ConditionalWriter`) | Yes (`Table.checkAndMutate`) |
+| **Single-query read isolation** | Native `org.rocksdb.Snapshot` (zero extra scans) | Ordered seqlock (`tx.consistentreads=true`, 3 batched `txlog` RPCs) | Ordered seqlock (`tx.consistentreads=true`, 3 batched `txlog` RPCs) |
+| **Multi-graph read-only transactions** | Native frozen snapshot (`IsolationLevels.SNAPSHOT`) | Re-verifies all pinned scopes on every read & read-only `commit()` | Re-verifies all pinned scopes on every read & read-only `commit()` |
+| **Non-blocking reads during long writes** | Yes (readers use historical snapshot) | Unrelated graphs non-blocking; overlapping graphs wait up to `consistent-read-wait` → `503` + `Retry-After` | Unrelated graphs non-blocking; overlapping graphs wait up to `consistent-read-wait` → `503` + `Retry-After` |
+
+### 23.2 `<prefix>txlog` table layout & bounded O(1) slots
+
+All transaction metadata lives in one `TableKind.METADATA` table (`<prefix>txlog`). Five key prefixes share the table without colliding:
+
+| Prefix | CF / CQ | Value encoding | Purpose & lifecycle |
+|---|---|---|---|
+| `lock:<scopeKey>` | `l` / `lease` | `expiresAtMs (8B BE) + txId` | Per-scope exclusive commit lease (`g\u0001<vis>\u0001<graph>`, `s\u0001<vis>\u0001<subj>`, or `all\u0001<vis>`). Point-read / CAS only — **never prefix-scanned**. Deleted on release on RocksDB; reset to `EMPTY` on Accumulo & HBase (see §23.7). |
+| `act:00`..`act:31` (overflow `act:x:<txId>`) | `a` / `slot` | `expiresAtMs (8B) + txIdLen (4B) + txId + visCount (4B) + [vis...]` | Bounded 32-slot active-commit registry scanned for wildcard `CLEAR ALL` and cross-graph reads (`GRAPH ?g`, unscoped queries, `size()`, `getContextIDs()`). Fixed slots reset to `EMPTY` via CAS (zero LSM tombstones); overflow rows (`> 32` concurrent commits) use unique UUID keys and are deleted on release. |
+| `ver:<scopeKey>` | `v` / `ver` | `version (8B BE)` | Monotonically increasing optimistic version counter for each graph/subject/`all`/`any` scope. Point-read / CAS only. |
+| `tx:s:00`..`tx:s:31` (overflow/legacy `tx:<txId>`) | `j` / `entry`, `j` / `lease` | `entry`: `status(1B) + createdAt(8B) + leaseExpiry(8B) + TxSerializer(v2)`; `lease`: `renewedExpiry(8B) + txId` | Bounded 32-slot durable commit journal. Fixed slots are claimed via `CAS(EMPTY\|null, payload)` and cleared via ABA-safe `CAS(payload, EMPTY)` on completion — eliminating uncompacted `tx:<uuid>` tombstones on LSM stores. Embedding `txId` in `(j, lease)` prevents stale lease renewals from leaking across reused slots. Legacy `tx:<txId>` rows remain readable and are deleted on completion. |
+| `failed:<txId>` | `f` / `entry`, `f` / `error` | Raw original `entry` bytes + UTF-8 error message | Quarantine area for expired entries that failed with a strictly permanent encoding rejection (`UnsupportedValueException` / `RyaTypeResolverException`). |
+
+**Why bounded slots matter:** early prototypes wrote one `EMPTY` `lock:<scope>` row per graph and deleted one `tx:<uuid>` row per commit. After 100,000 distinct graphs, scanning `lock:` (or skipping 100,000 uncompacted RocksDB tombstones in `tx:`) degraded commit latency after an all-graph read from `0.3 ms` to `68 ms`. With fixed `act:00..act:31` and `tx:s:00..tx:s:31` slots plus `ReadOptions.setIterateUpperBound` in `RocksScan`, all-graph-read commit latency stays flat at **`0.23 ms` after 100,000 distinct graphs**.
+
+### 23.3 Commit protocol, Dekker ordering, lock escalation & lease fencing
+
+```mermaid
+sequenceDiagram
+    participant C as Sail Connection
+    participant Co as TxCoordinator
+    participant L as txlog (act/lock/ver/tx)
+    participant D as Data Tables (spo/po/osp/eval/idx)
+
+    C->>Co: commit(txId, lockScopes, expectedVersions, bumpScopes)
+    Co->>L: 1. Claim act:slot (Dekker: BEFORE lock:all check)
+    Co->>L: 2. Check lock:all + CAS sorted lock:<scope>
+    Note over Co,L: If expired lock has pending tx, recover it FIRST and retry
+    Co->>L: 3. Check overlapping act:/lock:/tx: + verify expectedVersions
+    Co->>D: 4. Resolve concrete deletes & timestamps + validateTxBatch (400 if invalid)
+    Note over Co,L: If concrete delete hits unlocked visibility (e.g. unlabelled ""),<br/>release locks, escalate lockScopes, and loop to Step 1
+    Co->>L: 5. Fence check (assertHeld) + CAS COMMITTED into tx:s:slot
+    Note over Co,L: Background heartbeat renews lock:*, act:slot, and (j,lease) every leaseMs/3
+    Co->>D: 6. applyTxBatch under TxLeaseFence (assertHeld before every flush/delete/drop)
+    Note over Co,D: On any failure/lease loss: writer.discard() + throw TxOutcomeUnknownException (503)
+    Co->>L: 7. assertHeld + bump ver:<scope> & ver:any:<vis>
+    Co->>L: 8. assertHeld + clear tx:s:slot (CAS -> EMPTY)
+    Co->>L: 9. Release lock:<scope> + clear act:slot (finally)
+```
+
+Key safety invariants in this protocol:
+
+1. **Dekker ordering between `act:` and `lock:all:`:** Every writer publishes its `act:<slot>` *before* checking `lock:all:<vis>`, while a wildcard `CLEAR ALL` acquires `lock:all:<vis>` *before* scanning `act:`. Neither can miss the other.
+2. **Pre-journal validation:** `RyaStoreDAO.validateTxBatch` checks every statement (graph IRIs, qualifiers, resolvers, row sizes) *before* writing `COMMITTED` to `txlog`, so malformed updates return `400 Bad Request` and can never poison the journal.
+3. **Dynamic lock escalation for shared/unlabelled deletes:** When a tenant with `cv=A` deletes a shared unlabelled (`""`) triple, `TxCoordinator` inspects the resolved `TxBatch.Delete` cells' stored column visibilities. Any visibility token not covered by `currentLockScopes` triggers a clean lock release, scope expansion, and retry — serializing concurrent tenants modifying the same unlabelled triple without blocking tenants that touch only their own labelled data.
+4. **Universal `discard()` & non-retryable `TxOutcomeUnknownException`:** `applyTxBatch` runs under `TxLeaseFence` and calls `writer.discard()` + `indexes.discardCounts()` on *every* `Throwable` so abandoned mutations never leak into the next commit's buffer. Once `tx:s:<slot>` is written OR `applyTxBatch` begins (even when `tx.journal=false`), any subsequent error throws `TxOutcomeUnknownException` (HTTP `503`), which `SparqlOperations` never retries automatically so non-idempotent updates (such as counter increments) cannot execute twice.
+
+### 23.4 Crash recovery & poison-pill quarantine
+
+Crash recovery runs automatically on startup, periodically (`tx.recoveryintervalms`, default `60 s`), on demand via `POST /admin/tx/recover`, and **synchronously before any later transaction can steal an expired lock or commit/read on an overlapping scope**:
+
+1. **Exclusive recovery leases & TOCTOU barrier:** `TxJournal.recoverEntry` acquires recovery leases on `effectiveLockScopes ∪ effectiveBumpScopes` (deferring safely if any overlapping scope is held by a live writer), then re-reads the journal slot under lock to eliminate double-replay races.
+2. **Pre-commit version inspection (`TxSerializer` v2):** Each v2 journal entry records `preCommitVersions` captured under lock right before apply:
+   - `SUPERSEDED` (any scope advanced past `pre + 1`): refuses to replay so a delayed recovery can never clobber newer commits.
+   - `ALREADY_APPLIED` (some scope already at `pre + 1`): finishes remaining version bumps (`bumpVersionsAtLeast`) and clears the slot without re-applying.
+   - `NEEDS_REPLAY`: replays concrete adds/deletes/clears via `RyaStoreDAO.replayTxBatch` (idempotently, without re-bumping `eval` stats) under `TxLeaseFence`, advances versions to `pre + 1`, and clears the slot before releasing locks.
+3. **Safe quarantine:** Only an *expired*, known-format entry that fails replay with a strictly permanent encoding rejection (`UnsupportedValueException` / `RyaTypeResolverException`) is quarantined — copying the full raw entry bytes to `failed:<txId>` before clearing `tx:`. Unexpired entries, unknown/newer format versions (rolling upgrades), and transient runtime errors (including `IllegalArgumentException`) are never quarantined or discarded.
+
+### 23.5 Visibility-scoped OCC & multi-tenant isolation
+
+To prevent lost updates across overlapping authorizations while keeping disjoint tenants completely isolated (zero lock contention and zero timing side-channel):
+
+- **`txReadLabels()`** = `{""} ∪ conf.getAuths() ∪ visibilityTokens(conf.getCv())`: every version read/observed covers all labels the connection is permitted to read.
+- **`txWriteLabels()`** = `visibilityTokens(conf.getCv())`: normal `ADD`s bump only the writer's own label scopes (plus `any:<vis>`).
+- **`txLockLabels()`** = `txWriteLabels() ∪ conf.getAuths()`: writers sharing authorizations (e.g., both authorized for `[A, B]`, one writing `A` and one writing `B`) serialize on their shared labels, while disjoint tenants (`auths=[A], cv=A` vs. `auths=[B], cv=B`) lock completely disjoint keys.
+- **`StagedClear` & shared deletes:** `StagedClear` locks and bumps all `txReadLabels()` (including unlabelled `""`) because clearing a graph deletes every visible triple in it; `StagedDelete` dynamically escalates locks/bumps to every deleted cell's stored visibility tokens (§23.3).
+- **Read scope tracking:** `evaluateInternal` walks the full RDF4J query AST (`StatementPattern`, `ArbitraryLengthPath`, `ZeroLengthPath`, `Dataset` `FROM`/`FROM NAMED`) so `GRAPH <g>` observes `g:<vis>:<g>`, while `GRAPH ?g` and unscoped patterns observe version-only `any:<vis>` (bumped on every commit without introducing lock contention between disjoint graphs). `getStatements`, `hasStatement`, `size`, and `getContextIDs` observe the exact matching scopes.
+
+### 23.6 Read isolation: RocksDB Snapshots vs. Cluster Seqlock Consistent Reads
+
+- **RocksDB (`Store.supportsSnapshots() == true`):** `startTransactionInternal()` opens a ref-counted `org.rocksdb.Snapshot` (`RocksSnapshot`) attached to `StoreRdfConfiguration.getReadSnapshot()` and passed through `ScanSpec.snapshot()` to `RocksScan`, `RocksCount`, and `RocksIntersection`. `RocksCellWriter` stages multi-table deletes and puts into a single atomic `WriteBatch`. Concurrent commits remain completely invisible until `commit()`/`rollback()` with zero metadata-scan overhead.
+- **Accumulo & HBase (`Store.supportsSnapshots() == false`, `tx.consistentreads=true`):** `TxCoordinator.executeConsistentRead` wraps `evaluateInternal`, `getStatementsInternal`, `hasStatementInternal` (stopping at the first match in `O(1)` memory), `sizeInternal`, and `getContextIDsInternal` in an ordered seqlock barrier:
+  1. **Pre-read (`1 batchScan` on `<prefix>txlog`):** reads `ver:*`, `lock:*`, `act:*` (only for cross-graph reads), and `tx:*` in one RPC. Recovers expired pending entries, backs off if a live overlapping commit is active, and checks that any previously pinned scopes in `observedVersions` have not drifted.
+  2. **Execute & materialize:** runs the scan/query (stopping at first match for `hasStatement`; buffering up to `tx.consistentreadmaxrows`, default `100,000`, and failing with `TxConsistentReadLimitException` → HTTP `413` if exceeded).
+  3. **Ordered post-read (`2 sequential batchScans` on `<prefix>txlog`):**
+     - **Call 1:** scans ONLY `lock:*`, `act:*`, and `tx:*` first.
+     - **Call 2:** scans ONLY `ver:*` strictly *after* Call 1 completes.
+     Because writers bump `ver:*` *before* clearing `tx:*` and releasing `lock:*`/`act:*`, splitting Call 1 → Call 2 proves that a reader can **never** observe both an unchanged `ver:*` and cleared locks/journal even when `Store.batchScan` evaluates ranges in parallel or arbitrary order.
+  4. **Multi-graph read-only transactions:** every subsequent read inside `begin()` includes *all* previously pinned scopes in `observedVersions` in both pre-read and post-read checks, and read-only `commit()` runs `verifyReadOnlyTransaction` (Call 1 → Call 2) so two queries across `G1` and `G2` in one transaction can never return a torn cross-graph transfer.
+  5. **Wait budget & unrelated graphs:** reads targeting a specific `GRAPH <g>` never wait on commits to other graphs. Reads overlapping an active commit wait with capped exponential backoff (`5 → 250 ms`) up to `tx.consistentreadwaitms` (default `5 s`), throwing `TxReadBusyException` (HTTP `503` + `Retry-After`) if the commit is still active.
+
+### 23.7 Backend-specific mechanics
+
+- **RocksDB (`tripatha.rocksdb`):**
+  - `compareAndSet` synchronizes on `RocksDatabase.casLock()` and performs atomic read-compare-write/delete directly against the `txlog` column family.
+  - Because RocksDB orders keys by monotonic sequence numbers (no same-millisecond `Delete`-masks-`Put` rule), released `lock:<scope>` rows are deleted outright (`CAS(val, null)`), so re-acquiring a graph lock succeeds in 1 CAS and dead lock rows never accumulate on disk.
+  - `RocksScan` sets `ReadOptions.setIterateUpperBound` from the scan's maximum upper bound so bounded `act:` prefix scans stop immediately at `acu` without scanning past deleted `lock:` tombstones.
+  - Native `org.rocksdb.Snapshot` + atomic `WriteBatch` provide full Level 4a Snapshot Isolation without entering the seqlock path.
+- **Accumulo (`tripatha.accumulo`):**
+  - `compareAndSet` uses `ConditionalWriter` (`Condition` + `ConditionalMutation`) on `<prefix>txlog`.
+  - Released `lock:<scope>` rows reset to `EMPTY` (`new byte[0]`) rather than `putDelete` so rapid `release → re-acquire` within the same millisecond is never shadowed by Accumulo's same-timestamp `Delete`-before-`Put` ordering.
+  - `AccumuloCellWriter` buffers mutations locally while `TxLeaseFence.current() != null`, flushes in 10,000-cell chunks with a lease-ownership check before every flush, and drops the staging buffer cleanly on `discard()`.
+  - Transactional `deleteVisible` runs via `deleteVisibleFenced`, issuing exact-timestamp `putDelete` batches of 10,000 cells with `TxLeaseFence.check()` before every flush so a stalled writer cannot delete newer commits partway through a large graph drop.
+- **HBase (`tripatha.hbase`):**
+  - `compareAndSet` uses `Table.checkAndMutate` with a monotonic per-store `lastCasTimestamp` (`max(now, prev + 1)`).
+  - Released `lock:<scope>` rows reset to `EMPTY` so rapid release/re-acquire across region servers with minor clock skew is never shadowed by an HBase `DeleteColumn` tombstone.
+  - `HBaseCellWriter` mirrors `AccumuloCellWriter`: local transactional staging while fenced, 10,000-cell lease-checked flushes to `BufferedMutator`, and clean `discard()` on any error or lease loss.
+  - `HBaseBatchScan` executes the coalesced pre-read and ordered post-read `txlog` scans via multi-get + `MultiRowRangeFilter`.
+
+### 23.8 HTTP semantics, configuration & explicit boundaries
+
+| Condition | Exception | HTTP status | Endpoint retry? |
+|---|---|---|---|
+| Invalid IRI / control byte / row limit (pre-journal) | `UnsupportedValueException` | `400 Bad Request` | No |
+| Write OCC conflict / multi-query read-only tx drift | `TxConflictException` / `SailConflictException` | `409 Conflict` | Yes for writes (`conflict-retries`); No for reads |
+| Consistent read row cap exceeded | `TxConsistentReadLimitException` | `413 Content Too Large` | No |
+| Consistent read wait budget exhausted | `TxReadBusyException` | `503 Service Unavailable` + `Retry-After` | Client retries after `Retry-After` |
+| Failure / lease loss after journaling or apply start | `TxOutcomeUnknownException` | `503 Service Unavailable` | **Never** (client must verify store state first) |
+
+**Explicit operational boundaries:**
+- **`tx.journal=false`:** disables `<prefix>txlog` WAL durability; a writer crashing mid-apply cannot be recovered and may leave a half-applied commit visible to readers. Keep `journal=true` (default) whenever ACIDity is required.
+- **Bulk & large streaming writes:** `tripatha.loader`, `tripatha.spark`, streaming `POST /sparql/data`, and `PUT /sparql/data` payloads reaching `tx.max-buffer` (`100,000` triples by default) bypass the transaction buffer for bulk throughput, so concurrent readers can observe those bulk loads in progress.

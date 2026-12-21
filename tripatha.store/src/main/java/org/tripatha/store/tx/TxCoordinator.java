@@ -140,7 +140,7 @@ public final class TxCoordinator {
         int versionRetries = 0;
         int recoveryAttempts = 0;
         while (true) {
-            final TxLogSnapshot pre = readTxLogSnapshot(scopeSet, useJournal);
+            final TxLogSnapshot pre = readTxLogSnapshot(scopeSet, true, true, useJournal);
             final ReadStability preState = evaluateStability(mode, useJournal, leaseMs, scopeSet, pre, recoveryApplier);
             if (preState == ReadStability.RECOVERED) {
                 if (++recoveryAttempts <= MAX_RECOVERY_RETRIES) {
@@ -164,8 +164,14 @@ public final class TxCoordinator {
 
             final T result = reader.get();
 
-            final TxLogSnapshot post = readTxLogSnapshot(scopeSet, useJournal);
-            final ReadStability postState = evaluateStability(mode, useJournal, leaseMs, scopeSet, post, recoveryApplier);
+            // Post-read check MUST execute in two ordered calls:
+            //   1. Scan locks, active slots, and pending journal FIRST.
+            //   2. Scan versions SECOND (strictly after Call 1 completes).
+            // Because a writer bumps ver:* BEFORE releasing lock:*/act:*/tx:*, reading locks first
+            // and versions second guarantees linearizability even when Store.batchScan evaluates
+            // ranges in parallel or arbitrary order.
+            final TxLogSnapshot postLocks = readTxLogSnapshot(scopeSet, false, true, useJournal);
+            final ReadStability postState = evaluateStability(mode, useJournal, leaseMs, scopeSet, postLocks, recoveryApplier);
             if (postState == ReadStability.RECOVERED) {
                 if (++recoveryAttempts <= MAX_RECOVERY_RETRIES) {
                     continue;
@@ -182,10 +188,11 @@ public final class TxCoordinator {
                         + waitMs + " ms", suggestedRetryAfterSeconds(waitMs));
             }
 
+            final TxLogSnapshot postVersions = readTxLogSnapshot(scopeSet, true, false, false);
             boolean versionChanged = false;
             for (final String scope : allScopes) {
                 final long before = pre.version(scope);
-                final long after = post.version(scope);
+                final long after = postVersions.version(scope);
                 if (after != before) {
                     if (pinnedVersions != null && pinnedVersions.containsKey(scope)) {
                         throw new TxConflictException("Optimistic concurrency conflict during transactional read on "
@@ -216,8 +223,8 @@ public final class TxCoordinator {
 
     /**
      * Final consistency check when committing a read-only transaction on a non-snapshot store:
-     * verifies in one batched {@code txlog} scan that none of {@code observedVersions} drifted
-     * and no overlapping commit is currently mid-apply.
+     * verifies in two ordered batched {@code txlog} scans (locks/journal first, then versions)
+     * that no overlapping commit is mid-apply and none of {@code observedVersions} drifted.
      */
     public void verifyReadOnlyTransaction(final StoreRdfConfiguration conf, final Map<String, Long> observedVersions,
             final Consumer<TxBatch> recoveryApplier) {
@@ -230,8 +237,8 @@ public final class TxCoordinator {
         final long leaseMs = conf.getTxLockLeaseMs();
         final ReadScopeSet scopeSet = ReadScopeSet.of(observedVersions.keySet());
         for (int attempt = 0; attempt < MAX_RECOVERY_RETRIES; attempt++) {
-            final TxLogSnapshot snap = readTxLogSnapshot(scopeSet, useJournal);
-            final ReadStability state = evaluateStability(mode, useJournal, leaseMs, scopeSet, snap, recoveryApplier);
+            final TxLogSnapshot lockSnap = readTxLogSnapshot(scopeSet, false, true, useJournal);
+            final ReadStability state = evaluateStability(mode, useJournal, leaseMs, scopeSet, lockSnap, recoveryApplier);
             if (state == ReadStability.RECOVERED) {
                 continue;
             }
@@ -239,7 +246,8 @@ public final class TxCoordinator {
                 throw new TxConflictException(
                         "Read-only transaction conflict: an overlapping commit is currently in progress");
             }
-            verifyPinnedUnchanged(observedVersions, snap.versions());
+            final TxLogSnapshot verSnap = readTxLogSnapshot(scopeSet, true, false, false);
+            verifyPinnedUnchanged(observedVersions, verSnap.versions());
             return;
         }
         throw new TxConflictException("Read-only transaction verification did not settle after "
@@ -298,23 +306,32 @@ public final class TxCoordinator {
     }
 
     /**
-     * Reads all versions, scoped locks, active-lock slots (when needed), and pending journal
-     * entries in one single {@link Store#batchScan} call against {@code <prefix>txlog}.
+     * Reads selected subsets of {@code <prefix>txlog} (versions, scoped locks, active-lock slots,
+     * and pending journal entries) in one {@link Store#batchScan} call.
      */
-    private TxLogSnapshot readTxLogSnapshot(final ReadScopeSet scopeSet, final boolean useJournal) {
+    private TxLogSnapshot readTxLogSnapshot(final ReadScopeSet scopeSet, final boolean includeVersions,
+            final boolean includeLocksAndJournal, final boolean useJournal) {
         final List<KeyRange> ranges = new ArrayList<>(
-                scopeSet.allScopes().size() + scopeSet.lockCheckScopes().size() + 2);
-        for (final String scope : scopeSet.allScopes()) {
-            ranges.add(KeyRange.row(TxLockManager.verRow(scope)));
+                (includeVersions ? scopeSet.allScopes().size() : 0)
+                        + (includeLocksAndJournal ? scopeSet.lockCheckScopes().size() + 2 : 0));
+        if (includeVersions) {
+            for (final String scope : scopeSet.allScopes()) {
+                ranges.add(KeyRange.row(TxLockManager.verRow(scope)));
+            }
         }
-        for (final String scope : scopeSet.lockCheckScopes()) {
-            ranges.add(KeyRange.row(TxLockManager.lockRow(scope)));
+        if (includeLocksAndJournal) {
+            for (final String scope : scopeSet.lockCheckScopes()) {
+                ranges.add(KeyRange.row(TxLockManager.lockRow(scope)));
+            }
+            if (!scopeSet.anyVisibilities().isEmpty()) {
+                ranges.add(KeyRange.prefix(TxLockManager.ACT_PREFIX));
+            }
+            if (useJournal) {
+                ranges.add(KeyRange.prefix(TxJournal.TX_PREFIX));
+            }
         }
-        if (!scopeSet.anyVisibilities().isEmpty()) {
-            ranges.add(KeyRange.prefix(TxLockManager.ACT_PREFIX));
-        }
-        if (useJournal) {
-            ranges.add(KeyRange.prefix(TxJournal.TX_PREFIX));
+        if (ranges.isEmpty()) {
+            return new TxLogSnapshot(Map.of(), Map.of(), List.of(), List.of(), Map.of());
         }
 
         final Map<String, Long> versions = new LinkedHashMap<>(scopeSet.allScopes().size());
