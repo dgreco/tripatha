@@ -191,22 +191,30 @@ final class TransactionBuffer {
 
     LockPlan planLocks(final TxLockMode mode, final String visibility, final int maxSubjectLocks) {
         final Set<String> tokens = TxLockManager.visibilityTokens(visibility);
-        return planLocks(mode, tokens, tokens, maxSubjectLocks);
+        return planLocks(mode, tokens, tokens, tokens, maxSubjectLocks);
+    }
+
+    LockPlan planLocks(final TxLockMode mode, final Collection<String> lockLabels,
+            final Collection<String> bumpLabels, final int maxSubjectLocks) {
+        return planLocks(mode, lockLabels, bumpLabels, lockLabels, maxSubjectLocks);
     }
 
     /**
      * Plans exclusive commit locks across {@code lockLabels} (all labels this client is allowed
      * to read/link so shared-auth writers using different labels serialize cleanly, while disjoint
-     * tenants with disjoint authorizations never collide) and version bumps across
-     * {@code bumpLabels} (the writer's own label tokens, plus {@code lockLabels} for clears).
+     * tenants with disjoint authorizations never collide), version bumps across {@code bumpLabels}
+     * (the writer's own label tokens), and locks/bumps across {@code clearLabels} (including
+     * unlabelled {@code ""}) for clears since a clear deletes every visible triple in the graph.
      */
     LockPlan planLocks(final TxLockMode mode, final Collection<String> lockLabels,
-            final Collection<String> bumpLabels, final int maxSubjectLocks) {
+            final Collection<String> bumpLabels, final Collection<String> clearLabels,
+            final int maxSubjectLocks) {
         if (mode == TxLockMode.NONE) {
             return new LockPlan(Set.of(), Set.of());
         }
         final LinkedHashSet<String> locks = new LinkedHashSet<>();
         final LinkedHashSet<String> bumps = new LinkedHashSet<>();
+        final LinkedHashSet<String> anyBumpVisibilities = new LinkedHashSet<>();
         final LinkedHashSet<String> subjectsSeen = new LinkedHashSet<>();
         for (final StagedOp op : ops) {
             switch (op) {
@@ -231,6 +239,7 @@ final class TransactionBuffer {
                             bumps.add(TxLockManager.subjectScope(subj, vis));
                         }
                     }
+                    anyBumpVisibilities.addAll(bumpLabels);
                 }
                 case StagedDelete del -> {
                     if (mode == TxLockMode.SUBJECT && del.subject() != null) {
@@ -245,11 +254,13 @@ final class TransactionBuffer {
                         for (final String vis : bumpLabels) {
                             bumps.add(TxLockManager.subjectScope(subj, vis));
                         }
+                        anyBumpVisibilities.addAll(bumpLabels);
                     } else if (del.contexts().length == 0) {
                         for (final String vis : lockLabels) {
                             locks.add(TxLockManager.allGraphsScope(vis));
                             bumps.add(TxLockManager.allGraphsScope(vis));
                         }
+                        anyBumpVisibilities.addAll(lockLabels);
                     } else {
                         for (final Resource ctx : del.contexts()) {
                             final RyaIRI g = ctx == null ? null : RdfToRyaConversions.convertResource(ctx);
@@ -260,30 +271,34 @@ final class TransactionBuffer {
                                 bumps.add(TxLockManager.graphScope(g, vis));
                             }
                         }
+                        anyBumpVisibilities.addAll(bumpLabels);
                     }
                 }
                 case StagedClear clear -> {
-                    if (clear.contexts().length == 0) {
-                        for (final String vis : lockLabels) {
+                    // Clearing a graph removes every triple visible to the caller, including
+                    // unlabelled triples, so lock and bump all readable labels (clearLabels).
+                    if (clear.contexts().length == 0 || mode == TxLockMode.SUBJECT) {
+                        for (final String vis : clearLabels) {
                             locks.add(TxLockManager.allGraphsScope(vis));
                             bumps.add(TxLockManager.allGraphsScope(vis));
                         }
                     } else {
                         for (final Resource ctx : clear.contexts()) {
                             final RyaIRI g = ctx == null ? null : RdfToRyaConversions.convertResource(ctx);
-                            for (final String vis : lockLabels) {
+                            for (final String vis : clearLabels) {
                                 locks.add(TxLockManager.graphScope(g, vis));
                                 bumps.add(TxLockManager.graphScope(g, vis));
                             }
                         }
                     }
+                    anyBumpVisibilities.addAll(clearLabels);
                 }
             }
         }
         if (!bumps.isEmpty()) {
             // Bump the per-visibility write-generation counter (version-only, never locked) so
             // transactions that ran variable-graph or unscoped queries detect this commit.
-            for (final String vis : bumpLabels) {
+            for (final String vis : anyBumpVisibilities) {
                 bumps.add(TxLockManager.anyWriteScope(vis));
             }
         }

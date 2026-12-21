@@ -27,6 +27,7 @@ import java.util.regex.Pattern;
 
 import org.rocksdb.ReadOptions;
 import org.rocksdb.RocksIterator;
+import org.rocksdb.Slice;
 import org.rocksdb.Snapshot;
 
 import org.tripatha.store.spi.Cell;
@@ -54,6 +55,7 @@ final class RocksScan implements CellScanner {
     private final Map<ByteBuffer, Boolean> visible = new HashMap<>();
     private final RocksSnapshot borrowedSnapshot;
     private final Snapshot snapshot;
+    private final Slice upperBoundSlice;
     private final ReadOptions options;
     private final RocksIterator iterator;
     private int range = -1;
@@ -104,6 +106,13 @@ final class RocksScan implements CellScanner {
             this.snapshot = database.db().getSnapshot();
         }
         this.options = new ReadOptions().setSnapshot(snapshot);
+        final byte[] maxUpper = maxUpperBound(bounds);
+        if (maxUpper != null) {
+            this.upperBoundSlice = new Slice(maxUpper);
+            this.options.setIterateUpperBound(upperBoundSlice);
+        } else {
+            this.upperBoundSlice = null;
+        }
         this.iterator = database.db().newIterator(database.family(table), options);
     }
 
@@ -215,6 +224,9 @@ final class RocksScan implements CellScanner {
         next = null;
         iterator.close();
         options.close();
+        if (upperBoundSlice != null) {
+            upperBoundSlice.close();
+        }
         if (borrowedSnapshot != null) {
             borrowedSnapshot.release();
         } else {
@@ -222,6 +234,22 @@ final class RocksScan implements CellScanner {
             snapshot.close();
         }
         database.release();
+    }
+
+    private static byte[] maxUpperBound(final List<byte[][]> bounds) {
+        if (bounds.isEmpty()) {
+            return null;
+        }
+        byte[] max = null;
+        for (final byte[][] b : bounds) {
+            if (b[1] == null) {
+                return null;
+            }
+            if (max == null || Arrays.compareUnsigned(b[1], max) > 0) {
+                max = b[1];
+            }
+        }
+        return max;
     }
 
     private static boolean endsWith(final byte[] row, final byte[] suffix) {

@@ -133,7 +133,7 @@ class TxSerializerTest {
         assertTrue(decodedV1.lockScopes().isEmpty());
         assertTrue(decodedV1.preCommitVersions().isEmpty());
         assertEquals(Set.of(scopeG1), decodedV1.effectiveLockScopes());
-        assertEquals(Set.of(scopeG1), decodedV1.effectiveBumpScopes());
+        assertEquals(Set.of(scopeG1, TxLockManager.anyWriteScope("")), decodedV1.effectiveBumpScopes());
     }
 
     @Test
