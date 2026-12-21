@@ -206,6 +206,40 @@ public final class RocksStore implements Store {
     }
 
     @Override
+    public boolean compareAndSet(final String table, final byte[] row, final byte[] family, final byte[] qualifier,
+            final byte[] expectedValue, final byte[] newValue) {
+        if (database.isCounters(table)) {
+            throw new IllegalArgumentException("compareAndSet is not supported on counter table " + table);
+        }
+        final byte[] key = RocksCodec.key(row, family, qualifier, new byte[0]);
+        final org.rocksdb.ColumnFamilyHandle cf = database.family(table);
+        synchronized (database.casLock()) {
+            try {
+                final byte[] stored = database.db().get(cf, key);
+                final byte[] current = stored == null ? null
+                        : java.util.Arrays.copyOfRange(stored, Long.BYTES, stored.length);
+                if (expectedValue == null) {
+                    if (current != null) {
+                        return false;
+                    }
+                } else if (current == null || !java.util.Arrays.equals(current, expectedValue)) {
+                    return false;
+                }
+                try (WriteOptions write = new WriteOptions()) {
+                    if (newValue == null) {
+                        database.db().delete(cf, write, key);
+                    } else {
+                        database.db().put(cf, write, key, RocksCodec.value(System.currentTimeMillis(), newValue));
+                    }
+                }
+                return true;
+            } catch (final RocksDBException e) {
+                throw new RyaDAOException(e);
+            }
+        }
+    }
+
+    @Override
     public long counterValue(final byte[] value) {
         return RocksCodec.counter(value);
     }

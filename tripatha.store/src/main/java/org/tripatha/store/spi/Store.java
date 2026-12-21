@@ -135,6 +135,20 @@ public interface Store extends AutoCloseable {
     }
 
     /**
+     * Atomically checks that the unlabelled cell {@code (row, family, qualifier)} in {@code table}
+     * currently holds {@code expectedValue} ({@code null} means the cell must be absent), and if so
+     * sets it to {@code newValue} ({@code null} deletes the cell). Backed by native single-row CAS
+     * ({@code ConditionalWriter} on Accumulo, {@code checkAndMutate} on HBase, synchronized write on
+     * RocksDB) for transaction journals and optimistic concurrency control.
+     *
+     * @return {@code true} if the condition held and the mutation was applied; {@code false} otherwise
+     */
+    default boolean compareAndSet(final String table, final byte[] row, final byte[] family, final byte[] qualifier,
+            final byte[] expectedValue, final byte[] newValue) {
+        throw new UnsupportedOperationException(backend() + " does not support compareAndSet");
+    }
+
+    /**
      * Creates an online point-in-time checkpoint at {@code target} when the backend supports local
      * snapshots (such as RocksDB {@code Checkpoint}), without pausing reads or writes.
      *

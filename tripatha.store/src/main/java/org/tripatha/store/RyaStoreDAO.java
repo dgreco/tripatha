@@ -74,6 +74,8 @@ import org.tripatha.store.spi.TableWriter;
 import org.tripatha.store.spi.WriterOptions;
 import org.tripatha.store.trace.StoreTrace;
 import org.tripatha.store.trace.TraceText;
+import org.tripatha.store.tx.TxBatch;
+import org.tripatha.store.tx.TxCoordinator;
 
 /**
  * Stores Tripatha statements in a {@link Store} (Accumulo, HBase, ...).
@@ -128,6 +130,7 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
     private TableLayoutStrategy tables;
     private RyaStoreQueryEngine queryEngine;
     private IndexManager indexes;
+    private volatile TxCoordinator txCoordinator;
     /** Whether the store's datatype markers are complete: it was created by code that writes them. */
     private volatile boolean datatypeMarkers;
     /** Whether the store's value histograms match {@link ValueHistograms#DEFINITION} and are complete. */
@@ -177,7 +180,8 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
         final List<String> candidates = List.of(
                 tables.getSpo(), tables.getPo(), tables.getOsp(),
                 tables.getEval(), tables.getGraphs(), tables.getNs(),
-                tables.getText(), tables.getTextCount(), tables.getGeo(), tables.getEntity());
+                tables.getText(), tables.getTextCount(), tables.getGeo(), tables.getEntity(),
+                tables.getTxLog());
         final List<String> compacted = new ArrayList<>();
         for (final String table : candidates) {
             if (table != null && admin.exists(table)) {
@@ -239,6 +243,13 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
                         + " comparison filters read their predicates' whole ranges", tables.getSpo());
             }
             indexes = new IndexManager(store, conf, writer, storeCreated, initialSplits);
+            txCoordinator = new TxCoordinator(store, tables.getTxLog());
+            if (conf.isTxEnabled() && writesRefused == null) {
+                txCoordinator.ensureTable();
+                if (conf.isTxJournal()) {
+                    recoverTransactions(true);
+                }
+            }
             if (writesRefused == null) {
                 if (indexes.isActive(IndexType.ENTITY)) {
                     // Older writers would omit entity postings.
@@ -638,6 +649,130 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
         }
     }
 
+    /**
+     * Applies a concrete transactional batch in exact arrival order and flushes all tables.
+     *
+     * @param batch concrete adds, deletes, and graph clears
+     * @param aconf connection configuration (auths for graph clears)
+     * @param updateCounters {@code true} on normal commit; {@code false} during crash recovery
+     *        replay so {@code eval} counters are never double-counted while {@code spo}/{@code po}/
+     *        {@code osp}/{@code graphs}/secondary indexes converge idempotently
+     */
+    public synchronized void applyTxBatch(final TxBatch batch, final StoreRdfConfiguration aconf,
+            final boolean updateCounters) {
+        checkWritable();
+        if (batch == null || batch.isEmpty()) {
+            return;
+        }
+        final boolean trackCounters = updateCounters && maintainStats;
+        final EvalStatsMutations.CounterBatch counts = trackCounters ? new EvalStatsMutations.CounterBatch() : null;
+        final ValueHistograms.Batch histograms = trackCounters ? new ValueHistograms.Batch() : null;
+        final Set<GraphMarkerKey> markers = new HashSet<>();
+        final Set<DatatypeMarkers.Key> datatypes = new HashSet<>();
+        try {
+            indexes.checkCurrent();
+            for (final TxBatch.Entry entry : batch.entries()) {
+                switch (entry) {
+                    case TxBatch.Add add -> {
+                        final RyaStatement stmt = add.statement();
+                        checkStorable(stmt);
+                        indexes.check(stmt);
+                        final Map<TABLE_LAYOUT, RowMutation> rows = mutationsFactory.serialize(stmt);
+                        final RowMutation spoRow = rows.get(TABLE_LAYOUT.SPO);
+                        final DatatypeMarkers.Key datatype = DatatypeMarkers.Key.of(stmt,
+                                spoRow == null ? null : spoRow.row());
+                        if (datatypes.add(datatype)) {
+                            bwEval.write(datatype.mutation());
+                        }
+                        bwSpo.write(spoRow);
+                        bwPo.write(rows.get(TABLE_LAYOUT.PO));
+                        bwOsp.write(rows.get(TABLE_LAYOUT.OSP));
+                        if (stmt.getContext() != null && markers.add(GraphMarkerKey.of(stmt))) {
+                            bwGraphs.write(EvalStatsMutations.graphMarker(stmt));
+                        }
+                        if (counts != null) {
+                            counts.add(stmt, 1);
+                            histograms.add(stmt, 1);
+                        }
+                        indexes.add(stmt);
+                    }
+                    case TxBatch.Delete del -> {
+                        final RyaStatement match = del.statement();
+                        final Map<TABLE_LAYOUT, RowMutation> rows = mutationsFactory.serializeDelete(match);
+                        if (indexes.isBuilding()) {
+                            indexes.logDeletes(List.of(rows.get(TABLE_LAYOUT.SPO)));
+                        }
+                        bwSpo.write(rows.get(TABLE_LAYOUT.SPO));
+                        bwPo.write(rows.get(TABLE_LAYOUT.PO));
+                        bwOsp.write(rows.get(TABLE_LAYOUT.OSP));
+                        if (trackCounters) {
+                            bwEval.write(EvalStatsMutations.counters(match, false));
+                            histograms.add(match, -1);
+                        }
+                        indexes.delete(match);
+                    }
+                    case TxBatch.Clear clear -> {
+                        if (counts != null) {
+                            final List<RowMutation> drained = counts.drain();
+                            if (!drained.isEmpty()) {
+                                bwEval.write(drained);
+                            }
+                            histograms.writeTo(bwEval);
+                        }
+                        indexes.flushCounts();
+                        writer.flush();
+                        markers.clear();
+                        datatypes.clear();
+                        dropGraph(aconf, clear.graphs().toArray(RyaIRI[]::new));
+                    }
+                }
+            }
+            if (counts != null) {
+                final List<RowMutation> drained = counts.drain();
+                if (!drained.isEmpty()) {
+                    bwEval.write(drained);
+                }
+                histograms.writeTo(bwEval);
+            }
+            indexes.flushCounts();
+            writer.flush();
+        } catch (final RyaDAOException e) {
+            throw e;
+        } catch (final Exception e) {
+            throw new RyaDAOException(e);
+        }
+    }
+
+    /**
+     * Replays any surviving {@code COMMITTED} journal records in {@code <prefix>txlog}.
+     *
+     * @param onlyExpired {@code true} to recover only entries past their lease expiry (safe while
+     *        other writers may be running); {@code false} to recover all pending entries
+     * @return number of recovered transactions
+     */
+    public synchronized int recoverTransactions(final boolean onlyExpired) {
+        if (!isInitialized.get() || tables == null || !store.tables().exists(tables.getTxLog())) {
+            return 0;
+        }
+        return txCoordinator().journal().recover(batch -> {
+            final StoreRdfConfiguration replayConf = (StoreRdfConfiguration) conf.clone();
+            if (!batch.auths().isEmpty()) {
+                replayConf.setAuths(batch.auths().split(","));
+            }
+            applyTxBatch(batch, replayConf, false);
+        }, onlyExpired);
+    }
+
+    /** Coordinator for Level 2 commit journal and Level 3 optimistic locks on {@code <prefix>txlog}. */
+    public TxCoordinator txCoordinator() {
+        TxCoordinator coord = txCoordinator;
+        if (coord == null && store != null && tables != null) {
+            coord = new TxCoordinator(store, tables.getTxLog());
+            txCoordinator = coord;
+        }
+        return coord;
+    }
+
     private void flushIfNeeded() {
         if (flushEachUpdate) {
             flush();
@@ -938,7 +1073,7 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
     public List<String> getTables() {
         final TableLayoutStrategy t = tables != null ? tables : conf.getTableLayoutStrategy();
         return List.of(t.getSpo(), t.getPo(), t.getOsp(), t.getNs(), t.getEval(), t.getGraphs(), t.getText(), t.getGeo(),
-                t.getEntity(), t.getTextCount());
+                t.getEntity(), t.getTextCount(), t.getTxLog());
     }
 
     /** The secondary indexes, for queries. */

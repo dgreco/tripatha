@@ -162,6 +162,14 @@ public class RyaStoreConfiguration {
         }
         conf.setEntityIndexServers(props.entityIndexServers());
         conf.setRebuildIndexes(props.rebuildIndexes());
+        if (props.tx() != null) {
+            conf.setTxEnabled(props.tx().enabled());
+            conf.setTxJournal(props.tx().journal());
+            conf.setTxLocking(props.tx().locking());
+            conf.setTxMaxBuffer(props.tx().maxBuffer());
+            conf.setTxLockLeaseMs(props.tx().lockLease().toMillis());
+            conf.setTxMaxSubjectLocks(props.tx().maxSubjectLocks());
+        }
         conf.setAuths(props.sparql().authorizations().toArray(new String[0]));
         if (StringUtils.hasText(props.sparql().defaultVisibility())) {
             conf.setCv(props.sparql().defaultVisibility());

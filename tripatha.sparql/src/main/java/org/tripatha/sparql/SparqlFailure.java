@@ -21,12 +21,14 @@ import java.util.Set;
 
 import org.eclipse.rdf4j.query.MalformedQueryException;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
+import org.eclipse.rdf4j.sail.SailConflictException;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.ErrorResponse;
 import org.tripatha.api.resolver.UnsupportedValueException;
+import org.tripatha.store.tx.TxConflictException;
 
 /** One interpretation of a failure for the HTTP response and the end of a trace. */
 record SparqlFailure(HttpStatusCode status, String message, HttpHeaders headers, String traceStatus) {
@@ -51,6 +53,12 @@ record SparqlFailure(HttpStatusCode status, String message, HttpHeaders headers,
                 }
                 case UnsupportedValueException unsupported -> {
                     return new SparqlFailure(HttpStatus.BAD_REQUEST, unsupported.getMessage());
+                }
+                case SailConflictException conflict -> {
+                    return new SparqlFailure(HttpStatus.CONFLICT, conflict.getMessage());
+                }
+                case TxConflictException conflict -> {
+                    return new SparqlFailure(HttpStatus.CONFLICT, conflict.getMessage());
                 }
                 case HttpMessageNotReadableException unreadable -> {
                     return new SparqlFailure(HttpStatus.BAD_REQUEST, "Missing or unreadable request body");

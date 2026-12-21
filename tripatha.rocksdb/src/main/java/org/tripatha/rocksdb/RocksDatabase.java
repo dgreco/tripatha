@@ -62,6 +62,7 @@ final class RocksDatabase {
     }
 
     private final Path directory;
+    private final Object casLock = new Object();
     private final RocksDB db;
     private final DBOptions dbOptions;
     private final ColumnFamilyOptions familyOptions;
@@ -163,6 +164,11 @@ final class RocksDatabase {
 
     RocksDB db() {
         return db;
+    }
+
+    /** Monitor serializing single-row {@code compareAndSet} operations on this database. */
+    Object casLock() {
+        return casLock;
     }
 
     /** Another use of the open database (a scanner's, for example). Pair with {@link #release()}. */

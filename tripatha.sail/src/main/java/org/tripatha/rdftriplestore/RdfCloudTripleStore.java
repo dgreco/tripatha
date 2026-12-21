@@ -26,6 +26,8 @@ import org.tripatha.api.persist.RdfEvalStatsDAO;
 import org.tripatha.api.persist.RyaDAO;
 import org.tripatha.rdftriplestore.inference.InferenceEngine;
 import org.tripatha.rdftriplestore.namespace.NamespaceManager;
+import org.eclipse.rdf4j.common.transaction.IsolationLevel;
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceResolver;
@@ -112,6 +114,23 @@ public class RdfCloudTripleStore<C extends RdfCloudTripleStoreConfiguration> ext
     @Override
     public boolean isWritable() throws SailException {
         return true;
+    }
+
+    @Override
+    public java.util.List<IsolationLevel> getSupportedIsolationLevels() {
+        if (conf != null && conf.isTxEnabled()) {
+            return java.util.List.of(IsolationLevels.NONE, IsolationLevels.READ_UNCOMMITTED,
+                    IsolationLevels.READ_COMMITTED);
+        }
+        return super.getSupportedIsolationLevels();
+    }
+
+    @Override
+    public IsolationLevel getDefaultIsolationLevel() {
+        if (conf != null && conf.isTxEnabled()) {
+            return IsolationLevels.READ_COMMITTED;
+        }
+        return super.getDefaultIsolationLevel();
     }
 
     public synchronized C getConf() {
