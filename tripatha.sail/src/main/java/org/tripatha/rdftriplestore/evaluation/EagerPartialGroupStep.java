@@ -238,7 +238,7 @@ final class EagerPartialGroupStep implements QueryEvaluationStep {
             ValueComparator vc = null;
             for (final AggSpec spec : specs) {
                 if (spec.kind() == Kind.MIN || spec.kind() == Kind.MAX) {
-                    vc = new ValueComparator();
+                    vc = new TripathaValueComparator();
                     break;
                 }
             }

@@ -261,7 +261,7 @@ final class FastGroupStep implements QueryEvaluationStep {
 
         private Iterator<BindingSet> materializeSingle(final CloseableIteration<BindingSet> it, final AggSpec spec) {
             final Map<Object, Acc> groups = new LinkedHashMap<>();
-            final ValueComparator vc = (spec.kind == Kind.MIN || spec.kind == Kind.MAX) ? new ValueComparator() : null;
+            final ValueComparator vc = (spec.kind == Kind.MIN || spec.kind == Kind.MAX) ? new TripathaValueComparator() : null;
             int checks = 0;
             while (!closed && it.hasNext()) {
                 if ((++checks & 0x3FF) == 0 && Thread.currentThread().isInterrupted()) {
@@ -297,7 +297,7 @@ final class FastGroupStep implements QueryEvaluationStep {
             ValueComparator vc = null;
             for (final AggSpec spec : specs) {
                 if (spec.kind == Kind.MIN || spec.kind == Kind.MAX) {
-                    vc = new ValueComparator();
+                    vc = new TripathaValueComparator();
                     break;
                 }
             }

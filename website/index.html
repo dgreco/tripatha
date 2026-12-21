@@ -27,6 +27,7 @@
   --faint: #6b6e93;
   --ember: #f29a45;        /* the logo's orange path: Tripatha in every chart */
   --indigo: #8e8cf2;       /* the logo's indigo path: Oxigraph in the charts */
+  --teal: #4cc3a1;         /* Apache Jena Fuseki in the charts */
   --lilac: #565a86;        /* QLever in the charts */
   --glow: rgba(242, 154, 69, 0.18);
   --code-bg: #10122a;
@@ -47,14 +48,14 @@
   :root:not([data-theme="dark"]) {
     --ink: #f5f5fb; --deck: #ffffff; --deck-2: #eceDf7; --line: rgba(21, 22, 43, 0.12);
     --fg: #15162b; --muted: #545779; --faint: #7d80a3;
-    --ember: #b05a0c; --indigo: #5754d4; --lilac: #9a9dc0; --glow: rgba(176, 90, 12, 0.14); --code-bg: #f0f0f9; --on-ember: #fff8f1;
+    --ember: #b05a0c; --indigo: #5754d4; --teal: #1d8a6c; --lilac: #9a9dc0; --glow: rgba(176, 90, 12, 0.14); --code-bg: #f0f0f9; --on-ember: #fff8f1;
     color-scheme: light;
   }
 }
 :root[data-theme="light"] {
   --ink: #f5f5fb; --deck: #ffffff; --deck-2: #eceDf7; --line: rgba(21, 22, 43, 0.12);
   --fg: #15162b; --muted: #545779; --faint: #7d80a3;
-  --ember: #b05a0c; --indigo: #5754d4; --lilac: #9a9dc0; --glow: rgba(176, 90, 12, 0.14); --code-bg: #f0f0f9; --on-ember: #fff8f1;
+  --ember: #b05a0c; --indigo: #5754d4; --teal: #1d8a6c; --lilac: #9a9dc0; --glow: rgba(176, 90, 12, 0.14); --code-bg: #f0f0f9; --on-ember: #fff8f1;
   color-scheme: light;
 }
 
@@ -157,6 +158,7 @@ section { padding-block: 72px; }
 .track { height: 12px; border-radius: 999px; background: var(--deck-2); overflow: hidden; }
 .fill { height: 100%; border-radius: 999px; width: var(--w); transform-origin: left center; }
 .fill.t { background: var(--ember); box-shadow: 0 0 18px var(--glow); }
+.fill.f { background: var(--teal); }
 .fill.o { background: var(--indigo); }
 .fill.q { background: var(--lilac); }
 .bar .val { text-align: right; font-family: var(--mono); font-variant-numeric: tabular-nums; }
@@ -288,9 +290,9 @@ footer a:hover { color: var(--fg); }
           <a class="btn" href="#benchmark">See the benchmark</a>
         </div>
         <div class="headline-stats" role="list">
-          <div role="listitem"><b class="num">2.5 ms</b><span>Tripatha, the mean of WatDiv's 100 queries</span></div>
-          <div role="listitem"><b class="num">4.0 ms</b><span>Oxigraph, 1.6× longer</span></div>
-          <div role="listitem"><b class="num">8.7 ms</b><span>QLever, 3.5× longer</span></div>
+          <div role="listitem"><b class="num">2.2 ms</b><span>Tripatha, mean of WatDiv's 100 queries</span></div>
+          <div role="listitem"><b class="num">3.0 ms</b><span>Fuseki 6.4.0, 1.36× longer</span></div>
+          <div role="listitem"><b class="num">4.3 / 9.6</b><span>Oxigraph (2.0×) · QLever (4.4×)</span></div>
         </div>
       </div>
       <div class="stage" aria-hidden="true">
@@ -312,35 +314,39 @@ footer a:hover { color: var(--fg); }
         <article class="race-card">
           <div><h3>All 100 queries</h3><p class="sub">geometric mean of the p50s, lower is faster</p></div>
           <div class="bars">
-            <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 28.4%"></div></div><span class="val">2.5 ms</span></div>
-            <div class="bar"><span class="who">Oxigraph</span><div class="track"><div class="fill o" style="--w: 46.2%"></div></div><span class="val">4.0 ms</span></div>
-            <div class="bar"><span class="who">QLever</span><div class="track"><div class="fill q" style="--w: 100%"></div></div><span class="val">8.7 ms</span></div>
+            <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 22.9%"></div></div><span class="val">2.2 ms</span></div>
+            <div class="bar"><span class="who">Fuseki</span><div class="track"><div class="fill f" style="--w: 31.3%"></div></div><span class="val">3.0 ms</span></div>
+            <div class="bar"><span class="who">Oxigraph</span><div class="track"><div class="fill o" style="--w: 44.8%"></div></div><span class="val">4.3 ms</span></div>
+            <div class="bar"><span class="who">QLever</span><div class="track"><div class="fill q" style="--w: 100%"></div></div><span class="val">9.6 ms</span></div>
           </div>
-          <p class="verdict">Fastest overall, <em>by 1.6×</em></p>
+          <p class="verdict">Fastest overall: <em>1.36×</em> vs Fuseki, <em>1.95×</em> vs Oxigraph</p>
         </article>
         <article class="race-card">
           <div><h3>85 small queries</h3><p class="sub">linear, star and snowflake shapes</p></div>
           <div class="bars">
-            <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 22.6%"></div></div><span class="val">1.42 ms</span></div>
-            <div class="bar"><span class="who">Oxigraph</span><div class="track"><div class="fill o" style="--w: 28.8%"></div></div><span class="val">1.81 ms</span></div>
-            <div class="bar"><span class="who">QLever</span><div class="track"><div class="fill q" style="--w: 100%"></div></div><span class="val">6.30 ms</span></div>
+            <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 20.5%"></div></div><span class="val">1.3 ms</span></div>
+            <div class="bar"><span class="who">Fuseki</span><div class="track"><div class="fill f" style="--w: 25.4%"></div></div><span class="val">1.6 ms</span></div>
+            <div class="bar"><span class="who">Oxigraph</span><div class="track"><div class="fill o" style="--w: 28.8%"></div></div><span class="val">1.8 ms</span></div>
+            <div class="bar"><span class="who">QLever</span><div class="track"><div class="fill q" style="--w: 100%"></div></div><span class="val">6.3 ms</span></div>
           </div>
           <p class="verdict">Lookups in <em>about a millisecond</em></p>
         </article>
         <article class="race-card">
           <div><h3>15 complex queries</h3><p class="sub">C1 to C3, up to 406,156 rows</p></div>
           <div class="bars">
-            <div class="bar"><span class="who">QLever</span><div class="track"><div class="fill q" style="--w: 14.8%"></div></div><span class="val">53.4 ms</span></div>
-            <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 15.3%"></div></div><span class="val">55.5 ms</span></div>
-            <div class="bar"><span class="who">Oxigraph</span><div class="track"><div class="fill o" style="--w: 100%"></div></div><span class="val">361.7 ms</span></div>
+            <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 11.7%"></div></div><span class="val">46.6 ms</span></div>
+            <div class="bar"><span class="who">QLever</span><div class="track"><div class="fill q" style="--w: 14.6%"></div></div><span class="val">58.2 ms</span></div>
+            <div class="bar"><span class="who">Fuseki</span><div class="track"><div class="fill f" style="--w: 28.1%"></div></div><span class="val">111.7 ms</span></div>
+            <div class="bar"><span class="who">Oxigraph</span><div class="track"><div class="fill o" style="--w: 100%"></div></div><span class="val">397.7 ms</span></div>
           </div>
-          <p class="verdict"><em>6.5×</em> faster than Oxigraph</p>
+          <p class="verdict"><em>2.40×</em> vs Fuseki, <em>8.53×</em> vs Oxigraph</p>
         </article>
       </div>
       <div class="legend" aria-hidden="true">
-        <span><i style="background: var(--ember)"></i>Tripatha (native executable, RocksDB)</span>
-        <span><i style="background: var(--indigo)"></i>Oxigraph 0.5.14</span>
-        <span><i style="background: var(--lilac)"></i>QLever 0.7.0</span>
+        <span><i style="background: var(--ember)"></i>Tripatha (native executable, RocksDB · 0.99 GB)</span>
+        <span><i style="background: var(--teal)"></i>Apache Jena Fuseki 6.4.0 (TDB2 + stats.opt · 1.38 GB)</span>
+        <span><i style="background: var(--indigo)"></i>Oxigraph 0.5.14 (1.22 GB)</span>
+        <span><i style="background: var(--lilac)"></i>QLever 0.7.0 (0.28 GB)</span>
       </div>
 
       <div class="templates">
@@ -376,33 +382,37 @@ footer a:hover { color: var(--fg); }
         <article class="race-card">
           <div><h3>BSBM Explore · 55 queries</h3><p class="sub">11 comparable SELECT/CONSTRUCT templates × 5, geo-mean p50</p></div>
           <div class="bars">
-            <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 9.0%"></div></div><span class="val">1.2 ms</span></div>
-            <div class="bar"><span class="who">Oxigraph</span><div class="track"><div class="fill o" style="--w: 11.9%"></div></div><span class="val">1.6 ms</span></div>
-            <div class="bar"><span class="who">QLever</span><div class="track"><div class="fill q" style="--w: 100%"></div></div><span class="val">13.4 ms</span></div>
+            <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 8.7%"></div></div><span class="val">1.17 ms</span></div>
+            <div class="bar"><span class="who">Oxigraph</span><div class="track"><div class="fill o" style="--w: 12.1%"></div></div><span class="val">1.63 ms</span></div>
+            <div class="bar"><span class="who">Fuseki</span><div class="track"><div class="fill f" style="--w: 21.1%"></div></div><span class="val">2.83 ms</span></div>
+            <div class="bar"><span class="who">QLever</span><div class="track"><div class="fill q" style="--w: 100%"></div></div><span class="val">13.44 ms</span></div>
           </div>
-          <p class="verdict">Fastest overall: <em>1.34×</em> vs Oxigraph, <em>11.1×</em> vs QLever</p>
+          <p class="verdict">Fastest overall: <em>1.39×</em> vs Oxigraph, <em>2.42×</em> vs Fuseki, <em>11.5×</em> vs QLever</p>
         </article>
         <article class="race-card">
           <div><h3>Explore · REGEX (E06)</h3><p class="sub">selective filter pushed ahead of 28.5k product joins</p></div>
           <div class="bars">
             <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 14.4%"></div></div><span class="val">19.4 ms</span></div>
+            <div class="bar"><span class="who">Fuseki</span><div class="track"><div class="fill f" style="--w: 20.3%"></div></div><span class="val">27.4 ms</span></div>
             <div class="bar"><span class="who">QLever</span><div class="track"><div class="fill q" style="--w: 23.2%"></div></div><span class="val">31.3 ms</span></div>
             <div class="bar"><span class="who">Oxigraph</span><div class="track"><div class="fill o" style="--w: 100%"></div></div><span class="val">134.8 ms</span></div>
           </div>
-          <p class="verdict"><em>1.61×</em> vs QLever, <em>6.95×</em> vs Oxigraph</p>
+          <p class="verdict"><em>1.41×</em> vs Fuseki, <em>1.61×</em> vs QLever, <em>6.95×</em> vs Oxigraph</p>
         </article>
         <article class="race-card">
           <div><h3>BSBM BI · 20 analytical queries</h3><p class="sub">heavy GROUP BY, subqueries, aggregations (30 s cap; Tripatha solves 40/40)</p></div>
           <div class="bars">
             <div class="bar"><span class="who">QLever</span><div class="track"><div class="fill q" style="--w: 7.3%"></div></div><span class="val">38.9 ms</span></div>
             <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 8.4%"></div></div><span class="val">45.0 ms</span></div>
+            <div class="bar"><span class="who">Fuseki</span><div class="track"><div class="fill f" style="--w: 51.4%"></div></div><span class="val">274.5 ms</span></div>
             <div class="bar"><span class="who">Oxigraph</span><div class="track"><div class="fill o" style="--w: 100%"></div></div><span class="val">534.0 ms</span></div>
           </div>
-          <p class="verdict"><em>11.86×</em> faster than Oxigraph; wins B04 (<em>15.2×</em> vs QLever), B02 (<em>10.3×</em>), B05 &amp; B06 — only engine solving 40/40 (52.8 ms)</p>
+          <p class="verdict"><em>6.10×</em> vs Fuseki, <em>11.86×</em> vs Oxigraph — only engine of all 4 solving 40/40 (52.8 ms)</p>
         </article>
       </div>
       <div class="legend" aria-hidden="true">
-        <span><i style="background: var(--ember)"></i>Tripatha (native executable, RocksDB · 3.44 GB on disk)</span>
+        <span><i style="background: var(--ember)"></i>Tripatha (native executable, RocksDB · 3.41 GB on disk)</span>
+        <span><i style="background: var(--teal)"></i>Apache Jena Fuseki 6.4.0 (TDB2 + stats.opt · 2.13 GB)</span>
         <span><i style="background: var(--indigo)"></i>Oxigraph 0.5.14 (1.75 GB on disk)</span>
         <span><i style="background: var(--lilac)"></i>QLever 0.7.0 (0.39 GB on disk)</span>
       </div>
@@ -441,27 +451,30 @@ footer a:hover { color: var(--fg); }
             <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 100%"></div></div><span class="val">1,170 req/s</span></div>
             <div class="bar"><span class="who">Oxigraph</span><div class="track"><div class="fill o" style="--w: 7.3%"></div></div><span class="val">85.3 req/s*</span></div>
             <div class="bar"><span class="who">QLever</span><div class="track"><div class="fill q" style="--w: 6.7%"></div></div><span class="val">78.3 req/s</span></div>
+            <div class="bar"><span class="who">Fuseki</span><div class="track"><div class="fill f" style="--w: 2.0%"></div></div><span class="val">20.3 req/s</span></div>
           </div>
-          <p class="verdict"><em>14.9×</em> QLever with <em>0</em> errors (7.9 ms p50, 1,979 MB RSS); *Oxigraph returned 240,942 HTTP 500s</p>
+          <p class="verdict"><em>57.6×</em> Fuseki, <em>14.9×</em> QLever with <em>0</em> errors (7.9 ms p50, 1,979 MB RSS); *Oxigraph 240,942 HTTP 500s</p>
         </article>
         <article class="race-card">
-          <div><h3>RDF 1.2 · all 40 queries</h3><p class="sub">3.9M triples, 900k reified <code>&lt;&lt;( s p o )&gt;&gt;</code>, geo-mean p50</p></div>
+          <div><h3>RDF 1.2 · 35 comparable (all 40 T/O)</h3><p class="sub">3.9M triples, 900k reified <code>&lt;&lt;( s p o )&gt;&gt;</code>, geo-mean p50</p></div>
           <div class="bars">
-            <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 2.0%"></div></div><span class="val">0.62 ms</span></div>
-            <div class="bar"><span class="who">Oxigraph</span><div class="track"><div class="fill o" style="--w: 100%"></div></div><span class="val">160.1 ms</span></div>
+            <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 2.0%"></div></div><span class="val">0.64 ms</span></div>
+            <div class="bar"><span class="who">Oxigraph</span><div class="track"><div class="fill o" style="--w: 26.5%"></div></div><span class="val">83.7 ms</span></div>
+            <div class="bar"><span class="who">Fuseki</span><div class="track"><div class="fill f" style="--w: 100%"></div></div><span class="val">316.2 ms</span></div>
           </div>
-          <p class="verdict"><em>258×</em> faster than Oxigraph (0.32 vs 0.59 GB on disk)</p>
+          <p class="verdict"><em>491×</em> vs Fuseki (0.32 vs 0.80 GB), <em>258×</em> vs Oxigraph across all 40 (0.62 vs 160.1 ms)</p>
         </article>
         <article class="race-card">
           <div><h3>RDF 1.2 · 2-hop provenance (R05)</h3><p class="sub">runtime-bound <code>&lt;&lt;( ?target ?p ?o )&gt;&gt;</code> prefix narrowing</p></div>
           <div class="bars">
             <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 2.0%"></div></div><span class="val">0.48 ms</span></div>
-            <div class="bar"><span class="who">Oxigraph</span><div class="track"><div class="fill o" style="--w: 100%"></div></div><span class="val">15,003 ms</span></div>
+            <div class="bar"><span class="who">Oxigraph</span><div class="track"><div class="fill o" style="--w: 50.0%"></div></div><span class="val">15,003 ms</span></div>
+            <div class="bar"><span class="who">Fuseki</span><div class="track"><div class="fill f" style="--w: 100%"></div></div><span class="val">&gt;60 s timeout</span></div>
           </div>
-          <p class="verdict"><em>31,558×</em> faster via prefix-narrowed <code>po</code> scans</p>
+          <p class="verdict"><em>&gt;125,000×</em> vs Fuseki, <em>31,558×</em> vs Oxigraph via prefix-narrowed <code>po</code> scans</p>
         </article>
       </div>
-      <p class="score-note" style="margin-top: 22px; max-width: 78ch">Concurrency (<span style="font-family: var(--mono)">tripatha.loader/compare-concurrent.sh</span>, 10.1M BSBM Explore, 3 s warm-up + 12 s timed per level, QLever <code>-j 32 -c 0B -k 0</code>): <strong>1c</strong> Tripatha 241.2 req/s (p50 0.9 ms, p95 21.9 ms) vs Oxigraph 57.8 vs QLever 47.6; <strong>8c</strong> Tripatha 937.4 (p50 1.4 ms, p95 50.7 ms) vs Oxigraph 286.2 vs QLever 102.9; <strong>32c</strong> Tripatha 1,169.8 req/s (p50 7.9 ms, 0 errors, 1,979 MB RSS) vs QLever 78.3 (0 errors, 2,073 MB RSS) vs Oxigraph 85.3 (240,942 <code>os error 35</code> HTTP 500s on macOS). RDF 1.2 (<span style="font-family: var(--mono)">tripatha.loader/compare-rdf12.sh</span>, 3.9M statements, 40/40 exact row parity, 3 warm-up + 10 timed runs; QLever does not yet support RDF 1.2 triple terms): Tripatha averages 0.62 ms (258× faster than Oxigraph's 160.1 ms), beating Oxigraph by 4,107×–31,558× on triple-term subject/hop lookups (R01–R02, R05–R06, R08). Official W3C <code>w3c/rdf-tests</code> SPARQL 1.1 &amp; 1.2 compliance: <strong>708 / 761 (93.0%)</strong> across 36 manifests (100% across 20 manifests). <a href="https://github.com/dgreco/tripatha/blob/main/PERFORMANCE-REVIEW.md">Full tables</a>.</p>
+      <p class="score-note" style="margin-top: 22px; max-width: 78ch">Concurrency (<span style="font-family: var(--mono)">tripatha.loader/compare-concurrent.sh</span>, 10.1M BSBM Explore, 3 s warm-up + 12 s timed per level, QLever <code>-j 32 -c 0B -k 0</code>, Fuseki 6.4.0 TDB2 <code>-Xms6g -Xmx6g</code>): <strong>1c</strong> Tripatha 241.2 req/s vs Oxigraph 57.8 vs QLever 47.6 vs Fuseki 18.8; <strong>8c</strong> Tripatha 937.4 vs Oxigraph 286.2 vs QLever 102.9 vs Fuseki 19.3; <strong>32c</strong> Tripatha 1,169.8 req/s (p50 7.9 ms, 0 errors, 1,979 MB RSS) vs QLever 78.3 (2,073 MB) vs Fuseki 20.3 (4,042 MB) vs Oxigraph 85.3 (240,942 HTTP 500s). RDF 1.2 (<span style="font-family: var(--mono)">tripatha.loader/compare-rdf12.sh</span>, 3.9M statements, exact row parity; QLever does not yet support RDF 1.2 triple terms): Tripatha averages 0.62 ms across all 40 (258× faster than Oxigraph's 160.1 ms) and 0.64 ms across 35 comparable (491× faster than Fuseki 6.4.0's 316.2 ms; Fuseki timed out on all 5 R05 queries). Official W3C <code>w3c/rdf-tests</code> SPARQL 1.1 &amp; 1.2 compliance: <strong>713 / 761 (93.7%)</strong> across 36 manifests (100% across 23 manifests, including <code>eval-triple-terms</code> 41/41 and <code>lang-basedir</code> 13/13). <a href="https://github.com/dgreco/tripatha/blob/main/PERFORMANCE-REVIEW.md">Full tables</a>.</p>
     </div>
   </section>
 
@@ -599,12 +612,12 @@ footer a:hover { color: var(--fg); }
         <h2 id="features-title">A complete SPARQL store, not a prototype.</h2>
       </div>
       <div class="features">
-        <div class="feature"><h3>SPARQL 1.2 and RDF 1.2</h3><p>Triple terms, reified and annotated statements, and literals with a text direction on every backend — verified against official W3C <code>w3c/rdf-tests</code> SPARQL 1.1 &amp; 1.2 manifests (<strong>708/761, 93.0%</strong>; 100% on 20 manifests).</p></div>
+        <div class="feature"><h3>SPARQL 1.2 and RDF 1.2</h3><p>Triple terms, reified and annotated statements, and literals with a text direction on every backend — verified against official W3C <code>w3c/rdf-tests</code> SPARQL 1.1 &amp; 1.2 manifests (<strong>713/761, 93.7%</strong>; 100% on 23 manifests including <code>eval-triple-terms</code> 41/41 &amp; <code>lang-basedir</code> 13/13).</p></div>
         <div class="feature"><h3>Text and GeoSPARQL</h3><p><code>text:matches</code> (phrases, boolean, prefix) and <code>geof:</code> filters, sped up <strong>32.9×</strong> overall (3.8 vs 123.9 ms under O55a cost-based text cardinality: up to 169× on GeoSPARQL, 88× on hybrid text+geo, and 103× on full-text) with cell-level visibility labels.</p></div>
         <div class="feature"><h3>Inference at query time</h3><p>OWL and RDFS rewrites over an ontology loaded in memory, with nothing materialized — on a 2.91M LUBM benchmark, all 40 queries average 2.0 ms geo-mean (0.46–5.6 ms on 7 of 8 reasoning shapes, 139.5 ms for 300k inferred <code>COUNT</code>).</p></div>
-        <div class="feature"><h3>Spark 4.2 DataSource V2 (O12)</h3><p>Query RDF quads directly from Spark SQL &amp; DataFrames via <code>format("tripatha")</code> over HBase, Accumulo, or RocksDB with split-aligned parallel partitions, <code>po</code>/<code>osp</code> predicate pushdown, and server-side visibility <code>auths</code> (validated live at 134k rows/s on 8-RS HBase and 96k rows/s on 8-TS Accumulo).</p></div>
+        <div class="feature"><h3>Spark 4.2 DataSource V2 (O12)</h3><p>Read and write RDF 1.1/1.2 quads directly from Spark SQL &amp; DataFrames via <code>format("tripatha")</code> over HBase, Accumulo, or RocksDB with split-aligned parallel partitions, <code>po</code>/<code>osp</code> predicate pushdown, and server-side visibility <code>auths</code> (validated live at 134k rows/s on 8-RS HBase and 96k rows/s on 8-TS Accumulo).</p></div>
         <div class="feature"><h3>OIDC/JWT, multi-tenant &amp; Helm</h3><p>Pure-JDK OIDC/JWT bearer auth (RS256–RS512/ES256–ES512 JWKS) and named multi-tenant API keys binding callers to cell-level visibility, write stamping, cache isolation, and <code>/admin/**</code> RBAC; structured JSON audit logging; <code>POST /admin/compact</code>; SSRF-hardened <code>SERVICE</code> federation; OpenAPI 3.1 + <code>/docs</code>; SHACL; hot-backups; Grafana; and OCI Helm chart.</p></div>
-        <div class="feature"><h3>Java, Python, TypeScript &amp; Homebrew</h3><p>Embed the RDF4J Sail in Java 25, install natively via Homebrew (<code>deploy/homebrew/tripatha.rb</code>), or connect from Python (including RDF 1.2 GraphRAG provenance) and TypeScript with runnable examples in <code>examples/</code>.</p></div>
+        <div class="feature"><h3>Java, Python, TypeScript &amp; Homebrew</h3><p>Connect remotely via pure RDF4J 6.1 (<code>examples/rdf4j-remote/</code>), embed the Sail in Java 25, install natively via Homebrew (<code>deploy/homebrew/tripatha.rb</code>), or use Python (GraphRAG + PySpark) and TypeScript examples.</p></div>
       </div>
     </div>
   </section>

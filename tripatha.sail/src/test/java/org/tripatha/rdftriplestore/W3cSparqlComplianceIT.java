@@ -42,6 +42,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.tripatha.RyaSailITBase;
+import org.tripatha.api.domain.RyaSchema;
 
 /**
  * W3C SPARQL 1.1 Query/Update and SPARQL 1.2 (RDF 1.2) Compliance Verification Suite.
@@ -407,6 +408,45 @@ class W3cSparqlComplianceIT extends RyaSailITBase {
         assertEquals("Shalom", made.getLabel());
         assertEquals("he", made.getLanguage().orElse(""));
         assertEquals(Literal.BaseDirection.RTL, made.getBaseDirection());
+    }
+
+    /** 10. W3C SPARQL 1.2 ORDER BY kind ordering (BNode < IRI < Literal < TripleTerm) and case-insensitive STRLANG matching. */
+    @Test
+    void sparql12OrderByKindsAndCaseInsensitiveLanguageTags() {
+        conn.prepareUpdate(QueryLanguage.SPARQL, """
+                PREFIX ex: <http://example.org/w3c/>
+                INSERT DATA {
+                  ex:ord ex:v _:b1 .
+                  ex:ord ex:v ex:aaa .
+                  ex:ord ex:v "abc" .
+                  ex:ord ex:v <<( ex:s ex:p ex:o )>> .
+                  ex:langItem ex:p "hello"@en ; ex:q "hello"@EN .
+                }
+                """).execute();
+
+        // SPARQL 1.2 ordering: BNode < IRI < Literal < TripleTerm (even though BNode is stored as RyaSchema.BNODE_NAMESPACE)
+        final List<BindingSet> ordered = select("""
+                PREFIX ex: <http://example.org/w3c/>
+                SELECT ?v WHERE { ex:ord ex:v ?v } ORDER BY ?v LIMIT 10
+                """);
+        assertEquals(4, ordered.size());
+        assertTrue(ordered.get(0).getValue("v").stringValue().startsWith(RyaSchema.BNODE_NAMESPACE),
+                "Expected BNode first, got: " + ordered.get(0).getValue("v"));
+        assertEquals(EX + "aaa", ordered.get(1).getValue("v").stringValue());
+        assertEquals("abc", ordered.get(2).getValue("v").stringValue());
+        assertTrue(ordered.get(3).getValue("v") instanceof org.eclipse.rdf4j.model.TripleTerm);
+
+        // Case-insensitive language-tag lookup via STRLANG("hello", "EN") matching stored "hello"@en
+        final List<BindingSet> langRows = select("""
+                PREFIX ex: <http://example.org/w3c/>
+                SELECT ?x WHERE {
+                  BIND(STRLANG("hello", "EN") AS ?v1)
+                  BIND(STRLANG("hello", "en") AS ?v2)
+                  ?x ex:p ?v1 ; ex:q ?v2 .
+                }
+                """);
+        assertEquals(1, langRows.size());
+        assertEquals(EX + "langItem", langRows.get(0).getValue("x").stringValue());
     }
 
     private List<BindingSet> select(final String sparql) {

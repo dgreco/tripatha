@@ -32,9 +32,11 @@ import org.tripatha.rdftriplestore.RdfCloudTripleStoreConnection.StoreTripleSour
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.LookAheadIteration;
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.model.vocabulary.RDF4J;
 import org.eclipse.rdf4j.model.vocabulary.SESAME;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -86,7 +88,7 @@ final class BatchedJoinStep implements QueryEvaluationStep {
         final Value s = value(sp.getSubjectVar(), bindings);
         final Value p = value(sp.getPredicateVar(), bindings);
         final Value o = value(sp.getObjectVar(), bindings);
-        if ((s != null && !(s instanceof Resource)) || (p != null && !(p instanceof IRI))) {
+        if ((s != null && !(s instanceof Resource)) || (p != null && !(p instanceof IRI)) || isLangLiteral(o)) {
             return null;
         }
         final Value c = value(sp.getContextVar(), bindings);
@@ -162,7 +164,7 @@ final class BatchedJoinStep implements QueryEvaluationStep {
             final Value s = sConst != null ? sConst : (sGet != null ? sGet.apply(row) : null);
             final Value p = pConst != null ? pConst : (pGet != null ? pGet.apply(row) : null);
             final Value o = oConst != null ? oConst : (oGet != null ? oGet.apply(row) : null);
-            if ((s != null && !(s instanceof Resource)) || (p != null && !(p instanceof IRI))) {
+            if ((s != null && !(s instanceof Resource)) || (p != null && !(p instanceof IRI)) || isLangLiteral(o)) {
                 return;
             }
             final Value c = cConst != null ? cConst : (cGet != null ? cGet.apply(row) : null);
@@ -188,6 +190,14 @@ final class BatchedJoinStep implements QueryEvaluationStep {
                 keys.add(key);
             }
         }
+    }
+
+    private static boolean isLangLiteral(final Value v) {
+        if (v instanceof Literal lit) {
+            final IRI dt = lit.getDatatype();
+            return RDF.LANGSTRING.equals(dt) || RDF.DIRLANGSTRING.equals(dt);
+        }
+        return false;
     }
 
     private static Value value(final Var var, final BindingSet bindings) {

@@ -296,6 +296,8 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+
       - uses: actions/download-artifact@v8
         with:
           name: release-jars
@@ -307,14 +309,37 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Generate SHA-256 checksums and upload release assets
+      - name: Generate SHA-256 checksums, Homebrew formula, and upload release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: |
+          VER="${TAG#v}"
           cd dist
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
+          python3 - "$VER" ../deploy/homebrew/tripatha.rb SHA256SUMS.txt tripatha.rb <<'PY'
+          import re, sys
+          ver, src, sums_file, out = sys.argv[1:5]
+          sums = {}
+          for line in open(sums_file):
+              parts = line.strip().split()
+              if len(parts) == 2:
+                  sums[parts[1]] = parts[0]
+          text = open(src).read()
+          text = re.sub(r'version "[^"]+"', f'version "{ver}"', text, count=1)
+          for plat in ("macos-arm64", "linux-arm64", "linux-x64"):
+              archive = f"tripatha-v{ver}-{plat}.tar.gz"
+              sha = sums.get(archive)
+              if not sha:
+                  raise SystemExit(f"Missing checksum for {archive}")
+              text = re.sub(
+                  rf'(tripatha-v#{{version}}-{plat}\.tar\.gz"\s+sha256\s+)(?:"[0-9a-f]+"|:no_check)',
+                  rf'\1"{sha}"',
+                  text,
+              )
+          open(out, "w").write(text)
+          PY
           if ! gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release create "$TAG" --repo "${{ github.repository }}" --title "Tripatha ${TAG#v}" --generate-notes
           fi

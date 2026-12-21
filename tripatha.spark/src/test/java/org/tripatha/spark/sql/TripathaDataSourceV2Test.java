@@ -26,13 +26,21 @@ import java.util.List;
 
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
+import org.apache.spark.sql.RowFactory;
+import org.apache.spark.sql.SaveMode;
 import org.apache.spark.sql.SparkSession;
+import org.apache.spark.sql.types.DataTypes;
+import org.apache.spark.sql.types.Metadata;
+import org.apache.spark.sql.types.StructField;
+import org.apache.spark.sql.types.StructType;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.model.vocabulary.XMLSchema;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.tripatha.api.domain.RyaIRI;
+import org.tripatha.api.domain.RyaSchema;
 import org.tripatha.api.domain.RyaStatement;
+import org.tripatha.api.domain.RyaTripleTerm;
 import org.tripatha.api.domain.RyaType;
 import org.tripatha.rocksdb.RocksStore;
 import org.tripatha.store.RyaStoreDAO;
@@ -154,6 +162,102 @@ class TripathaDataSourceV2Test {
             // 4. Verify predicate pushdown actually appears in Spark physical plan
             final String plan = pubDf.filter("predicate = 'urn:p:name'").queryExecution().executedPlan().toString();
             assertTrue(plan.contains("p=urn:p:name"), "Expected predicate pushdown in plan: " + plan);
+        } finally {
+            spark.stop();
+        }
+    }
+
+    @Test
+    void writesReadsDeletesAndRoundTripsRdf12InSparkSql(@TempDir final Path dir) throws Exception {
+        final Path dbDir = dir.resolve("rocks-rw");
+        final SparkSession spark = SparkSession.builder()
+                .master("local[2]")
+                .appName("tripatha-ds-v2-write-test")
+                .config("spark.ui.enabled", "false")
+                .config("spark.sql.shuffle.partitions", "2")
+                .getOrCreate();
+        try {
+            // 1. Write full 7-column quads including IRI, typed literal, langString, RDF 1.2 triple term,
+            //    named graph, and per-row visibility labels across 2 parallel Spark partitions.
+            final RyaTripleTerm claim = new RyaTripleTerm(
+                    new RyaIRI("urn:e:alice"), new RyaIRI("urn:p:role"), new RyaType("Principal"));
+            final List<Row> quads = List.of(
+                    RowFactory.create("urn:e:alice", RDF.TYPE.stringValue(), "urn:t:Person",
+                            XMLSchema.ANYURI.stringValue(), null, "urn:g:org", "PUBLIC"),
+                    RowFactory.create("urn:e:alice", "urn:p:score", "98",
+                            XMLSchema.INTEGER.stringValue(), null, "urn:g:org", "TENANT_A"),
+                    RowFactory.create("urn:e:alice", "urn:p:bio", "Ciao",
+                            RDF.LANGSTRING.stringValue(), "it", null, "PUBLIC"),
+                    RowFactory.create("urn:reifier:1", RDF.REIFIES.stringValue(), claim.getData(),
+                            RyaSchema.TRIPLE_TERM.stringValue(), null, "urn:g:prov", "PUBLIC"));
+            spark.createDataFrame(quads, TripathaDataSource.SCHEMA).repartition(2)
+                    .write().format("tripatha").mode(SaveMode.Append)
+                    .option("backend", "rocksdb")
+                    .option("tablePrefix", "rw_")
+                    .option("rocksdb.path", dbDir.toString())
+                    .option("batchSize", "2")
+                    .save();
+
+            // 2. Write minimal 3-column (subject, predicate, object) DataFrame using defaultGraph & defaultVisibility.
+            final StructType minimalSchema = new StructType(new StructField[] {
+                    new StructField("subject", DataTypes.StringType, false, Metadata.empty()),
+                    new StructField("predicate", DataTypes.StringType, false, Metadata.empty()),
+                    new StructField("object", DataTypes.StringType, false, Metadata.empty())
+            });
+            final List<Row> derived = List.of(
+                    RowFactory.create("urn:e:alice", "urn:p:rank", "top-1"));
+            spark.createDataFrame(derived, minimalSchema)
+                    .write().format("tripatha").mode(SaveMode.Append)
+                    .option("backend", "rocksdb")
+                    .option("tablePrefix", "rw_")
+                    .option("rocksdb.path", dbDir.toString())
+                    .option("defaultGraph", "urn:g:analytics")
+                    .option("defaultVisibility", "TENANT_A")
+                    .save();
+
+            // 3. Read back under PUBLIC (3 rows) and PUBLIC,TENANT_A (5 rows)
+            final Dataset<Row> pubDf = spark.read().format("tripatha")
+                    .option("backend", "rocksdb")
+                    .option("tablePrefix", "rw_")
+                    .option("auths", "PUBLIC")
+                    .option("rocksdb.path", dbDir.toString())
+                    .load();
+            assertEquals(3L, pubDf.count());
+
+            final Dataset<Row> fullDf = spark.read().format("tripatha")
+                    .option("backend", "rocksdb")
+                    .option("tablePrefix", "rw_")
+                    .option("auths", "PUBLIC,TENANT_A")
+                    .option("rocksdb.path", dbDir.toString())
+                    .load();
+            assertEquals(5L, fullDf.count());
+
+            // Verify RDF 1.2 triple term & defaultGraph/defaultVisibility round-tripped intact
+            final List<Row> reified = fullDf.filter("predicate = '" + RDF.REIFIES.stringValue() + "'")
+                    .select("object", "datatype", "graph").collectAsList();
+            assertEquals(1, reified.size());
+            assertEquals(claim.getData(), reified.get(0).getString(0));
+            assertEquals(RyaSchema.TRIPLE_TERM.stringValue(), reified.get(0).getString(1));
+            assertEquals("urn:g:prov", reified.get(0).getString(2));
+
+            final List<Row> rankRows = fullDf.filter("predicate = 'urn:p:rank'")
+                    .select("object", "datatype", "graph", "visibility").collectAsList();
+            assertEquals(1, rankRows.size());
+            assertEquals("top-1", rankRows.get(0).getString(0));
+            assertEquals(XMLSchema.STRING.stringValue(), rankRows.get(0).getString(1));
+            assertEquals("urn:g:analytics", rankRows.get(0).getString(2));
+            assertEquals("TENANT_A", rankRows.get(0).getString(3));
+
+            // 4. Delete derived rows via writeMode=delete and confirm removal
+            fullDf.filter("graph = 'urn:g:analytics'")
+                    .write().format("tripatha").mode(SaveMode.Append)
+                    .option("backend", "rocksdb")
+                    .option("tablePrefix", "rw_")
+                    .option("rocksdb.path", dbDir.toString())
+                    .option("writeMode", "delete")
+                    .option("auths", "PUBLIC,TENANT_A")
+                    .save();
+            assertEquals(4L, fullDf.count());
         } finally {
             spark.stop();
         }

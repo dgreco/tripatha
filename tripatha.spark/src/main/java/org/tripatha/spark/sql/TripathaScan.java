@@ -254,7 +254,7 @@ public final class TripathaScan implements Scan, Batch {
         return KeyRange.rows(startKey, true, endKey, true);
     }
 
-    private static String requireOption(final Map<String, String> options, final String key) {
+    static String requireOption(final Map<String, String> options, final String key) {
         final String val = option(options, key, null);
         if (val == null || val.isBlank()) {
             throw new IllegalArgumentException("Tripatha Spark DataSource requires option '" + key + "'");
@@ -262,7 +262,7 @@ public final class TripathaScan implements Scan, Batch {
         return val.trim();
     }
 
-    private static String option(final Map<String, String> options, final String key, final String fallback) {
+    static String option(final Map<String, String> options, final String key, final String fallback) {
         for (final Map.Entry<String, String> e : options.entrySet()) {
             if (e.getKey().equalsIgnoreCase(key)) {
                 return e.getValue();
@@ -271,13 +271,17 @@ public final class TripathaScan implements Scan, Batch {
         return fallback;
     }
 
-    private static Map<String, String> extractBackendSettings(final Map<String, String> options) {
+    static Map<String, String> extractBackendSettings(final Map<String, String> options) {
         final Map<String, String> out = new LinkedHashMap<>();
         for (final Map.Entry<String, String> e : options.entrySet()) {
             final String k = e.getKey();
             final String lower = k.toLowerCase(Locale.ROOT);
             if (lower.equals("backend") || lower.equals("tableprefix") || lower.equals("auths")
-                    || lower.equals("maxpartitions") || lower.equals("path") || lower.equals("paths")) {
+                    || lower.equals("maxpartitions") || lower.equals("path") || lower.equals("paths")
+                    || lower.equals("writemode") || lower.equals("defaultvisibility")
+                    || lower.equals("defaultgraph") || lower.equals("batchsize")
+                    || lower.equals("maintainstats") || lower.equals("textindex")
+                    || lower.equals("geoindex") || lower.equals("entityindex")) {
                 continue;
             }
             out.put(k, e.getValue());
