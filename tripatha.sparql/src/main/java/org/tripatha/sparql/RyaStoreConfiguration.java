@@ -170,6 +170,9 @@ public class RyaStoreConfiguration {
             conf.setTxLockLeaseMs(props.tx().lockLease().toMillis());
             conf.setTxMaxSubjectLocks(props.tx().maxSubjectLocks());
             conf.setTxRecoveryIntervalMs(props.tx().recoveryInterval().toMillis());
+            conf.setTxConsistentReads(props.tx().consistentReads());
+            conf.setTxConsistentReadRetries(props.tx().consistentReadRetries());
+            conf.setTxConsistentReadMaxRows(props.tx().consistentReadMaxRows());
         }
         conf.setAuths(props.sparql().authorizations().toArray(new String[0]));
         if (StringUtils.hasText(props.sparql().defaultVisibility())) {

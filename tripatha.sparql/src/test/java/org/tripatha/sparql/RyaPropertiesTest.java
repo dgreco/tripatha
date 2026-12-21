@@ -111,18 +111,24 @@ class RyaPropertiesTest {
         assertEquals(1_000, defaults.tx().maxSubjectLocks());
         assertEquals(3, defaults.tx().conflictRetries());
         assertEquals(Duration.ofSeconds(60), defaults.tx().recoveryInterval());
+        assertTrue(defaults.tx().consistentReads());
+        assertEquals(5, defaults.tx().consistentReadRetries());
+        assertEquals(100_000, defaults.tx().consistentReadMaxRows());
 
-        final RyaProperties enabled = bind(Map.of(
-                "tripatha.backend", "rocksdb",
-                "tripatha.rocksdb.path", "example",
-                "tripatha.tx.enabled", "true",
-                "tripatha.tx.journal", "true",
-                "tripatha.tx.locking", "subject",
-                "tripatha.tx.max-buffer", "5000",
-                "tripatha.tx.lock-lease", "10s",
-                "tripatha.tx.max-subject-locks", "250",
-                "tripatha.tx.conflict-retries", "5",
-                "tripatha.tx.recovery-interval", "15s"));
+        final RyaProperties enabled = bind(Map.ofEntries(
+                Map.entry("tripatha.backend", "rocksdb"),
+                Map.entry("tripatha.rocksdb.path", "example"),
+                Map.entry("tripatha.tx.enabled", "true"),
+                Map.entry("tripatha.tx.journal", "true"),
+                Map.entry("tripatha.tx.locking", "subject"),
+                Map.entry("tripatha.tx.max-buffer", "5000"),
+                Map.entry("tripatha.tx.lock-lease", "10s"),
+                Map.entry("tripatha.tx.max-subject-locks", "250"),
+                Map.entry("tripatha.tx.conflict-retries", "5"),
+                Map.entry("tripatha.tx.recovery-interval", "15s"),
+                Map.entry("tripatha.tx.consistent-reads", "false"),
+                Map.entry("tripatha.tx.consistent-read-retries", "9"),
+                Map.entry("tripatha.tx.consistent-read-max-rows", "50000")));
         assertTrue(enabled.tx().enabled());
         assertEquals("subject", enabled.tx().locking());
         assertEquals(5_000, enabled.tx().maxBuffer());
@@ -130,6 +136,9 @@ class RyaPropertiesTest {
         assertEquals(250, enabled.tx().maxSubjectLocks());
         assertEquals(5, enabled.tx().conflictRetries());
         assertEquals(Duration.ofSeconds(15), enabled.tx().recoveryInterval());
+        assertFalse(enabled.tx().consistentReads());
+        assertEquals(9, enabled.tx().consistentReadRetries());
+        assertEquals(50_000, enabled.tx().consistentReadMaxRows());
 
         assertEquals(409, SparqlFailure.classify(new org.eclipse.rdf4j.sail.SailConflictException("graph changed")).status().value());
         assertEquals(409, SparqlFailure.classify(new org.tripatha.store.tx.TxConflictException("locked")).status().value());
