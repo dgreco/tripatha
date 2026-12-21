@@ -16,9 +16,13 @@
 package org.tripatha.store.tx;
 
 import java.util.Collection;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 import org.tripatha.store.StoreRdfConfiguration;
@@ -31,10 +35,15 @@ import org.tripatha.store.spi.TableKind;
  *
  * <p>Commit protocol:
  * <ol>
- *   <li>Acquire sorted-key commit leases (when {@link TxLockMode} != {@code NONE}).</li>
- *   <li>Verify all observed optimistic versions have not advanced (OCC lost-update detection).</li>
- *   <li>Resolve the concrete {@link TxBatch} while holding locks (so deletes see exact cells).</li>
- *   <li>Write the {@code COMMITTED} record to {@code <prefix>txlog} (when {@code tx.journal=true}).</li>
+ *   <li>Acquire sorted-key commit leases (when {@link TxLockMode} != {@code NONE}). If an
+ *       overlapping scope carries an expired lease or an expired pending journal entry from an
+ *       earlier crashed commit, recover that transaction FIRST (advancing its version counters and
+ *       draining its journal record) before taking over the lock.</li>
+ *   <li>Verify all observed optimistic versions have not advanced (OCC lost-update detection;
+ *       also catches conflicts introduced by a just-recovered transaction).</li>
+ *   <li>Record pre-commit versions and resolve the concrete {@link TxBatch} while holding locks.</li>
+ *   <li>Verify commit leases are still live and owned (fencing check) and write the
+ *       {@code COMMITTED} record to {@code <prefix>txlog} with the exact lease expiry timestamp.</li>
  *   <li>Apply the batch to {@code spo}, {@code po}, {@code osp}, {@code graphs}, {@code eval}, and
  *       secondary indexes, and flush.</li>
  *   <li>Advance optimistic version counters for all modified scopes.</li>
@@ -42,6 +51,8 @@ import org.tripatha.store.spi.TableKind;
  * </ol>
  */
 public final class TxCoordinator {
+    private static final int MAX_RECOVERY_RETRIES = 16;
+
     private final Store store;
     private final String txLogTable;
     private final TxLockManager locks;
@@ -51,7 +62,7 @@ public final class TxCoordinator {
         this.store = store;
         this.txLogTable = txLogTable;
         this.locks = new TxLockManager(store, txLogTable);
-        this.journal = new TxJournal(store, txLogTable);
+        this.journal = new TxJournal(store, txLogTable, locks);
     }
 
     /** Ensures {@code <prefix>txlog} exists before reading or writing transaction metadata. */
@@ -73,6 +84,24 @@ public final class TxCoordinator {
     }
 
     /**
+     * Replays surviving {@code COMMITTED} journal records oldest-first under exclusive recovery
+     * locks, advancing optimistic versions and deleting each entry before releasing locks.
+     */
+    public int recover(final Consumer<TxBatch> recoveryApplier, final boolean onlyExpired, final long leaseMs) {
+        return journal.recover(recoveryApplier, onlyExpired, leaseMs);
+    }
+
+    /**
+     * Executes a full transactional commit with configured Level 3 OCC locking and Level 2
+     * commit journaling, using {@code applier} for both normal apply and pre-takeover recovery.
+     */
+    public void commit(final String txId, final StoreRdfConfiguration conf, final Set<String> lockScopes,
+            final Map<String, Long> expectedVersions, final Collection<String> bumpScopes,
+            final Supplier<TxBatch> batchResolver, final Consumer<TxBatch> applier) {
+        commit(txId, conf, lockScopes, expectedVersions, bumpScopes, batchResolver, applier, applier);
+    }
+
+    /**
      * Executes a full transactional commit with configured Level 3 OCC locking and Level 2
      * commit journaling.
      *
@@ -83,35 +112,120 @@ public final class TxCoordinator {
      * @param bumpScopes scope keys whose versions should advance on commit
      * @param batchResolver resolves the concrete {@link TxBatch} under the held commit locks
      * @param applier applies the concrete {@link TxBatch} to the DAO and flushes
+     * @param recoveryApplier idempotent replay applier used if an overlapping expired journal entry
+     *        must be recovered before taking over a lock
      */
     public void commit(final String txId, final StoreRdfConfiguration conf, final Set<String> lockScopes,
             final Map<String, Long> expectedVersions, final Collection<String> bumpScopes,
-            final Supplier<TxBatch> batchResolver, final java.util.function.Consumer<TxBatch> applier) {
+            final Supplier<TxBatch> batchResolver, final Consumer<TxBatch> applier,
+            final Consumer<TxBatch> recoveryApplier) {
         final TxLockMode mode = TxLockMode.parse(conf.getTxLocking());
         final boolean useJournal = conf.isTxJournal();
         final long leaseMs = conf.getTxLockLeaseMs();
         if (mode != TxLockMode.NONE || useJournal) {
             ensureTable();
         }
-        try (TxLockManager.HeldLeases held = mode != TxLockMode.NONE && !lockScopes.isEmpty()
-                ? locks.acquireLeases(txId, lockScopes, leaseMs) : null) {
-            if (mode != TxLockMode.NONE && !expectedVersions.isEmpty()) {
-                locks.verifyVersions(expectedVersions);
+
+        final Set<String> overlapScopes = new LinkedHashSet<>(lockScopes);
+        overlapScopes.addAll(expectedVersions.keySet());
+        overlapScopes.addAll(bumpScopes);
+
+        for (int attempt = 0; attempt < MAX_RECOVERY_RETRIES; attempt++) {
+            TxLockManager.HeldLeases held = null;
+            if (mode != TxLockMode.NONE && !lockScopes.isEmpty()) {
+                final TxLockManager.AcquireResult res = locks.tryAcquireLeases(
+                        txId, lockScopes, leaseMs, useJournal ? journal::hasPending : id -> false);
+                if (res instanceof TxLockManager.AcquireResult.NeedsRecovery needs) {
+                    final TxJournal.PendingEntry pending = journal.getPending(needs.expiredTxId());
+                    if (pending != null) {
+                        journal.recoverEntry(pending, recoveryApplier, true, leaseMs);
+                    }
+                    continue;
+                }
+                held = ((TxLockManager.AcquireResult.Acquired) res).leases();
             }
-            final TxBatch batch = batchResolver.get();
-            if (batch == null || batch.isEmpty()) {
+
+            TxJournal.PendingEntry expiredOverlapping = null;
+            try {
+                if (useJournal) {
+                    // Check for any pending committed entry on an overlapping scope (covers CLEAR ALL,
+                    // cross-mode locks, and journal records whose lease row is absent or expired).
+                    final long now = System.currentTimeMillis();
+                    final List<TxJournal.PendingEntry> allPending = journal.listPending(false, now);
+                    for (final TxJournal.PendingEntry p : allPending) {
+                        if (!overlaps(mode, overlapScopes, p.batch())) {
+                            continue;
+                        }
+                        if (p.leaseExpiresAtMs() < now) {
+                            expiredOverlapping = p;
+                            break;
+                        }
+                        throw new TxConflictException("Transaction conflict: overlapping transaction "
+                                + p.txId() + " is currently committing");
+                    }
+                }
+                if (expiredOverlapping != null) {
+                    // Release our leases in finally, recover expiredOverlapping outside them, then retry.
+                    continue;
+                }
+
+                if (mode != TxLockMode.NONE && !expectedVersions.isEmpty()) {
+                    locks.verifyVersions(expectedVersions);
+                }
+
+                final Map<String, Long> preCommitVersions = new LinkedHashMap<>();
+                if (mode != TxLockMode.NONE && !bumpScopes.isEmpty()) {
+                    for (final String scope : bumpScopes) {
+                        preCommitVersions.put(scope, locks.readVersion(scope));
+                    }
+                }
+
+                final TxBatch resolved = batchResolver.get();
+                if (resolved == null || resolved.isEmpty()) {
+                    return;
+                }
+                final TxBatch batch = resolved.withCoordination(lockScopes, bumpScopes, preCommitVersions);
+
+                // Fencing check: refuse to write COMMITTED if our lease expired or was stolen during resolution.
+                if (held != null && !held.verifyHeld()) {
+                    throw new TxConflictException("Transaction commit lease expired before commit point for " + txId);
+                }
+
+                if (useJournal) {
+                    final long now = System.currentTimeMillis();
+                    final long journalExpiry = held != null ? held.expiresAtMs() : now + leaseMs;
+                    journal.writeCommittedAt(batch, now, journalExpiry);
+                }
+                applier.accept(batch);
+                if (mode != TxLockMode.NONE && !bumpScopes.isEmpty()) {
+                    locks.bumpVersions(bumpScopes);
+                }
+                if (useJournal) {
+                    journal.markComplete(txId);
+                }
                 return;
-            }
-            if (useJournal) {
-                journal.writeCommitted(batch, leaseMs);
-            }
-            applier.accept(batch);
-            if (mode != TxLockMode.NONE && !bumpScopes.isEmpty()) {
-                locks.bumpVersions(bumpScopes);
-            }
-            if (useJournal) {
-                journal.markComplete(txId);
+            } finally {
+                if (held != null) {
+                    held.close();
+                }
+                if (expiredOverlapping != null) {
+                    journal.recoverEntry(expiredOverlapping, recoveryApplier, true, leaseMs);
+                }
             }
         }
+        throw new TxConflictException("Transaction conflict: pending recovery did not settle after "
+                + MAX_RECOVERY_RETRIES + " attempts for " + txId);
+    }
+
+    private static boolean overlaps(final TxLockMode mode, final Set<String> commitScopes, final TxBatch pending) {
+        if (mode == TxLockMode.NONE || commitScopes.isEmpty()) {
+            return true;
+        }
+        final Set<String> pendingScopes = new LinkedHashSet<>(pending.effectiveLockScopes());
+        pendingScopes.addAll(pending.effectiveBumpScopes());
+        if (pendingScopes.isEmpty()) {
+            return true;
+        }
+        return TxLockManager.scopesOverlap(commitScopes, pendingScopes);
     }
 }

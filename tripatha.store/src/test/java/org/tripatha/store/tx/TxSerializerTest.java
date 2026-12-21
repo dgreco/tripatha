@@ -17,11 +17,17 @@ package org.tripatha.store.tx;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
@@ -89,5 +95,66 @@ class TxSerializerTest {
 
         final TxBatch.Clear c2 = (TxBatch.Clear) decoded.entries().get(4);
         assertEquals(0, c2.graphs().size());
+    }
+
+    @Test
+    void roundTripsV2CoordinationMetadataAndDecodesLegacyV1() throws Exception {
+        final RyaIRI g1 = new RyaIRI("urn:g1");
+        final RyaStatement add = new RyaStatement(new RyaIRI("urn:s"), new RyaIRI("urn:p"),
+                new RyaType(XSD.STRING, "v"), g1, null, null, null, 77L);
+        final String scopeG1 = TxLockManager.graphScope(g1, "");
+        final TxBatch v2 = new TxBatch("tx-v2", "PUBLIC", List.of(new TxBatch.Add(add)))
+                .withCoordination(List.of(scopeG1), List.of(scopeG1), Map.of(scopeG1, 3L));
+
+        final TxBatch decoded = TxSerializer.deserialize(TxSerializer.serialize(v2));
+        assertEquals(List.of(scopeG1), decoded.lockScopes());
+        assertEquals(List.of(scopeG1), decoded.bumpScopes());
+        assertEquals(Map.of(scopeG1, 3L), decoded.preCommitVersions());
+        assertEquals(Set.of(scopeG1), decoded.effectiveLockScopes());
+        assertEquals(Set.of(scopeG1), decoded.effectiveBumpScopes());
+
+        // Construct a legacy v1 payload (no trailing scope/version sections) and verify fallback inference.
+        final ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (DataOutputStream out = new DataOutputStream(baos)) {
+            out.writeByte(1); // FORMAT_VERSION_V1
+            final byte[] idBytes = "tx-v1".getBytes(StandardCharsets.UTF_8);
+            out.writeInt(idBytes.length);
+            out.write(idBytes);
+            out.writeInt(0); // auths ""
+            out.writeInt(1); // 1 Clear entry on g1
+            out.writeByte(3); // TAG_CLEAR
+            out.writeInt(1);
+            final byte[] gBytes = g1.getData().getBytes(StandardCharsets.UTF_8);
+            out.writeInt(gBytes.length);
+            out.write(gBytes);
+        }
+        final TxBatch decodedV1 = TxSerializer.deserialize(baos.toByteArray());
+        assertEquals("tx-v1", decodedV1.txId());
+        assertTrue(decodedV1.lockScopes().isEmpty());
+        assertTrue(decodedV1.preCommitVersions().isEmpty());
+        assertEquals(Set.of(scopeG1), decodedV1.effectiveLockScopes());
+        assertEquals(Set.of(scopeG1), decodedV1.effectiveBumpScopes());
+    }
+
+    @Test
+    void scopeOverlapRespectsWildcardsModesAndVisibilities() {
+        final String g1 = TxLockManager.graphScope(new RyaIRI("urn:g1"), "");
+        final String g2 = TxLockManager.graphScope(new RyaIRI("urn:g2"), "");
+        final String s1 = TxLockManager.subjectScope(new RyaIRI("urn:alice"), "");
+        final String s2 = TxLockManager.subjectScope(new RyaIRI("urn:bob"), "");
+        final String all = TxLockManager.allGraphsScope("");
+        final String g1TenantA = TxLockManager.graphScope(new RyaIRI("urn:g1"), "TENANT_A");
+        final String allTenantA = TxLockManager.allGraphsScope("TENANT_A");
+
+        assertTrue(TxLockManager.scopesOverlap(g1, g1));
+        assertFalse(TxLockManager.scopesOverlap(g1, g2));
+        assertFalse(TxLockManager.scopesOverlap(s1, s2));
+        assertTrue(TxLockManager.scopesOverlap(all, g1));
+        assertTrue(TxLockManager.scopesOverlap(g1, all));
+        assertTrue(TxLockManager.scopesOverlap(all, s1));
+        assertTrue(TxLockManager.scopesOverlap(g1, s1));
+        assertFalse(TxLockManager.scopesOverlap(g1, g1TenantA));
+        assertFalse(TxLockManager.scopesOverlap(all, g1TenantA));
+        assertTrue(TxLockManager.scopesOverlap(allTenantA, g1TenantA));
     }
 }

@@ -455,6 +455,231 @@ public class TransactionIT extends RyaSailITBase {
         }
     }
 
+    /**
+     * Regression test for crash recovery deleting a later committed transaction:
+     * Tx1 replaces graph G1, writes COMMITTED to txlog, and crashes before apply; its lease expires.
+     * Tx2 then commits a new replacement to G1, and recovery runs afterward.
+     * Tx1 must be recovered BEFORE Tx2 can take over G1 (advancing G1's version), so later recovery
+     * can never replay Tx1 on top of Tx2 and wipe out Tx2's data.
+     */
+    @Test
+    public void expiredGraphReplaceIsRecoveredBeforeTakeoverAndCannotDeleteLaterCommit() {
+        final StoreRdfConfiguration conf = txConf("graph");
+        conf.setTxRecoveryIntervalMs(0L); // manual recovery to simulate the 30s lease vs 60s recovery gap
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail = RyaSailFactory.createSail(getStore(), conf);
+        final SailRepository repo = new SailRepository(sail);
+        repo.init();
+        try {
+            final RyaStoreDAO dao = (RyaStoreDAO) sail.getRyaDAO();
+            // Seed initial data in G1 (version becomes 1).
+            try (SailRepositoryConnection c = repo.getConnection()) {
+                c.begin();
+                c.add(ALICE, STATE, VF.createLiteral("seed"), G1);
+                c.commit();
+            }
+
+            // Simulate Tx1 replacing G1: recorded COMMITTED + expired lease, crashed before apply.
+            final long now = System.currentTimeMillis();
+            final String g1Scope = TxLockManager.graphScope(new RyaIRI(G1.stringValue()), "");
+            final RyaStatement tx1Stmt = new RyaStatement(new RyaIRI(ALICE.stringValue()),
+                    new RyaIRI(STATE.stringValue()), new RyaType("from-tx1"), new RyaIRI(G1.stringValue()),
+                    null, null, null, now - 5_000L);
+            final TxBatch tx1Batch = new TxBatch("crashed-replace-tx1", "", List.of(
+                    new TxBatch.Clear(List.of(new RyaIRI(G1.stringValue()))),
+                    new TxBatch.Add(tx1Stmt)));
+            dao.txCoordinator().locks().putLeaseForTest(g1Scope, "crashed-replace-tx1", now - 2_000L);
+            dao.txCoordinator().journal().writeCommittedAt(tx1Batch, now - 35_000L, now - 2_000L);
+
+            // Tx2 begins observing version 1 (before Tx1 was recovered) and attempts to replace G1.
+            // Pre-takeover recovery must replay Tx1 first and bump G1's version to 2 -> Tx2 conflicts cleanly!
+            try (SailRepositoryConnection tx2 = repo.getConnection()) {
+                tx2.begin();
+                tx2.clear(G1);
+                tx2.add(ALICE, STATE, VF.createLiteral("from-tx2"), G1);
+                final RepositoryException err = assertThrows(RepositoryException.class, tx2::commit);
+                assertTrue(hasCause(err, SailConflictException.class),
+                        () -> "Expected SailConflictException after pre-takeover recovery, got: " + err);
+                tx2.rollback();
+            }
+
+            // Tx1's journal entry must already be drained and its state visible.
+            assertTrue(dao.pendingTransactions(false).isEmpty());
+            try (SailRepositoryConnection check = repo.getConnection()) {
+                assertEquals(Set.of("from-tx1"), selectStates(check));
+            }
+
+            // Tx2 retries on the fresh version (2) and replaces G1 with "from-tx2".
+            try (SailRepositoryConnection tx2Retry = repo.getConnection()) {
+                tx2Retry.begin();
+                tx2Retry.clear(G1);
+                tx2Retry.add(ALICE, STATE, VF.createLiteral("from-tx2"), G1);
+                tx2Retry.commit();
+            }
+
+            // Running recovery now must find nothing and MUST preserve Tx2's committed data.
+            assertEquals(0, dao.recoverTransactions(true));
+            try (SailRepositoryConnection verify = repo.getConnection()) {
+                assertEquals(Set.of("from-tx2"), selectStates(verify));
+                assertFalse(verify.hasStatement(ALICE, STATE, VF.createLiteral("from-tx1"), false, G1));
+            }
+
+            // Also test the exact direct-journal-write reproduction (no lock row present at all!).
+            final long now2 = System.currentTimeMillis();
+            final RyaStatement tx3Stmt = new RyaStatement(new RyaIRI(ALICE.stringValue()),
+                    new RyaIRI(STATE.stringValue()), new RyaType("from-direct-tx3"), new RyaIRI(G1.stringValue()),
+                    null, null, null, now2 - 5_000L);
+            final TxBatch tx3Batch = new TxBatch("direct-replace-tx3", "", List.of(
+                    new TxBatch.Clear(List.of(new RyaIRI(G1.stringValue()))),
+                    new TxBatch.Add(tx3Stmt)));
+            dao.txCoordinator().journal().writeCommittedAt(tx3Batch, now2 - 35_000L, now2 - 2_000L);
+
+            try (SailRepositoryConnection tx4 = repo.getConnection()) {
+                tx4.begin();
+                tx4.clear(G1);
+                tx4.add(ALICE, STATE, VF.createLiteral("from-tx4"), G1);
+                final RepositoryException err = assertThrows(RepositoryException.class, tx4::commit);
+                assertTrue(hasCause(err, SailConflictException.class), () -> "Expected conflict, got: " + err);
+                tx4.rollback();
+            }
+            try (SailRepositoryConnection tx4Retry = repo.getConnection()) {
+                tx4Retry.begin();
+                tx4Retry.clear(G1);
+                tx4Retry.add(ALICE, STATE, VF.createLiteral("from-tx4"), G1);
+                tx4Retry.commit();
+            }
+            assertEquals(0, dao.recoverTransactions(true));
+            try (SailRepositoryConnection verify = repo.getConnection()) {
+                assertEquals(Set.of("from-tx4"), selectStates(verify));
+            }
+        } finally {
+            repo.shutDown();
+        }
+    }
+
+    /**
+     * Regression test for add-only crash recovery resurrecting an old value next to a newer commit,
+     * and for background recovery advancing optimistic versions so in-flight transactions conflict.
+     */
+    @Test
+    public void expiredAddIsRecoveredBeforeTakeoverAndBackgroundRecoveryBumpsVersion() {
+        final StoreRdfConfiguration conf = txConf("graph");
+        conf.setTxRecoveryIntervalMs(0L);
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail = RyaSailFactory.createSail(getStore(), conf);
+        final SailRepository repo = new SailRepository(sail);
+        repo.init();
+        try {
+            final RyaStoreDAO dao = (RyaStoreDAO) sail.getRyaDAO();
+            final long now = System.currentTimeMillis();
+            final RyaStatement oldAdd = new RyaStatement(new RyaIRI(ALICE.stringValue()),
+                    new RyaIRI(STATE.stringValue()), new RyaType("stale-add"), new RyaIRI(G1.stringValue()),
+                    null, null, null, now - 5_000L);
+            dao.txCoordinator().journal().writeCommittedAt(
+                    new TxBatch("crashed-add-tx1", "", List.of(new TxBatch.Add(oldAdd))),
+                    now - 35_000L, now - 2_000L);
+
+            // Start Tx2 BEFORE background recovery runs (Tx2 observes ver(G1) == 0).
+            try (SailRepositoryConnection tx2 = repo.getConnection()) {
+                tx2.begin();
+                tx2.add(ALICE, STATE, VF.createLiteral("tx2-val"), G1);
+
+                // Background recovery replays crashed-add-tx1 under lock and MUST advance ver(G1) to 1.
+                assertEquals(1, dao.recoverTransactions(true));
+                assertEquals(1L, dao.txCoordinator().locks()
+                        .readVersion(TxLockManager.graphScope(new RyaIRI(G1.stringValue()), "")));
+
+                // Tx2 observed ver(G1) == 0 -> must now detect conflict rather than silently clobbering.
+                final RepositoryException err = assertThrows(RepositoryException.class, tx2::commit);
+                assertTrue(hasCause(err, SailConflictException.class), () -> "Expected conflict, got: " + err);
+                tx2.rollback();
+            }
+
+            // Fresh Tx2 sees "stale-add", replaces it with "fresh-val", and recovery never resurrects "stale-add".
+            try (SailRepositoryConnection tx2Retry = repo.getConnection()) {
+                tx2Retry.begin();
+                tx2Retry.remove(ALICE, STATE, VF.createLiteral("stale-add"), G1);
+                tx2Retry.add(ALICE, STATE, VF.createLiteral("fresh-val"), G1);
+                tx2Retry.commit();
+            }
+            assertEquals(0, dao.recoverTransactions(true));
+            try (SailRepositoryConnection verify = repo.getConnection()) {
+                assertEquals(Set.of("fresh-val"), selectStates(verify));
+            }
+        } finally {
+            repo.shutDown();
+        }
+    }
+
+    /**
+     * Regression test for cross-scope pending recovery (CLEAR ALL vs single-graph commit) and
+     * lock-protected recovery refusing to replay onto an actively locked graph.
+     */
+    @Test
+    public void expiredClearAllRecoversBeforeGraphCommitAndRecoveryRespectsActiveLock() {
+        final StoreRdfConfiguration conf = txConf("graph");
+        conf.setTxRecoveryIntervalMs(0L);
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail = RyaSailFactory.createSail(getStore(), conf);
+        final SailRepository repo = new SailRepository(sail);
+        repo.init();
+        try {
+            final RyaStoreDAO dao = (RyaStoreDAO) sail.getRyaDAO();
+            try (SailRepositoryConnection seed = repo.getConnection()) {
+                seed.begin();
+                seed.add(ALICE, STATE, VF.createLiteral("before-clear-all"), G1);
+                seed.commit();
+            }
+
+            final long now = System.currentTimeMillis();
+            final String allScope = TxLockManager.allGraphsScope("");
+            final TxBatch clearAll = new TxBatch("crashed-clear-all", "", List.of(new TxBatch.Clear(List.of())));
+            dao.txCoordinator().locks().putLeaseForTest(allScope, "crashed-clear-all", now - 2_000L);
+            dao.txCoordinator().journal().writeCommittedAt(clearAll, now - 35_000L, now - 2_000L);
+
+            // While another live transaction holds g1Scope, recovery MUST defer BOTH the overlapping
+            // crashed-clear-all and blocked-g1-tx rather than replaying onto an actively locked graph.
+            final String g1Scope = TxLockManager.graphScope(new RyaIRI(G1.stringValue()), "");
+            try (TxLockManager.HeldLeases liveLock = dao.txCoordinator().locks()
+                    .acquireLeases("live-other-tx", List.of(g1Scope), 30_000L)) {
+                final RyaStatement blockedAdd = new RyaStatement(new RyaIRI(BOB.stringValue()),
+                        new RyaIRI(STATE.stringValue()), new RyaType("blocked-by-live"), new RyaIRI(G1.stringValue()),
+                        null, null, null, now - 4_000L);
+                dao.txCoordinator().journal().writeCommittedAt(
+                        new TxBatch("blocked-g1-tx", "", List.of(new TxBatch.Add(blockedAdd))),
+                        now - 34_000L, now - 1_000L);
+                assertEquals(0, dao.recoverTransactions(true));
+                assertEquals(2, dao.pendingTransactions(false).size());
+            }
+
+            // Now live-other-tx released G1; Tx2 attempting to write G1 recovers BOTH crashed-clear-all
+            // (oldest first!) and blocked-g1-tx BEFORE taking over G1, then conflicts cleanly.
+            try (SailRepositoryConnection tx2 = repo.getConnection()) {
+                tx2.begin();
+                tx2.clear(G1);
+                tx2.add(BOB, STATE, VF.createLiteral("tx2-final"), G1);
+                final RepositoryException err = assertThrows(RepositoryException.class, tx2::commit);
+                assertTrue(hasCause(err, SailConflictException.class), () -> "Expected conflict, got: " + err);
+                tx2.rollback();
+            }
+            // Both pending entries must have been drained oldest-first (seed cleared, blocked-by-live applied).
+            assertTrue(dao.pendingTransactions(false).isEmpty());
+            try (SailRepositoryConnection check = repo.getConnection()) {
+                assertEquals(Set.of("blocked-by-live"), selectStates(check));
+            }
+            // Retry commits cleanly and later recovery preserves "tx2-final".
+            try (SailRepositoryConnection tx2Retry = repo.getConnection()) {
+                tx2Retry.begin();
+                tx2Retry.clear(G1);
+                tx2Retry.add(BOB, STATE, VF.createLiteral("tx2-final"), G1);
+                tx2Retry.commit();
+            }
+            assertEquals(0, dao.recoverTransactions(true));
+            try (SailRepositoryConnection verify = repo.getConnection()) {
+                assertEquals(Set.of("tx2-final"), selectStates(verify));
+            }
+        } finally {
+            repo.shutDown();
+        }
+    }
+
     private static Set<String> selectStates(final SailRepositoryConnection conn) {
         final Set<String> values = new HashSet<>();
         try (TupleQueryResult res = conn.prepareTupleQuery("SELECT ?v WHERE { ?s <urn:state> ?v }").evaluate()) {
