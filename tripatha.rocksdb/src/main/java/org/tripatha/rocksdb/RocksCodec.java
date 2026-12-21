@@ -201,8 +201,11 @@ final class RocksCodec {
         return out;
     }
 
-    /** The value of a statement, index or metadata cell. */
+    /** The value of a statement, index or metadata cell (0-byte compact form when timestamp==0 and value is empty). */
     static byte[] value(final long timestamp, final byte[] value) {
+        if (timestamp == 0L && value.length == 0) {
+            return EMPTY;
+        }
         final byte[] out = new byte[TIMESTAMP_BYTES + value.length];
         LONG_BE.set(out, 0, timestamp);
         if (value.length > 0) {
@@ -211,9 +214,9 @@ final class RocksCodec {
         return out;
     }
 
-    /** The timestamp in a stored value. */
+    /** The timestamp in a stored value (0 for compact 0-byte values). */
     static long timestamp(final byte[] stored) {
-        return (long) LONG_BE.get(stored, 0);
+        return stored.length == 0 ? 0L : (long) LONG_BE.get(stored, 0);
     }
 
     /** A counter delta, and a counter's sum, as RocksDB's 64-bit add operator reads and writes them. */
@@ -274,7 +277,7 @@ final class RocksCodec {
             return new Cell(row, family, qualifier, visibility, 0, stored);
         }
         return new Cell(row, family, qualifier, visibility, timestamp(stored),
-                stored.length == TIMESTAMP_BYTES ? EMPTY : Arrays.copyOfRange(stored, TIMESTAMP_BYTES, stored.length));
+                stored.length <= TIMESTAMP_BYTES ? EMPTY : Arrays.copyOfRange(stored, TIMESTAMP_BYTES, stored.length));
     }
 
     /** The row of a stored key: up to {@code 00 01}, with escaped {@code 00} bytes restored. */
