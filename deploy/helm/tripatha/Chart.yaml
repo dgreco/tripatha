@@ -2,8 +2,8 @@ apiVersion: v2
 name: tripatha
 description: Tripatha RDF 1.1/1.2 SPARQL triple store (RocksDB, Accumulo, or HBase)
 type: application
-version: 1.2.4
-appVersion: "1.2.4"
+version: 1.2.5
+appVersion: "1.2.5"
 home: https://tripatha.org
 sources:
   - https://github.com/dgreco/tripatha
