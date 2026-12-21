@@ -528,6 +528,7 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
 
     @Override
     protected CloseableIteration<? extends Resource> getContextIDsInternal() throws SailException {
+        observeScopesForRead(null);
         try {
             final List<Resource> graphs = new ArrayList<>();
             try (CloseableIteration<RyaIRI> ids = ryaDAO.getContextIDs(conf)) {
@@ -556,6 +557,7 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
 
     @Override
     protected long sizeInternal(final Resource... contexts) throws SailException {
+        observeScopesForRead(null, contexts);
         if (txBuffer != null && !txBuffer.isEmpty()) {
             long count = 0L;
             try (CloseableIteration<? extends Statement> it =
@@ -624,6 +626,52 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
         return conf.getCv() == null ? "" : conf.getCv();
     }
 
+    /**
+     * All visibility labels this connection is allowed to read: unlabeled ({@code ""}), every
+     * configured read authorization in {@code conf.getAuths()}, and this connection's write
+     * visibility tokens. Observing versions across these labels links writers who share read
+     * access (e.g. both read {@code A} and {@code B}, one writes {@code A} and one writes
+     * {@code B}) without leaking conflicts across disjoint tenants.
+     */
+    private Set<String> txReadLabels() {
+        final java.util.LinkedHashSet<String> labels = new java.util.LinkedHashSet<>();
+        labels.add("");
+        final String[] auths = conf.getAuths();
+        if (auths != null) {
+            for (final String a : auths) {
+                if (a != null && !a.isEmpty()) {
+                    labels.add(a);
+                }
+            }
+        }
+        labels.addAll(TxLockManager.visibilityTokens(txVisibility()));
+        return labels;
+    }
+
+    /** Labels this connection's writes are tagged with (atomic tokens of {@code conf.getCv()}). */
+    private Set<String> txWriteLabels() {
+        return TxLockManager.visibilityTokens(txVisibility());
+    }
+
+    /**
+     * Labels locked exclusively on commit: every atomic token of {@code conf.getCv()} plus every
+     * read authorization in {@code conf.getAuths()}. Disjoint tenants (e.g. {@code auths=[A], cv=A}
+     * vs {@code auths=[B], cv=B}) hold completely disjoint lock sets, while clients sharing read
+     * authorizations serialize on their shared labels.
+     */
+    private Set<String> txLockLabels() {
+        final java.util.LinkedHashSet<String> labels = new java.util.LinkedHashSet<>(txWriteLabels());
+        final String[] auths = conf.getAuths();
+        if (auths != null) {
+            for (final String a : auths) {
+                if (a != null && !a.isEmpty()) {
+                    labels.add(a);
+                }
+            }
+        }
+        return labels;
+    }
+
     private TxLockMode txLockMode() {
         return TxLockMode.parse(conf.getTxLocking());
     }
@@ -641,16 +689,39 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
         }
     }
 
+    private void observeGraphForReadableLabels(final RyaIRI graph) {
+        for (final String vis : txReadLabels()) {
+            recordObservedVersion(TxLockManager.graphScope(graph, vis));
+        }
+    }
+
+    private void observeSubjectForReadableLabels(final RyaIRI subject) {
+        for (final String vis : txReadLabels()) {
+            recordObservedVersion(TxLockManager.subjectScope(subject, vis));
+        }
+    }
+
+    private void observeAnyWriteForReadableLabels() {
+        for (final String vis : txReadLabels()) {
+            recordObservedVersion(TxLockManager.anyWriteScope(vis));
+        }
+    }
+
+    private void observeAllGraphsForReadableLabels() {
+        for (final String vis : txReadLabels()) {
+            recordObservedVersion(TxLockManager.allGraphsScope(vis));
+        }
+    }
+
     private void observeScopeForWrite(final RyaIRI subject, final RyaIRI context) {
         final TxLockMode mode = txLockMode();
         if (mode == TxLockMode.NONE) {
             return;
         }
-        final String vis = txVisibility();
         if (mode == TxLockMode.GRAPH) {
-            recordObservedVersion(TxLockManager.graphScope(context, vis));
+            observeGraphForReadableLabels(context);
         } else if (subject != null) {
-            recordObservedVersion(TxLockManager.subjectScope(subject, vis));
+            observeSubjectForReadableLabels(subject);
         }
     }
 
@@ -659,17 +730,15 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
         if (mode == TxLockMode.NONE) {
             return;
         }
-        final String vis = txVisibility();
         if (mode == TxLockMode.SUBJECT && subject != null) {
-            recordObservedVersion(TxLockManager.subjectScope(RdfToRyaConversions.convertResource(subject), vis));
+            observeSubjectForReadableLabels(RdfToRyaConversions.convertResource(subject));
             return;
         }
         if (normalizedContexts.length == 0) {
-            recordObservedVersion(TxLockManager.allGraphsScope(vis));
+            observeAllGraphsForReadableLabels();
         } else {
             for (final Resource ctx : normalizedContexts) {
-                recordObservedVersion(TxLockManager.graphScope(
-                        ctx == null ? null : RdfToRyaConversions.convertResource(ctx), vis));
+                observeGraphForReadableLabels(ctx == null ? null : RdfToRyaConversions.convertResource(ctx));
             }
         }
     }
@@ -678,13 +747,11 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
         if (txLockMode() == TxLockMode.NONE) {
             return;
         }
-        final String vis = txVisibility();
         if (normalizedContexts.length == 0) {
-            recordObservedVersion(TxLockManager.allGraphsScope(vis));
+            observeAllGraphsForReadableLabels();
         } else {
             for (final Resource ctx : normalizedContexts) {
-                recordObservedVersion(TxLockManager.graphScope(
-                        ctx == null ? null : RdfToRyaConversions.convertResource(ctx), vis));
+                observeGraphForReadableLabels(ctx == null ? null : RdfToRyaConversions.convertResource(ctx));
             }
         }
     }
@@ -693,22 +760,20 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
         if (observedVersions == null || txLockMode() == TxLockMode.NONE) {
             return;
         }
-        final String vis = txVisibility();
         if (txLockMode() == TxLockMode.SUBJECT) {
             if (subject != null) {
-                recordObservedVersion(TxLockManager.subjectScope(RdfToRyaConversions.convertResource(subject), vis));
+                observeSubjectForReadableLabels(RdfToRyaConversions.convertResource(subject));
             } else {
-                recordObservedVersion(TxLockManager.anyWriteScope(vis));
+                observeAnyWriteForReadableLabels();
             }
             return;
         }
         if (contexts == null || contexts.length == 0) {
             // Empty contexts in RDF4J reads across all graphs (default + every named graph).
-            recordObservedVersion(TxLockManager.anyWriteScope(vis));
+            observeAnyWriteForReadableLabels();
         } else {
             for (final Resource ctx : distinct(contexts)) {
-                recordObservedVersion(TxLockManager.graphScope(
-                        ctx == null ? null : RdfToRyaConversions.convertResource(ctx), vis));
+                observeGraphForReadableLabels(ctx == null ? null : RdfToRyaConversions.convertResource(ctx));
             }
         }
     }
@@ -717,7 +782,6 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
         if (observedVersions == null || txLockMode() == TxLockMode.NONE) {
             return;
         }
-        final String vis = txVisibility();
         final TxLockMode mode = txLockMode();
         if (mode == TxLockMode.SUBJECT) {
             final boolean[] needsAny = {false};
@@ -726,8 +790,7 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
                 public void meet(final StatementPattern sp) {
                     final Value subj = resolveVar(sp.getSubjectVar(), bindings);
                     if (subj instanceof Resource res) {
-                        recordObservedVersion(TxLockManager.subjectScope(
-                                RdfToRyaConversions.convertResource(res), vis));
+                        observeSubjectForReadableLabels(RdfToRyaConversions.convertResource(res));
                     } else {
                         needsAny[0] = true;
                     }
@@ -746,7 +809,7 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
                 }
             });
             if (needsAny[0]) {
-                recordObservedVersion(TxLockManager.anyWriteScope(vis));
+                observeAnyWriteForReadableLabels();
             }
             return;
         }
@@ -757,15 +820,13 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
         if (hasDatasetDefault) {
             for (final IRI g : dataset.getDefaultGraphs()) {
                 final Resource norm = normalizeContext(g);
-                recordObservedVersion(TxLockManager.graphScope(
-                        norm == null ? null : RdfToRyaConversions.convertResource(norm), vis));
+                observeGraphForReadableLabels(norm == null ? null : RdfToRyaConversions.convertResource(norm));
             }
         }
         if (hasDatasetNamed) {
             for (final IRI g : dataset.getNamedGraphs()) {
                 final Resource norm = normalizeContext(g);
-                recordObservedVersion(TxLockManager.graphScope(
-                        norm == null ? null : RdfToRyaConversions.convertResource(norm), vis));
+                observeGraphForReadableLabels(norm == null ? null : RdfToRyaConversions.convertResource(norm));
             }
         }
 
@@ -778,8 +839,7 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
                     final Value ctxVal = resolveVar(ctxVar, bindings);
                     if (ctxVal instanceof Resource res) {
                         final Resource norm = normalizeContext(res);
-                        recordObservedVersion(TxLockManager.graphScope(
-                                norm == null ? null : RdfToRyaConversions.convertResource(norm), vis));
+                        observeGraphForReadableLabels(norm == null ? null : RdfToRyaConversions.convertResource(norm));
                     } else if (!hasDatasetNamed) {
                         // Variable GRAPH ?g without an enumerated dataset named-graph list: any commit conflicts.
                         needsAnyGraph[0] = true;
@@ -808,9 +868,9 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
             }
         });
         if (needsAnyGraph[0]) {
-            recordObservedVersion(TxLockManager.anyWriteScope(vis));
+            observeAnyWriteForReadableLabels();
         } else if (!sawPattern[0] && !hasDatasetDefault && !hasDatasetNamed) {
-            recordObservedVersion(TxLockManager.graphScope(null, vis));
+            observeGraphForReadableLabels(null);
         }
     }
 
@@ -854,7 +914,7 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
             storeConf.setReadSnapshot(txSnapshot);
         }
         if (txLockMode() != TxLockMode.NONE) {
-            recordObservedVersion(TxLockManager.allGraphsScope(txVisibility()));
+            observeAllGraphsForReadableLabels();
         }
     }
 
@@ -873,7 +933,8 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
             final RyaStoreDAO dao = (RyaStoreDAO) ryaDAO;
             final StoreRdfConfiguration storeConf = (StoreRdfConfiguration) conf;
             final TxLockMode mode = txLockMode();
-            final TransactionBuffer.LockPlan plan = buffer.planLocks(mode, txVisibility(), conf.getTxMaxSubjectLocks());
+            final TransactionBuffer.LockPlan plan = buffer.planLocks(
+                    mode, txLockLabels(), txWriteLabels(), conf.getTxMaxSubjectLocks());
             final String txId = TxCoordinator.newTxId();
             try {
                 dao.txCoordinator().commit(txId, storeConf, plan.lockScopes(),
