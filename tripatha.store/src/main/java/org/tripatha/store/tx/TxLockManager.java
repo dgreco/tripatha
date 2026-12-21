@@ -26,8 +26,15 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.function.LongConsumer;
 import java.util.function.Predicate;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.tripatha.api.domain.RyaIRI;
 import org.tripatha.store.spi.Auths;
 import org.tripatha.store.spi.Cell;
@@ -44,9 +51,11 @@ import org.tripatha.store.spi.Store;
  * <ul>
  *   <li>{@code lock:<scopeKey>}, family {@code l}, qualifier {@code lease}: short-lived mutual
  *       exclusion lease ({@code expiresAtMs (8B BE) + txId}) preventing concurrent commits from
- *       interleaving writes to the same graph or subject. Stale leases whose expiry has passed are
- *       atomically stolen via CAS only after any pending journal record for the expired holder has
- *       been recovered.</li>
+ *       interleaving writes to the same graph or subject. Active writers renew their leases in the
+ *       background while applying large commits, and check lease ownership before every flush or
+ *       delete so a stalled writer whose lease was stolen stops immediately. Stale leases whose
+ *       expiry has passed are atomically stolen via CAS only after any pending journal record for
+ *       the expired holder has been recovered.</li>
  *   <li>{@code ver:<scopeKey>}, family {@code v}, qualifier {@code ver}: monotonically increasing
  *       8-byte version counter checked at commit time against the version observed when the
  *       transaction started or first touched that scope, preventing lost updates across
@@ -57,9 +66,18 @@ import org.tripatha.store.spi.Store;
  * visibility labels do not block or signal each other.
  */
 public final class TxLockManager {
+    private static final Logger log = LoggerFactory.getLogger(TxLockManager.class);
+
+    private static final ScheduledExecutorService RENEW_EXECUTOR = Executors.newSingleThreadScheduledExecutor(r -> {
+        final Thread t = new Thread(r, "tripatha-tx-lease-renewer");
+        t.setDaemon(true);
+        return t;
+    });
+
     private static final byte[] LOCK_PREFIX = "lock:".getBytes(StandardCharsets.UTF_8);
     private static final byte[] LOCK_CF = "l".getBytes(StandardCharsets.UTF_8);
     private static final byte[] LOCK_CQ = "lease".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] EMPTY = new byte[0];
     private static final byte[] VER_CF = "v".getBytes(StandardCharsets.UTF_8);
     private static final byte[] VER_CQ = "ver".getBytes(StandardCharsets.UTF_8);
     private static final ScanSpec LOCK_SCAN = ScanSpec.builder(Auths.NONE).column(LOCK_CF, LOCK_CQ).build();
@@ -201,7 +219,7 @@ public final class TxLockManager {
                     continue;
                 }
                 final byte[] existingAll = readCell(lockRow(allKey), LOCK_SCAN);
-                if (existingAll != null) {
+                if (existingAll != null && existingAll.length >= Long.BYTES) {
                     final String holder = decodeTxId(existingAll);
                     if (decodeExpiry(existingAll) >= System.currentTimeMillis()) {
                         throw new TxConflictException("Transaction conflict: " + describe(allKey)
@@ -219,11 +237,10 @@ public final class TxLockManager {
                     held.put(row, mine);
                     continue;
                 }
-                // Check if the existing holder's lease has expired (crashed writer).
+                // Check if the lock was cleanly released (EMPTY sentinel) or expired (crashed writer).
                 final byte[] existing = readCell(row, LOCK_SCAN);
-                if (existing == null) {
-                    // Released between our CAS and read: retry once.
-                    if (store.compareAndSet(txLogTable, row, LOCK_CF, LOCK_CQ, null, mine)) {
+                if (existing == null || existing.length == 0) {
+                    if (store.compareAndSet(txLogTable, row, LOCK_CF, LOCK_CQ, existing, mine)) {
                         held.put(row, mine);
                         continue;
                     }
@@ -254,7 +271,7 @@ public final class TxLockManager {
                 }
             }
 
-            return new AcquireResult.Acquired(new HeldLeases(held, expiresAtMs));
+            return new AcquireResult.Acquired(new HeldLeases(txId, leaseMs, held, expiresAtMs));
         } catch (final RuntimeException e) {
             releaseAll(held);
             throw e;
@@ -289,7 +306,8 @@ public final class TxLockManager {
                     continue;
                 }
                 final byte[] existingAll = readCell(lockRow(allKey), LOCK_SCAN);
-                if (existingAll != null && decodeExpiry(existingAll) >= System.currentTimeMillis()
+                if (existingAll != null && existingAll.length >= Long.BYTES
+                        && decodeExpiry(existingAll) >= System.currentTimeMillis()
                         && (onlyExpired || !targetTxId.equals(decodeTxId(existingAll)))) {
                     return null;
                 }
@@ -302,8 +320,8 @@ public final class TxLockManager {
                     continue;
                 }
                 final byte[] existing = readCell(row, LOCK_SCAN);
-                if (existing == null) {
-                    if (store.compareAndSet(txLogTable, row, LOCK_CF, LOCK_CQ, null, mine)) {
+                if (existing == null || existing.length == 0) {
+                    if (store.compareAndSet(txLogTable, row, LOCK_CF, LOCK_CQ, existing, mine)) {
                         held.put(row, mine);
                         continue;
                     }
@@ -327,7 +345,7 @@ public final class TxLockManager {
                 releaseAll(held);
                 return null;
             }
-            return new HeldLeases(held, expiresAtMs);
+            return new HeldLeases(recoveryTxId, leaseMs, held, expiresAtMs);
         } catch (final RuntimeException e) {
             releaseAll(held);
             throw e;
@@ -472,12 +490,13 @@ public final class TxLockManager {
     }
 
     private void releaseAll(final Map<byte[], byte[]> held) {
-        // Release in reverse order using CAS so we never delete a lease stolen after expiry.
+        // Release in reverse order using CAS to EMPTY (not Delete) so rapid release->re-acquire
+        // within the same millisecond is never shadowed by an HBase DeleteColumn tombstone.
         final List<Map.Entry<byte[], byte[]>> entries = new ArrayList<>(held.entrySet());
         for (int i = entries.size() - 1; i >= 0; i--) {
             final Map.Entry<byte[], byte[]> e = entries.get(i);
             try {
-                store.compareAndSet(txLogTable, e.getKey(), LOCK_CF, LOCK_CQ, e.getValue(), null);
+                store.compareAndSet(txLogTable, e.getKey(), LOCK_CF, LOCK_CQ, e.getValue(), EMPTY);
             } catch (final RuntimeException ignored) {
                 // Lease will expire naturally if the store is temporarily unreachable.
             }
@@ -554,46 +573,179 @@ public final class TxLockManager {
         return scopeKey.replace('\u0001', ':');
     }
 
-    /** Auto-closeable handle releasing all acquired commit leases safely via CAS. */
+    /**
+     * Auto-closeable handle managing exclusive commit leases with optional background heartbeat
+     * renewal and CAS-based ownership fencing.
+     */
     public final class HeldLeases implements AutoCloseable {
+        private final Object stateLock = new Object();
+        private final String txId;
+        private final long leaseMs;
         private final Map<byte[], byte[]> held;
-        private final long expiresAtMs;
-        private boolean released;
+        private volatile long expiresAtMs;
+        private volatile boolean released;
+        private volatile boolean lost;
+        private ScheduledFuture<?> renewalTask;
+        private LongConsumer onRenew;
 
-        private HeldLeases(final Map<byte[], byte[]> held, final long expiresAtMs) {
+        private HeldLeases(final String txId, final long leaseMs, final Map<byte[], byte[]> held,
+                final long expiresAtMs) {
+            this.txId = txId;
+            this.leaseMs = leaseMs;
             this.held = held;
             this.expiresAtMs = expiresAtMs;
         }
 
-        /** Epoch millis when these leases expire. */
+        /** Transaction id owning these leases. */
+        public String txId() {
+            return txId;
+        }
+
+        /** Epoch millis when these leases currently expire. */
         public long expiresAtMs() {
             return expiresAtMs;
         }
 
-        /**
-         * Verifies that all leases in this handle have not expired and are still owned by this
-         * transaction in {@code <prefix>txlog}. Used as a pre-commit fencing check before writing
-         * {@code COMMITTED} to the journal.
-         */
-        public boolean verifyHeld() {
-            if (released || System.currentTimeMillis() >= expiresAtMs) {
-                return false;
+        /** Returns {@code true} if renewal failed or ownership was detected as lost. */
+        public boolean isLost() {
+            return lost;
+        }
+
+        /** Registers a callback invoked with the new expiry timestamp after each successful renewal. */
+        public void setOnRenew(final LongConsumer callback) {
+            synchronized (stateLock) {
+                this.onRenew = callback;
             }
-            for (final Map.Entry<byte[], byte[]> e : held.entrySet()) {
-                final byte[] current = readCell(e.getKey(), LOCK_SCAN);
-                if (!Arrays.equals(current, e.getValue())) {
+        }
+
+        /**
+         * Starts background CAS renewal every {@code leaseMs / 3} (clamped to {@code [50 ms, 10 s]})
+         * so long-running commits (such as large graph drops) keep their lock and journal alive.
+         */
+        public void startRenewal() {
+            synchronized (stateLock) {
+                if (released || lost || renewalTask != null || leaseMs <= 0L || held.isEmpty()) {
+                    return;
+                }
+                final long intervalMs = Math.max(50L, Math.min(leaseMs / 3L, 10_000L));
+                renewalTask = RENEW_EXECUTOR.scheduleWithFixedDelay(this::renewQuietly,
+                        intervalMs, intervalMs, TimeUnit.MILLISECONDS);
+            }
+        }
+
+        /** Stops background renewal (used on close and by tests simulating a GC pause or partition). */
+        public void stopRenewal() {
+            final ScheduledFuture<?> task;
+            synchronized (stateLock) {
+                task = renewalTask;
+                renewalTask = null;
+            }
+            if (task != null) {
+                task.cancel(false);
+            }
+        }
+
+        private void renewQuietly() {
+            try {
+                if (!renew()) {
+                    stopRenewal();
+                }
+            } catch (final RuntimeException e) {
+                log.warn("Lease renewal failed for transaction {}: {}", txId, e.getMessage());
+            }
+        }
+
+        /**
+         * Renews every held lock row via CAS and notifies {@link #onRenew}. Returns {@code false}
+         * (marking the lease lost if stolen or expired) when renewal cannot continue.
+         */
+        public boolean renew() {
+            synchronized (stateLock) {
+                if (released || lost) {
                     return false;
                 }
+                final long now = System.currentTimeMillis();
+                if (now >= expiresAtMs) {
+                    lost = true;
+                    return false;
+                }
+                final long newExpiry = now + leaseMs;
+                final byte[] nextVal = encodeLease(newExpiry, txId);
+                for (final Map.Entry<byte[], byte[]> e : held.entrySet()) {
+                    if (!store.compareAndSet(txLogTable, e.getKey(), LOCK_CF, LOCK_CQ, e.getValue(), nextVal)) {
+                        lost = true;
+                        return false;
+                    }
+                    e.setValue(nextVal);
+                }
+                expiresAtMs = newExpiry;
+                final LongConsumer callback = onRenew;
+                if (callback != null) {
+                    try {
+                        callback.accept(newExpiry);
+                    } catch (final RuntimeException e) {
+                        log.warn("Journal lease renewal failed for transaction {}: {}", txId, e.getMessage());
+                    }
+                }
+                return true;
             }
-            return System.currentTimeMillis() < expiresAtMs;
+        }
+
+        /** Fast in-memory check without store I/O. Throws {@link TxConflictException} if lost/expired. */
+        public void assertFast() {
+            if (released || lost || System.currentTimeMillis() >= expiresAtMs) {
+                lost = true;
+                throw new TxConflictException("Transaction commit lease expired or was lost for " + txId);
+            }
+        }
+
+        /**
+         * Full store-backed fencing check: throws {@link TxConflictException} if any lease expired
+         * or is no longer owned by this transaction in {@code <prefix>txlog}.
+         */
+        public void assertHeld() {
+            if (!verifyHeld()) {
+                throw new TxConflictException("Transaction commit lease expired or was stolen for " + txId);
+            }
+        }
+
+        /**
+         * Verifies that all leases in this handle have not expired and are still owned by this
+         * transaction in {@code <prefix>txlog}.
+         */
+        public boolean verifyHeld() {
+            synchronized (stateLock) {
+                if (released || lost || System.currentTimeMillis() >= expiresAtMs) {
+                    lost = true;
+                    return false;
+                }
+                for (final Map.Entry<byte[], byte[]> e : held.entrySet()) {
+                    final byte[] current = readCell(e.getKey(), LOCK_SCAN);
+                    if (!Arrays.equals(current, e.getValue())) {
+                        lost = true;
+                        return false;
+                    }
+                }
+                if (System.currentTimeMillis() >= expiresAtMs) {
+                    lost = true;
+                    return false;
+                }
+                return true;
+            }
         }
 
         @Override
         public void close() {
-            if (!released) {
+            stopRenewal();
+            final Map<byte[], byte[]> snapshot;
+            synchronized (stateLock) {
+                if (released) {
+                    return;
+                }
                 released = true;
-                releaseAll(held);
+                snapshot = new LinkedHashMap<>(held);
             }
+            releaseAll(snapshot);
         }
     }
 }

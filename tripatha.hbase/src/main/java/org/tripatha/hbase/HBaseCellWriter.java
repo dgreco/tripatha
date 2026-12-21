@@ -115,6 +115,7 @@ final class HBaseCellWriter implements CellWriter {
 
     @Override
     public void flush() {
+        org.tripatha.store.tx.TxLeaseFence.checkBeforeWrite();
         final Trace trace = StoreTrace.current();
         final long t0 = System.nanoTime();
         try {

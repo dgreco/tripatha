@@ -42,12 +42,15 @@ import org.tripatha.store.spi.WriterOptions;
  * Storage-backed Write-Ahead Commit Journal in {@code <prefix>txlog} (Level 2, JanusGraph-style).
  *
  * <p>Each committed transaction writes one durable {@code COMMITTED} record under row
- * {@code tx:<txId>} before applying mutations to {@code spo}, {@code po}, {@code osp},
- * {@code graphs}, {@code eval}, and secondary indexes. Once applied and flushed, the journal row
- * is deleted. If the process crashes mid-apply, recovery acquires exclusive recovery leases on all
- * affected scopes, re-verifies that the journal record still exists under lock, replays pending
- * records oldest-first while advancing optimistic version counters, and deletes each entry before
- * releasing locks so a later commit can never be clobbered by a delayed replay.
+ * {@code tx:<txId>} (family {@code j}, qualifier {@code entry}) before applying mutations to
+ * {@code spo}, {@code po}, {@code osp}, {@code graphs}, {@code eval}, and secondary indexes. While
+ * applying a long-running commit, heartbeat renewals advance an 8-byte {@code lease} column on the
+ * same row so neither lock takeover nor background recovery treats a live writer as expired. Once
+ * applied and flushed, the entire journal row is deleted. If the process crashes mid-apply,
+ * recovery acquires exclusive recovery leases on all affected scopes, re-verifies that the journal
+ * record still exists under lock, replays pending records oldest-first while advancing optimistic
+ * version counters, and deletes each entry before releasing locks so a later commit can never be
+ * clobbered by a delayed replay.
  */
 public final class TxJournal {
     private static final Logger log = LoggerFactory.getLogger(TxJournal.class);
@@ -58,8 +61,10 @@ public final class TxJournal {
     private static final int HEADER_BYTES = 1 + Long.BYTES + Long.BYTES;
     private static final byte[] TX_PREFIX = "tx:".getBytes(StandardCharsets.UTF_8);
     private static final byte[] CF = "j".getBytes(StandardCharsets.UTF_8);
-    private static final byte[] CQ = "entry".getBytes(StandardCharsets.UTF_8);
-    private static final ScanSpec JOURNAL_SCAN = ScanSpec.builder(Auths.NONE).column(CF, CQ).build();
+    private static final byte[] CQ_ENTRY = "entry".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] CQ_LEASE = "lease".getBytes(StandardCharsets.UTF_8);
+    private static final ScanSpec JOURNAL_FAMILY_SCAN = ScanSpec.builder(Auths.NONE).family(CF).build();
+    private static final ScanSpec LEASE_COL_SCAN = ScanSpec.builder(Auths.NONE).column(CF, CQ_LEASE).build();
     private static final WriterOptions JOURNAL_WRITER = new WriterOptions(
             WriterOptions.DEFAULT.maxMemoryBytes(), WriterOptions.DEFAULT.maxLatencyMs(),
             WriterOptions.DEFAULT.timeoutMs(), 1, Durability.SYNC);
@@ -101,14 +106,34 @@ public final class TxJournal {
                 .put(serialized)
                 .array();
         final byte[] row = txRow(batch.txId());
-        if (!store.compareAndSet(txLogTable, row, CF, CQ, null, payload)) {
+        if (!store.compareAndSet(txLogTable, row, CF, CQ_ENTRY, null, payload)) {
             throw new RyaDAOException("Duplicate transaction journal entry for " + batch.txId());
         }
     }
 
-    /** Removes a completed transaction record after all tables have been flushed. */
+    /**
+     * Extends the lease expiry of a live committed journal row via an 8-byte CAS on column
+     * {@code (j, lease)} without rewriting the serialized batch payload.
+     */
+    public void renewLease(final String txId, final long newExpiresAtMs) {
+        final byte[] row = txRow(txId);
+        byte[] current = null;
+        try (CellScanner cells = store.scan(txLogTable, KeyRange.row(row), LEASE_COL_SCAN)) {
+            if (cells.hasNext()) {
+                current = cells.next().value();
+            }
+        }
+        if (current != null && current.length == Long.BYTES
+                && ByteBuffer.wrap(current).getLong() >= newExpiresAtMs) {
+            return;
+        }
+        final byte[] next = ByteBuffer.allocate(Long.BYTES).putLong(newExpiresAtMs).array();
+        store.compareAndSet(txLogTable, row, CF, CQ_LEASE, current, next);
+    }
+
+    /** Removes a completed transaction record (both {@code entry} and {@code lease} columns) after flush. */
     public void markComplete(final String txId) {
-        store.deleteVisible(txLogTable, List.of(KeyRange.row(txRow(txId))), JOURNAL_SCAN, JOURNAL_WRITER);
+        store.deleteVisible(txLogTable, List.of(KeyRange.row(txRow(txId))), JOURNAL_FAMILY_SCAN, JOURNAL_WRITER);
     }
 
     /** Reads one specific pending {@code COMMITTED} entry by transaction id, or {@code null} if absent. */
@@ -116,12 +141,8 @@ public final class TxJournal {
         if (txId == null || txId.isEmpty()) {
             return null;
         }
-        try (CellScanner cells = store.scan(txLogTable, KeyRange.row(txRow(txId)), JOURNAL_SCAN)) {
-            if (!cells.hasNext()) {
-                return null;
-            }
-            return decodePending(cells.next());
-        }
+        final List<PendingEntry> entries = scanPending(KeyRange.row(txRow(txId)), false, 0L);
+        return entries.isEmpty() ? null : entries.get(0);
     }
 
     /** Returns {@code true} if {@code tx:<txId>} still exists as {@code COMMITTED} in {@code <prefix>txlog}. */
@@ -131,19 +152,7 @@ public final class TxJournal {
 
     /** Lists pending {@code COMMITTED} entries in {@code <prefix>txlog}, ordered oldest-first. */
     public List<PendingEntry> listPending(final boolean onlyExpired, final long nowMs) {
-        final List<PendingEntry> out = new ArrayList<>();
-        try (CellScanner cells = store.scan(txLogTable, KeyRange.prefix(TX_PREFIX), JOURNAL_SCAN)) {
-            while (cells.hasNext()) {
-                final PendingEntry entry = decodePending(cells.next());
-                if (entry == null) {
-                    continue;
-                }
-                if (onlyExpired && entry.leaseExpiresAtMs() >= nowMs) {
-                    continue;
-                }
-                out.add(entry);
-            }
-        }
+        final List<PendingEntry> out = scanPending(KeyRange.prefix(TX_PREFIX), onlyExpired, nowMs);
         out.sort(Comparator.comparingLong(PendingEntry::createdAtMs).thenComparing(PendingEntry::txId));
         return out;
     }
@@ -177,16 +186,16 @@ public final class TxJournal {
      *
      * <p>Protocol:
      * <ol>
-     *   <li>Acquire recovery leases on {@code effectiveLockScopes ∪ effectiveBumpScopes}. If any
-     *       scope is currently held by a live non-target transaction, skip safely.</li>
+     *   <li>Acquire recovery leases on {@code effectiveLockScopes ∪ effectiveBumpScopes} and start
+     *       background renewal. If any scope is held by a live non-target transaction, skip safely.</li>
      *   <li>Re-read {@code tx:<txId>} while holding leases; if already completed by another
      *       thread/node, release leases without replaying (eliminates TOCTOU races).</li>
      *   <li>Verify recorded {@code preCommitVersions}: if all/some bump scopes already advanced to
      *       {@code pre + 1}, the apply already flushed before the crash and only remaining version
      *       bumps + cleanup are needed; if any scope advanced past {@code pre + 1}, refuse to
      *       overwrite newer commits.</li>
-     *   <li>Otherwise replay {@code applier}, advance {@code bumpScopes}, delete {@code tx:<txId>},
-     *       and release recovery leases.</li>
+     *   <li>Otherwise replay {@code applier} under {@link TxLeaseFence}, verify recovery leases
+     *       are still held, advance {@code bumpScopes}, delete {@code tx:<txId>}, and release.</li>
      * </ol>
      *
      * @return {@code true} if this call recovered and completed the entry, {@code false} if it was
@@ -213,6 +222,9 @@ public final class TxJournal {
                     candidate.txId());
             return false;
         }
+        if (held != null) {
+            held.startRenewal();
+        }
         try {
             // Re-verify under exclusive lock that this journal entry still exists (TOCTOU barrier).
             final PendingEntry fresh = getPending(candidate.txId());
@@ -229,13 +241,22 @@ public final class TxJournal {
                 case SUPERSEDED -> {
                     log.error("Refusing to replay superseded journaled transaction {}: scope versions already advanced past pre-commit + 1",
                             fresh.txId());
+                    if (held != null) {
+                        held.assertHeld();
+                    }
                     markComplete(fresh.txId());
                     return false;
                 }
                 case ALREADY_APPLIED -> {
                     log.warn("Finishing version bumps for already-applied journaled transaction {}", fresh.txId());
+                    if (held != null) {
+                        held.assertHeld();
+                    }
                     if (!bumpScopes.isEmpty()) {
                         locks.bumpVersionsAtLeast(pre, bumpScopes);
+                    }
+                    if (held != null) {
+                        held.assertHeld();
                     }
                     markComplete(fresh.txId());
                     return true;
@@ -243,9 +264,20 @@ public final class TxJournal {
                 case NEEDS_REPLAY -> {
                     log.warn("Recovering incomplete journaled transaction {} ({} operations)",
                             fresh.txId(), fresh.batch().entries().size());
-                    applier.accept(fresh.batch());
+                    if (held != null) {
+                        held.assertHeld();
+                    }
+                    try (TxLeaseFence.Guard ignored = held == null ? () -> {} : TxLeaseFence.attach(held)) {
+                        applier.accept(fresh.batch());
+                    }
+                    if (held != null) {
+                        held.assertHeld();
+                    }
                     if (!bumpScopes.isEmpty()) {
                         locks.bumpVersionsAtLeast(pre, bumpScopes);
+                    }
+                    if (held != null) {
+                        held.assertHeld();
                     }
                     markComplete(fresh.txId());
                     return true;
@@ -284,18 +316,52 @@ public final class TxJournal {
         return anyAlreadyBumped ? VersionState.ALREADY_APPLIED : VersionState.NEEDS_REPLAY;
     }
 
-    private static PendingEntry decodePending(final Cell cell) {
-        final byte[] val = cell.value();
+    private List<PendingEntry> scanPending(final KeyRange range, final boolean onlyExpired, final long nowMs) {
+        final List<PendingEntry> out = new ArrayList<>();
+        byte[] currentRow = null;
+        byte[] entryVal = null;
+        long renewedExpiry = Long.MIN_VALUE;
+        try (CellScanner cells = store.scan(txLogTable, range, JOURNAL_FAMILY_SCAN)) {
+            while (cells.hasNext()) {
+                final Cell cell = cells.next();
+                final byte[] row = cell.row();
+                if (currentRow != null && !Arrays.equals(currentRow, row)) {
+                    emitIfValid(entryVal, renewedExpiry, onlyExpired, nowMs, out);
+                    entryVal = null;
+                    renewedExpiry = Long.MIN_VALUE;
+                }
+                currentRow = row;
+                final byte[] cq = cell.qualifier();
+                if (Arrays.equals(cq, CQ_ENTRY)) {
+                    entryVal = cell.value();
+                } else if (Arrays.equals(cq, CQ_LEASE)) {
+                    final byte[] v = cell.value();
+                    if (v != null && v.length == Long.BYTES) {
+                        renewedExpiry = Math.max(renewedExpiry, ByteBuffer.wrap(v).getLong());
+                    }
+                }
+            }
+        }
+        emitIfValid(entryVal, renewedExpiry, onlyExpired, nowMs, out);
+        return out;
+    }
+
+    private static void emitIfValid(final byte[] val, final long renewedExpiry, final boolean onlyExpired,
+            final long nowMs, final List<PendingEntry> out) {
         if (val == null || val.length <= HEADER_BYTES || val[0] != STATUS_COMMITTED) {
-            return null;
+            return;
         }
         final ByteBuffer buf = ByteBuffer.wrap(val);
         buf.get(); // status
         final long createdAt = buf.getLong();
-        final long expiresAt = buf.getLong();
+        final long headerExpiry = buf.getLong();
+        final long effectiveExpiry = Math.max(headerExpiry, renewedExpiry);
+        if (onlyExpired && effectiveExpiry >= nowMs) {
+            return;
+        }
         final byte[] payload = Arrays.copyOfRange(val, HEADER_BYTES, val.length);
         final TxBatch batch = TxSerializer.deserialize(payload);
-        return new PendingEntry(batch.txId(), createdAt, expiresAt, batch);
+        out.add(new PendingEntry(batch.txId(), createdAt, effectiveExpiry, batch));
     }
 
     private static byte[] txRow(final String txId) {

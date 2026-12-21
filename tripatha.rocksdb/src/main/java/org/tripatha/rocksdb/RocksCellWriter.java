@@ -78,15 +78,26 @@ final class RocksCellWriter implements CellWriter {
         }
     }
 
+    @Override
+    public void discard() {
+        batch.clear();
+        approxBytes = 0;
+        hasBufferedPuts = false;
+    }
+
     private void write() {
         if (approxBytes == 0 && batch.count() == 0) {
             return;
         }
         try {
+            org.tripatha.store.tx.TxLeaseFence.checkBeforeWrite();
             database.db().write(options, batch);
             batch.clear();
             approxBytes = 0;
             hasBufferedPuts = false;
+        } catch (final org.tripatha.store.tx.TxConflictException e) {
+            discard();
+            throw e;
         } catch (final RocksDBException e) {
             throw new RyaDAOException(e);
         }

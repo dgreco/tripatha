@@ -680,6 +680,200 @@ public class TransactionIT extends RyaSailITBase {
         }
     }
 
+    /**
+     * Verifies that a live commit taking longer than {@code tx.lockleasems} automatically renews
+     * both its lock lease and its journal lease so background recovery and concurrent writers
+     * cannot prematurely steal the lock or recover the in-progress transaction.
+     */
+    @Test
+    public void slowLiveCommitRenewsLockAndJournalAndBlocksEarlyTakeover() throws Exception {
+        final StoreRdfConfiguration conf = txConf("graph");
+        conf.setTxLockLeaseMs(1_000L);
+        conf.setTxRecoveryIntervalMs(0L);
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail = RyaSailFactory.createSail(getStore(), conf);
+        final SailRepository repo = new SailRepository(sail);
+        repo.init();
+        try {
+            final RyaStoreDAO dao = (RyaStoreDAO) sail.getRyaDAO();
+            try (SailRepositoryConnection seed = repo.getConnection()) {
+                seed.begin();
+                seed.add(ALICE, STATE, VF.createLiteral("seed"), G1);
+                seed.commit();
+            }
+
+            final String g1Scope = TxLockManager.graphScope(new RyaIRI(G1.stringValue()), "");
+            final long vSeed = dao.txCoordinator().locks().readVersion(g1Scope);
+            final java.util.concurrent.CountDownLatch inApply = new java.util.concurrent.CountDownLatch(1);
+            final java.util.concurrent.CountDownLatch allowFinish = new java.util.concurrent.CountDownLatch(1);
+            final java.util.concurrent.atomic.AtomicReference<Throwable> tx1Error =
+                    new java.util.concurrent.atomic.AtomicReference<>();
+
+            final Thread tx1Thread = new Thread(() -> {
+                try {
+                    final String txId = "slow-live-tx1";
+                    final RyaStatement add = new RyaStatement(new RyaIRI(ALICE.stringValue()),
+                            new RyaIRI(STATE.stringValue()), new RyaType("from-slow-tx1"),
+                            new RyaIRI(G1.stringValue()), null, null, null, System.currentTimeMillis());
+                    dao.txCoordinator().commit(txId, conf, Set.of(g1Scope),
+                            java.util.Map.of(g1Scope, vSeed), List.of(g1Scope),
+                            () -> new TxBatch(txId, "", List.of(
+                                    new TxBatch.Clear(List.of(new RyaIRI(G1.stringValue()))),
+                                    new TxBatch.Add(add))),
+                            batch -> {
+                                inApply.countDown();
+                                try {
+                                    assertTrue(allowFinish.await(10, java.util.concurrent.TimeUnit.SECONDS));
+                                } catch (final InterruptedException e) {
+                                    Thread.currentThread().interrupt();
+                                    throw new RuntimeException(e);
+                                }
+                                dao.applyTxBatch(batch, conf, true);
+                            },
+                            dao::replayTxBatch);
+                } catch (final Throwable t) {
+                    tx1Error.set(t);
+                }
+            });
+            tx1Thread.start();
+            assertTrue(inApply.await(10, java.util.concurrent.TimeUnit.SECONDS));
+
+            // Sleep well past the 1,000ms lease so background renewal must keep both lock & journal alive.
+            Thread.sleep(1_450L);
+
+            // Recovery MUST see tx1 as still live (not expired) and return 0.
+            assertEquals(0, dao.recoverTransactions(true));
+
+            // Concurrent Tx2 on G1 MUST be rejected with SailConflictException rather than stealing the lock.
+            try (SailRepositoryConnection tx2 = repo.getConnection()) {
+                tx2.begin();
+                tx2.clear(G1);
+                tx2.add(ALICE, STATE, VF.createLiteral("early-tx2"), G1);
+                final RepositoryException err = assertThrows(RepositoryException.class, tx2::commit);
+                assertTrue(hasCause(err, SailConflictException.class), () -> "Expected conflict, got: " + err);
+                tx2.rollback();
+            }
+
+            // Let slow Tx1 complete; it must succeed cleanly with zero errors.
+            allowFinish.countDown();
+            tx1Thread.join(10_000L);
+            assertEquals(null, tx1Error.get(), () -> "Slow live Tx1 should succeed: " + tx1Error.get());
+            assertTrue(dao.pendingTransactions(false).isEmpty());
+
+            try (SailRepositoryConnection verify = repo.getConnection()) {
+                assertEquals(Set.of("from-slow-tx1"), selectStates(verify));
+            }
+        } finally {
+            repo.shutDown();
+        }
+    }
+
+    /**
+     * Regression test for a stalled/partitioned writer whose lock genuinely expires mid-apply:
+     * Tx1 is paused mid-apply (renewal stopped, simulating a GC freeze or network partition),
+     * Tx2 recovers Tx1, retries, and commits Tx2, and then Tx1 resumes and attempts to apply.
+     * Tx1 MUST abort with TxConflictException before writing, discard any local buffers, and
+     * leave Tx2's committed data completely intact.
+     */
+    @Test
+    public void stalledWriterWhoseLockExpiredAndWasRecoveredAbortsWithoutOverwritingLaterCommit() throws Exception {
+        final StoreRdfConfiguration conf = txConf("graph");
+        conf.setTxLockLeaseMs(1_000L);
+        conf.setTxRecoveryIntervalMs(0L);
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail = RyaSailFactory.createSail(getStore(), conf);
+        final SailRepository repo = new SailRepository(sail);
+        repo.init();
+        try {
+            final RyaStoreDAO dao = (RyaStoreDAO) sail.getRyaDAO();
+            try (SailRepositoryConnection seed = repo.getConnection()) {
+                seed.begin();
+                seed.add(ALICE, STATE, VF.createLiteral("seed"), G1);
+                seed.commit();
+            }
+
+            final String g1Scope = TxLockManager.graphScope(new RyaIRI(G1.stringValue()), "");
+            final long vSeed = dao.txCoordinator().locks().readVersion(g1Scope);
+            final java.util.concurrent.CountDownLatch frozenInApply = new java.util.concurrent.CountDownLatch(1);
+            final java.util.concurrent.CountDownLatch resumeTx1 = new java.util.concurrent.CountDownLatch(1);
+            final java.util.concurrent.atomic.AtomicReference<Throwable> tx1Error =
+                    new java.util.concurrent.atomic.AtomicReference<>();
+
+            final Thread tx1Thread = new Thread(() -> {
+                try {
+                    final String txId = "stalled-tx1";
+                    final RyaStatement add = new RyaStatement(new RyaIRI(ALICE.stringValue()),
+                            new RyaIRI(STATE.stringValue()), new RyaType("from-stalled-tx1"),
+                            new RyaIRI(G1.stringValue()), null, null, null, System.currentTimeMillis());
+                    dao.txCoordinator().commit(txId, conf, Set.of(g1Scope),
+                            java.util.Map.of(g1Scope, vSeed), List.of(g1Scope),
+                            () -> new TxBatch(txId, "", List.of(
+                                    new TxBatch.Clear(List.of(new RyaIRI(G1.stringValue()))),
+                                    new TxBatch.Add(add))),
+                            batch -> {
+                                // Simulate a GC pause / network partition: renewal stops too.
+                                org.tripatha.store.tx.TxLeaseFence.current().stopRenewal();
+                                frozenInApply.countDown();
+                                try {
+                                    assertTrue(resumeTx1.await(10, java.util.concurrent.TimeUnit.SECONDS));
+                                } catch (final InterruptedException e) {
+                                    Thread.currentThread().interrupt();
+                                    throw new RuntimeException(e);
+                                }
+                                // Tx1 resumes and attempts to apply its graph replacement on top of Tx2.
+                                dao.applyTxBatch(batch, conf, true);
+                            },
+                            dao::replayTxBatch);
+                } catch (final Throwable t) {
+                    tx1Error.set(t);
+                }
+            });
+            tx1Thread.start();
+            assertTrue(frozenInApply.await(10, java.util.concurrent.TimeUnit.SECONDS));
+
+            // Wait for Tx1's 1,000ms lock & journal lease to expire.
+            Thread.sleep(1_250L);
+
+            // Tx2 attempts to replace G1 -> recovers Tx1 first (conflicts once), retries, and commits "from-tx2".
+            try (SailRepositoryConnection tx2 = repo.getConnection()) {
+                tx2.begin();
+                tx2.clear(G1);
+                tx2.add(ALICE, STATE, VF.createLiteral("from-tx2"), G1);
+                final RepositoryException err = assertThrows(RepositoryException.class, tx2::commit);
+                assertTrue(hasCause(err, SailConflictException.class), () -> "Expected conflict, got: " + err);
+                tx2.rollback();
+            }
+            assertTrue(dao.pendingTransactions(false).isEmpty(), "stalled-tx1 must have been recovered before takeover");
+            try (SailRepositoryConnection tx2Retry = repo.getConnection()) {
+                tx2Retry.begin();
+                tx2Retry.clear(G1);
+                tx2Retry.add(ALICE, STATE, VF.createLiteral("from-tx2"), G1);
+                tx2Retry.commit();
+            }
+            try (SailRepositoryConnection midVerify = repo.getConnection()) {
+                assertEquals(Set.of("from-tx2"), selectStates(midVerify));
+            }
+
+            // Now unfreeze Tx1: it MUST abort with TxConflictException and NOT overwrite Tx2!
+            resumeTx1.countDown();
+            tx1Thread.join(10_000L);
+            assertTrue(tx1Error.get() instanceof org.tripatha.store.tx.TxConflictException,
+                    () -> "Expected stalled Tx1 to fail with TxConflictException, got: " + tx1Error.get());
+
+            // Tx2's committed data MUST still be intact, and a follow-up commit must flush no leaked Tx1 writes.
+            try (SailRepositoryConnection tx3 = repo.getConnection()) {
+                tx3.begin();
+                tx3.add(BOB, STATE, VF.createLiteral("from-tx3"), G2);
+                tx3.commit();
+            }
+            assertEquals(0, dao.recoverTransactions(true));
+            try (SailRepositoryConnection verify = repo.getConnection()) {
+                assertEquals(Set.of("from-tx2", "from-tx3"), selectStates(verify));
+                assertFalse(verify.hasStatement(ALICE, STATE, VF.createLiteral("from-stalled-tx1"), false, G1));
+            }
+        } finally {
+            repo.shutDown();
+        }
+    }
+
     private static Set<String> selectStates(final SailRepositoryConnection conn) {
         final Set<String> values = new HashSet<>();
         try (TupleQueryResult res = conn.prepareTupleQuery("SELECT ?v WHERE { ?s <urn:state> ?v }").evaluate()) {
