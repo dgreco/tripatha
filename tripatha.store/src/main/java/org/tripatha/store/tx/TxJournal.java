@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -60,6 +61,15 @@ public final class TxJournal {
     private static final byte STATUS_COMMITTED = 1;
     private static final int HEADER_BYTES = 1 + Long.BYTES + Long.BYTES;
     private static final byte[] TX_PREFIX = "tx:".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] TX_SLOT_PREFIX = "tx:s:".getBytes(StandardCharsets.UTF_8);
+    private static final int JOURNAL_SLOT_COUNT = 32;
+    private static final byte[][] JOURNAL_SLOT_ROWS = new byte[JOURNAL_SLOT_COUNT][];
+    static {
+        for (int i = 0; i < JOURNAL_SLOT_COUNT; i++) {
+            JOURNAL_SLOT_ROWS[i] = String.format("tx:s:%02d", i).getBytes(StandardCharsets.UTF_8);
+        }
+    }
+    private static final byte[] EMPTY = new byte[0];
     private static final byte[] CF = "j".getBytes(StandardCharsets.UTF_8);
     private static final byte[] CQ_ENTRY = "entry".getBytes(StandardCharsets.UTF_8);
     private static final byte[] CQ_LEASE = "lease".getBytes(StandardCharsets.UTF_8);
@@ -74,9 +84,13 @@ public final class TxJournal {
             WriterOptions.DEFAULT.maxMemoryBytes(), WriterOptions.DEFAULT.maxLatencyMs(),
             WriterOptions.DEFAULT.timeoutMs(), 1, Durability.SYNC);
 
+    private record SlotClaim(byte[] row, byte[] payload, boolean fixedSlot) {
+    }
+
     private final Store store;
     private final String txLogTable;
     private final TxLockManager locks;
+    private final ConcurrentHashMap<String, SlotClaim> activeClaims = new ConcurrentHashMap<>();
 
     public TxJournal(final Store store, final String txLogTable) {
         this(store, txLogTable, new TxLockManager(store, txLogTable));
@@ -110,35 +124,78 @@ public final class TxJournal {
                 .putLong(leaseExpiresAtMs)
                 .put(serialized)
                 .array();
+        // Fast path: claim one of the 32 bounded fixed slots (tx:s:00..tx:s:31) reset to EMPTY on
+        // completion so normal commits never accumulate delete tombstones under tx: on LSM stores.
+        final int start = Math.floorMod(batch.txId().hashCode(), JOURNAL_SLOT_COUNT);
+        for (int i = 0; i < JOURNAL_SLOT_COUNT; i++) {
+            final byte[] row = JOURNAL_SLOT_ROWS[(start + i) % JOURNAL_SLOT_COUNT];
+            if (store.compareAndSet(txLogTable, row, CF, CQ_ENTRY, EMPTY, payload)
+                    || store.compareAndSet(txLogTable, row, CF, CQ_ENTRY, null, payload)) {
+                activeClaims.put(batch.txId(), new SlotClaim(row, payload, true));
+                return;
+            }
+        }
+        // Overflow (> JOURNAL_SLOT_COUNT simultaneous live commits): dedicated tx:<txId> row.
         final byte[] row = txRow(batch.txId());
         if (!store.compareAndSet(txLogTable, row, CF, CQ_ENTRY, null, payload)) {
             throw new RyaDAOException("Duplicate transaction journal entry for " + batch.txId());
         }
+        activeClaims.put(batch.txId(), new SlotClaim(row, payload, false));
     }
 
     /**
-     * Extends the lease expiry of a live committed journal row via an 8-byte CAS on column
-     * {@code (j, lease)} without rewriting the serialized batch payload.
+     * Extends the lease expiry of a live committed journal row via a CAS on column
+     * {@code (j, lease)} (encoding {@code newExpiresAtMs + txId} so reused fixed slots never
+     * inherit a prior transaction's lease renewal) without rewriting the serialized batch payload.
      */
     public void renewLease(final String txId, final long newExpiresAtMs) {
-        final byte[] row = txRow(txId);
+        final SlotClaim claim = findSlotClaim(txId);
+        if (claim == null) {
+            return;
+        }
+        final byte[] row = claim.row();
         byte[] current = null;
         try (CellScanner cells = store.scan(txLogTable, KeyRange.row(row), LEASE_COL_SCAN)) {
             if (cells.hasNext()) {
                 current = cells.next().value();
             }
         }
-        if (current != null && current.length == Long.BYTES
-                && ByteBuffer.wrap(current).getLong() >= newExpiresAtMs) {
+        final long existingForTx = decodeLeaseForTx(current, txId);
+        if (existingForTx >= newExpiresAtMs) {
             return;
         }
-        final byte[] next = ByteBuffer.allocate(Long.BYTES).putLong(newExpiresAtMs).array();
+        final byte[] idBytes = txId.getBytes(StandardCharsets.UTF_8);
+        final byte[] next = ByteBuffer.allocate(Long.BYTES + idBytes.length)
+                .putLong(newExpiresAtMs)
+                .put(idBytes)
+                .array();
         store.compareAndSet(txLogTable, row, CF, CQ_LEASE, current, next);
     }
 
-    /** Removes a completed transaction record (both {@code entry} and {@code lease} columns) after flush. */
+    /**
+     * Marks a completed transaction record done after flush: fixed journal slots are reset to
+     * {@code EMPTY} via ABA-safe CAS (zero delete tombstones), while overflow/legacy
+     * {@code tx:<txId>} rows are deleted.
+     */
     public void markComplete(final String txId) {
-        store.deleteVisible(txLogTable, List.of(KeyRange.row(txRow(txId))), JOURNAL_FAMILY_SCAN, JOURNAL_WRITER);
+        final SlotClaim local = activeClaims.remove(txId);
+        if (local != null) {
+            if (local.fixedSlot()) {
+                store.compareAndSet(txLogTable, local.row(), CF, CQ_ENTRY, local.payload(), EMPTY);
+            } else {
+                store.deleteVisible(txLogTable, List.of(KeyRange.row(local.row())), JOURNAL_FAMILY_SCAN, JOURNAL_WRITER);
+            }
+            return;
+        }
+        final SlotClaim found = scanSlotClaim(txId);
+        if (found == null) {
+            return;
+        }
+        if (found.fixedSlot()) {
+            store.compareAndSet(txLogTable, found.row(), CF, CQ_ENTRY, found.payload(), EMPTY);
+        } else {
+            store.deleteVisible(txLogTable, List.of(KeyRange.row(found.row())), JOURNAL_FAMILY_SCAN, JOURNAL_WRITER);
+        }
     }
 
     /** Reads one specific pending {@code COMMITTED} entry by transaction id, or {@code null} if absent. */
@@ -146,8 +203,26 @@ public final class TxJournal {
         if (txId == null || txId.isEmpty()) {
             return null;
         }
-        final List<PendingEntry> entries = scanPending(KeyRange.row(txRow(txId)), false, 0L);
-        return entries.isEmpty() ? null : entries.get(0);
+        final SlotClaim local = activeClaims.get(txId);
+        if (local != null) {
+            final List<PendingEntry> entries = scanPending(KeyRange.row(local.row()), false, 0L);
+            for (final PendingEntry e : entries) {
+                if (txId.equals(e.txId())) {
+                    return e;
+                }
+            }
+        }
+        // Check legacy/overflow direct row first, then bounded fixed slots.
+        final List<PendingEntry> direct = scanPending(KeyRange.row(txRow(txId)), false, 0L);
+        if (!direct.isEmpty()) {
+            return direct.get(0);
+        }
+        for (final PendingEntry e : scanPending(KeyRange.prefix(TX_SLOT_PREFIX), false, 0L)) {
+            if (txId.equals(e.txId())) {
+                return e;
+            }
+        }
+        return null;
     }
 
     /** Returns {@code true} if {@code tx:<txId>} still exists as {@code COMMITTED} in {@code <prefix>txlog}. */
@@ -377,12 +452,8 @@ public final class TxJournal {
     private void quarantine(final String txId, final Throwable error) {
         final String reason = error.getMessage() == null ? error.getClass().getName() : error.getMessage();
         log.error("Quarantining unrecoverable expired transaction {} to failed:{}: {}", txId, txId, reason, error);
-        byte[] rawEntry = null;
-        try (CellScanner cells = store.scan(txLogTable, KeyRange.row(txRow(txId)), ENTRY_COL_SCAN)) {
-            if (cells.hasNext()) {
-                rawEntry = cells.next().value();
-            }
-        }
+        final SlotClaim found = findSlotClaim(txId);
+        final byte[] rawEntry = found == null ? null : found.payload();
         if (rawEntry == null) {
             return;
         }
@@ -398,34 +469,91 @@ public final class TxJournal {
         markComplete(txId);
     }
 
+    private SlotClaim findSlotClaim(final String txId) {
+        final SlotClaim local = activeClaims.get(txId);
+        if (local != null) {
+            return local;
+        }
+        return scanSlotClaim(txId);
+    }
+
+    private SlotClaim scanSlotClaim(final String txId) {
+        // Check legacy/overflow direct row first.
+        final byte[] directRow = txRow(txId);
+        try (CellScanner cells = store.scan(txLogTable, KeyRange.row(directRow), ENTRY_COL_SCAN)) {
+            if (cells.hasNext()) {
+                final byte[] val = cells.next().value();
+                if (val != null && val.length > HEADER_BYTES && val[0] == STATUS_COMMITTED) {
+                    return new SlotClaim(directRow, val, false);
+                }
+            }
+        }
+        // Scan bounded fixed journal slots (<= 32 rows).
+        try (CellScanner cells = store.scan(txLogTable, KeyRange.prefix(TX_SLOT_PREFIX), ENTRY_COL_SCAN)) {
+            while (cells.hasNext()) {
+                final Cell cell = cells.next();
+                final byte[] val = cell.value();
+                if (val == null || val.length <= HEADER_BYTES || val[0] != STATUS_COMMITTED) {
+                    continue;
+                }
+                final byte[] payload = Arrays.copyOfRange(val, HEADER_BYTES, val.length);
+                if (!TxSerializer.isKnownFormatVersion(payload)) {
+                    continue;
+                }
+                try {
+                    final TxBatch batch = TxSerializer.deserialize(payload);
+                    if (txId.equals(batch.txId())) {
+                        return new SlotClaim(cell.row(), val, true);
+                    }
+                } catch (final RuntimeException ignored) {
+                    // Unreadable entry; skip.
+                }
+            }
+        }
+        return null;
+    }
+
+    private static long decodeLeaseForTx(final byte[] leaseVal, final String txId) {
+        if (leaseVal == null || leaseVal.length < Long.BYTES) {
+            return Long.MIN_VALUE;
+        }
+        if (leaseVal.length == Long.BYTES) {
+            // Legacy 8-byte lease column (from 1.2.4/1.2.5) without embedded txId.
+            return ByteBuffer.wrap(leaseVal).getLong();
+        }
+        final String owner = new String(Arrays.copyOfRange(leaseVal, Long.BYTES, leaseVal.length),
+                StandardCharsets.UTF_8);
+        if (!txId.equals(owner)) {
+            return Long.MIN_VALUE;
+        }
+        return ByteBuffer.wrap(leaseVal, 0, Long.BYTES).getLong();
+    }
+
     private List<PendingEntry> scanPending(final KeyRange range, final boolean onlyExpired, final long nowMs) {
         final List<PendingEntry> out = new ArrayList<>();
         byte[] currentRow = null;
         byte[] entryVal = null;
-        long renewedExpiry = Long.MIN_VALUE;
+        byte[] leaseVal = null;
         try (CellScanner cells = store.scan(txLogTable, range, JOURNAL_FAMILY_SCAN)) {
             while (cells.hasNext()) {
                 final Cell cell = cells.next();
                 final byte[] row = cell.row();
                 if (currentRow != null && !Arrays.equals(currentRow, row)) {
-                    emitIfValid(currentRow, entryVal, renewedExpiry, onlyExpired, nowMs, out);
+                    emitIfValid(currentRow, entryVal, leaseVal, onlyExpired, nowMs, out);
                     entryVal = null;
-                    renewedExpiry = Long.MIN_VALUE;
+                    leaseVal = null;
                 }
                 currentRow = row;
                 final byte[] cq = cell.qualifier();
                 if (Arrays.equals(cq, CQ_ENTRY)) {
                     entryVal = cell.value();
                 } else if (Arrays.equals(cq, CQ_LEASE)) {
-                    final byte[] v = cell.value();
-                    if (v != null && v.length == Long.BYTES) {
-                        renewedExpiry = Math.max(renewedExpiry, ByteBuffer.wrap(v).getLong());
-                    }
+                    leaseVal = cell.value();
                 }
             }
         }
         if (currentRow != null) {
-            emitIfValid(currentRow, entryVal, renewedExpiry, onlyExpired, nowMs, out);
+            emitIfValid(currentRow, entryVal, leaseVal, onlyExpired, nowMs, out);
         }
         return out;
     }
@@ -435,7 +563,7 @@ public final class TxJournal {
      * entries in an unknown/newer format version (rolling upgrades) or unexpired entries are left
      * completely untouched.
      */
-    private static void emitIfValid(final byte[] row, final byte[] val, final long renewedExpiry,
+    private static void emitIfValid(final byte[] row, final byte[] val, final byte[] leaseVal,
             final boolean onlyExpired, final long nowMs, final List<PendingEntry> out) {
         if (val == null || val.length <= HEADER_BYTES || val[0] != STATUS_COMMITTED) {
             return;
@@ -444,10 +572,6 @@ public final class TxJournal {
         buf.get(); // status
         final long createdAt = buf.getLong();
         final long headerExpiry = buf.getLong();
-        final long effectiveExpiry = Math.max(headerExpiry, renewedExpiry);
-        if (onlyExpired && effectiveExpiry >= nowMs) {
-            return;
-        }
         final byte[] payload = Arrays.copyOfRange(val, HEADER_BYTES, val.length);
         if (!TxSerializer.isKnownFormatVersion(payload)) {
             final String txId = row.length > TX_PREFIX.length
@@ -459,6 +583,11 @@ public final class TxJournal {
         }
         try {
             final TxBatch batch = TxSerializer.deserialize(payload);
+            final long renewedExpiry = decodeLeaseForTx(leaseVal, batch.txId());
+            final long effectiveExpiry = Math.max(headerExpiry, renewedExpiry);
+            if (onlyExpired && effectiveExpiry >= nowMs) {
+                return;
+            }
             out.add(new PendingEntry(batch.txId(), createdAt, effectiveExpiry, batch));
         } catch (final RuntimeException corrupt) {
             final String txId = row.length > TX_PREFIX.length
