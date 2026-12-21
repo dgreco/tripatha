@@ -172,6 +172,7 @@ public class RyaStoreConfiguration {
             conf.setTxRecoveryIntervalMs(props.tx().recoveryInterval().toMillis());
             conf.setTxConsistentReads(props.tx().consistentReads());
             conf.setTxConsistentReadRetries(props.tx().consistentReadRetries());
+            conf.setTxConsistentReadWaitMs(props.tx().consistentReadWait().toMillis());
             conf.setTxConsistentReadMaxRows(props.tx().consistentReadMaxRows());
         }
         conf.setAuths(props.sparql().authorizations().toArray(new String[0]));

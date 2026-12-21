@@ -113,6 +113,7 @@ class RyaPropertiesTest {
         assertEquals(Duration.ofSeconds(60), defaults.tx().recoveryInterval());
         assertTrue(defaults.tx().consistentReads());
         assertEquals(5, defaults.tx().consistentReadRetries());
+        assertEquals(Duration.ofSeconds(5), defaults.tx().consistentReadWait());
         assertEquals(100_000, defaults.tx().consistentReadMaxRows());
 
         final RyaProperties enabled = bind(Map.ofEntries(
@@ -128,6 +129,7 @@ class RyaPropertiesTest {
                 Map.entry("tripatha.tx.recovery-interval", "15s"),
                 Map.entry("tripatha.tx.consistent-reads", "false"),
                 Map.entry("tripatha.tx.consistent-read-retries", "9"),
+                Map.entry("tripatha.tx.consistent-read-wait", "20s"),
                 Map.entry("tripatha.tx.consistent-read-max-rows", "50000")));
         assertTrue(enabled.tx().enabled());
         assertEquals("subject", enabled.tx().locking());
@@ -138,10 +140,19 @@ class RyaPropertiesTest {
         assertEquals(Duration.ofSeconds(15), enabled.tx().recoveryInterval());
         assertFalse(enabled.tx().consistentReads());
         assertEquals(9, enabled.tx().consistentReadRetries());
+        assertEquals(Duration.ofSeconds(20), enabled.tx().consistentReadWait());
         assertEquals(50_000, enabled.tx().consistentReadMaxRows());
 
         assertEquals(409, SparqlFailure.classify(new org.eclipse.rdf4j.sail.SailConflictException("graph changed")).status().value());
         assertEquals(409, SparqlFailure.classify(new org.tripatha.store.tx.TxConflictException("locked")).status().value());
+        final SparqlFailure busy = SparqlFailure.classify(new org.eclipse.rdf4j.sail.SailConflictException(
+                "busy", new org.tripatha.store.tx.TxReadBusyException("commit in progress", 2)));
+        assertEquals(503, busy.status().value());
+        assertEquals("2", busy.headers().getFirst(org.springframework.http.HttpHeaders.RETRY_AFTER));
+        final SparqlFailure limit = SparqlFailure.classify(new org.eclipse.rdf4j.sail.SailException(
+                "too many rows", new org.tripatha.store.tx.TxConsistentReadLimitException("row limit exceeded")));
+        assertEquals(413, limit.status().value());
+        assertEquals("row limit exceeded", limit.message());
     }
 
     @Test
