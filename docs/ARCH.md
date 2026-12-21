@@ -2074,13 +2074,14 @@ flowchart TD
 ### 17.3 The query page
 
 `src/main/resources/static/index.html` and `ui/` hold the browser page:
-- **`tripatha-ui.js`** sets up YASGUI on `/sparql`, with the Examples menu and header fields the browser remembers: **Authorizations** (sent as `auths=`), **Timeout** (sent as `timeout=`) and the **Trace** switch.
+- **`tripatha-ui.js`** sets up YASGUI on `/sparql`, with the optional Examples / sample-data menu (off by default, enabled via `tripatha.sparql.ui-examples=true` and read from `GET /ui/config`) and header fields the browser remembers: **Authorizations** (sent as `auths=`), **Timeout** (sent as `timeout=`) and the **Trace** switch.
 - **`tripatha-trace.js`** is the resizable trace panel on the right ([section 17.5](#175-tracing-a-query)).
 - **`tripatha-sparql12.js`** adds RDF 1.2 to YASGUI 4, which knows SPARQL 1.1 only, by replacing a few of its methods at load time (YASGUI's files are not changed):
   - `Yasqe.checkSyntax`: a small tokenizer of our own looks for SPARQL 1.2 syntax. A query that has some loses YASGUI's error marker, is highlighted by that tokenizer (a CodeMirror overlay), and gets its query-or-update kind from it. Other queries are left to YASGUI.
   - YASR's response parser: triple terms in SPARQL JSON are turned into bindings the table can hold, and N-Triples is read by our own N-Triples 1.2 reader. `tripatha-ui.js` asks for graph results in Turtle, and in N-Triples when the query uses SPARQL 1.2 syntax. When a Turtle result holds RDF 1.2 values (RDF4J starts it with `@version "1.2"`, and only then), it remembers the query and runs it once more in N-Triples.
   - The table plugin's cell renderer: triple terms as `<<( s p o )>>`, and the direction of directional literals.
 - **`tripatha-map.js`** draws `geo:wktLiteral` results on a map.
+- **`tripatha-graph.js`** adds a zero-dependency interactive SVG **Graph** YASR plugin supporting the full RDF 1.2 data model (IRIs, blank nodes, typed/language/directional literals with native BiDi, nested triple terms `<<( s p o )>>` with asserted vs. quoted-only indicators and constituent links, `rdf:reifies` reifiers, and `{| ... |}` annotations reconstructed from `CONSTRUCT`/`DESCRIBE`, triple-shaped `SELECT`, or BGP-aware general `SELECT` queries). Right-clicking any node or edge runs live SPARQL 1.2 exploration queries against `/sparql` (respecting `auths`, `timeout`, and `X-API-Key`, including blank-node reifier expansion via `urn:tripatha/bnode/2012/07#`), with Force / Radial / Hierarchical layouts, live search, inspector drawer, undo/reset, and SVG / PNG / N-Triples 1.2 export.
 - **`wkt.js`** turns WKT into GeoJSON.
 
 The third-party files (YASGUI, the map library, …) are not in the repository. At build time, `maven-antrun-plugin` downloads pinned npm tarballs into `~/.m2/repository/.cache/tripatha-ui`, checks their SHA-512, and unpacks them into `static/vendor`. `SparqlUiIT` checks that every asset is served.
