@@ -375,6 +375,541 @@ html, body {
     white-space: nowrap;
 }
 
+/* Interactive RDF 1.2 Graph tab (tripatha-graph.js) */
+
+.tripatha-graph-icon {
+    display: inline-flex;
+    align-items: center;
+}
+
+.tripatha-graph {
+    display: flex;
+    flex-direction: column;
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    background: #ffffff;
+    overflow: hidden;
+    color: #0f172a;
+}
+
+.tripatha-graph-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 12px;
+    border-bottom: 1px solid #e2e8f0;
+    background: #f8fafc;
+    font-size: 12px;
+}
+
+.tripatha-graph-btn {
+    padding: 4px 9px;
+    border: 1px solid #cbd5e1;
+    border-radius: 5px;
+    background: #ffffff;
+    color: #0f172a;
+    font: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+.tripatha-graph-btn:hover {
+    border-color: var(--tripatha-accent-strong);
+    color: var(--tripatha-accent-strong);
+    background: #f0f9ff;
+}
+
+.tripatha-graph-select {
+    padding: 4px 7px;
+    border: 1px solid #cbd5e1;
+    border-radius: 5px;
+    background: #ffffff;
+    color: #0f172a;
+    font: inherit;
+    font-size: 12px;
+}
+
+.tripatha-graph-toggle,
+.tripatha-graph-limit {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: #334155;
+    cursor: pointer;
+    user-select: none;
+    white-space: nowrap;
+}
+
+.tripatha-graph-toggle input {
+    margin: 0;
+    accent-color: var(--tripatha-accent-strong);
+}
+
+.tripatha-graph-search {
+    min-width: 140px;
+    flex: 1 1 150px;
+    max-width: 240px;
+    margin-left: auto;
+    padding: 4px 8px;
+    border: 1px solid #cbd5e1;
+    border-radius: 5px;
+    background: #ffffff;
+    color: #0f172a;
+    font: inherit;
+    font-size: 12px;
+}
+
+.tripatha-graph-search:focus {
+    outline: 2px solid var(--tripatha-accent);
+    outline-offset: 0;
+}
+
+.tripatha-graph-stage {
+    position: relative;
+    height: 600px;
+    min-height: 440px;
+    background-color: #ffffff;
+    background-image: radial-gradient(#e2e8f0 1px, transparent 1px);
+    background-size: 20px 20px;
+    overflow: hidden;
+    user-select: none;
+}
+
+.tripatha-graph-svg {
+    display: block;
+    width: 100%;
+    height: 100%;
+    cursor: grab;
+}
+
+.tripatha-graph-svg.is-panning {
+    cursor: grabbing;
+}
+
+.tripatha-node {
+    cursor: pointer;
+    transition: opacity 0.14s ease;
+}
+
+.tripatha-node .tripatha-node-shape {
+    filter: drop-shadow(0 1px 2px rgba(15, 23, 42, 0.1));
+}
+
+.tripatha-node:hover .tripatha-node-shape {
+    stroke-width: 2.6;
+    filter: drop-shadow(0 3px 6px rgba(15, 23, 42, 0.18));
+}
+
+.tripatha-node.is-selected .tripatha-node-shape {
+    stroke-width: 3;
+    filter: drop-shadow(0 0 0 3px rgba(34, 211, 238, 0.45));
+}
+
+.tripatha-node.is-search-hit .tripatha-node-shape {
+    stroke: #f59e0b;
+    stroke-width: 3;
+}
+
+.tripatha-node.is-dimmed,
+.tripatha-edge.is-dimmed {
+    opacity: 0.18;
+}
+
+.tripatha-node-title {
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    font-size: 12px;
+    font-weight: 600;
+    pointer-events: none;
+}
+
+.tripatha-node-sub {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10px;
+    pointer-events: none;
+}
+
+.tripatha-node-pin-dot {
+    fill: #0e7490;
+    opacity: 0;
+    pointer-events: none;
+}
+
+.tripatha-node.is-pinned .tripatha-node-pin-dot {
+    opacity: 0.9;
+}
+
+.tripatha-edge {
+    cursor: pointer;
+    transition: opacity 0.14s ease;
+}
+
+.tripatha-edge-hit {
+    fill: none;
+    stroke: transparent;
+    stroke-width: 14;
+}
+
+.tripatha-edge-path {
+    fill: none;
+    stroke-width: 1.7;
+    pointer-events: none;
+}
+
+.tripatha-edge-asserted .tripatha-edge-path {
+    stroke: #0e7490;
+}
+
+.tripatha-edge-reifies .tripatha-edge-path {
+    stroke: #7c3aed;
+    stroke-width: 2.1;
+    stroke-dasharray: 6 3;
+}
+
+.tripatha-edge-annotation .tripatha-edge-path {
+    stroke: #9333ea;
+    stroke-width: 1.7;
+}
+
+.tripatha-edge-constituent .tripatha-edge-path {
+    stroke: #6366f1;
+    stroke-width: 1.3;
+    stroke-dasharray: 3 3;
+    opacity: 0.72;
+}
+
+.tripatha-edge-projected .tripatha-edge-path {
+    stroke: #94a3b8;
+    stroke-width: 1.4;
+    stroke-dasharray: 4 4;
+}
+
+.tripatha-edge:hover .tripatha-edge-path,
+.tripatha-edge.is-selected .tripatha-edge-path {
+    stroke-width: 2.8;
+}
+
+.tripatha-edge-label-bg {
+    fill: rgba(255, 255, 255, 0.92);
+    stroke: #e2e8f0;
+    stroke-width: 0.6;
+}
+
+.tripatha-edge-label {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10.5px;
+    fill: #334155;
+    pointer-events: none;
+}
+
+.tripatha-edge-reifies .tripatha-edge-label {
+    fill: #6d28d9;
+    font-weight: 600;
+}
+
+.tripatha-edge-annotation .tripatha-edge-label {
+    fill: #7e22ce;
+}
+
+/* Right-click context menu */
+
+.tripatha-graph-menu {
+    position: absolute;
+    z-index: 40;
+    min-width: 248px;
+    max-width: 310px;
+    max-height: 440px;
+    overflow-y: auto;
+    padding: 4px 0;
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    background: #ffffff;
+    box-shadow: 0 12px 32px rgba(15, 23, 42, 0.22);
+    font-size: 12.5px;
+    user-select: none;
+}
+
+.tripatha-graph-menu-head {
+    padding: 6px 12px;
+    border-bottom: 1px solid #e2e8f0;
+    background: #f8fafc;
+    color: #0f172a;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11.5px;
+    font-weight: 700;
+    word-break: break-all;
+}
+
+.tripatha-graph-menu-subhead {
+    padding: 5px 12px 2px;
+    color: #64748b;
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+}
+
+.tripatha-graph-menu-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    width: 100%;
+    padding: 6px 12px;
+    border: 0;
+    background: transparent;
+    color: #0f172a;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+}
+
+.tripatha-graph-menu-item:hover {
+    background: #ecfeff;
+    color: #0e7490;
+}
+
+.tripatha-graph-menu-hint {
+    color: #64748b;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    white-space: nowrap;
+}
+
+.tripatha-graph-menu-preds {
+    max-height: 150px;
+    overflow-y: auto;
+    padding: 2px 0;
+    color: #64748b;
+    font-size: 12px;
+}
+
+.tripatha-graph-menu-preds:not(:has(button)) {
+    padding: 4px 12px 6px;
+}
+
+.tripatha-graph-menu-pred {
+    padding-top: 4px;
+    padding-bottom: 4px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11.5px;
+}
+
+.tripatha-graph-menu-sep {
+    height: 1px;
+    margin: 4px 0;
+    background: #e2e8f0;
+}
+
+/* Inspector side drawer */
+
+.tripatha-graph-inspector {
+    position: absolute;
+    top: 10px;
+    right: 10px;
+    bottom: 10px;
+    z-index: 25;
+    width: 310px;
+    max-width: calc(100% - 20px);
+    display: flex;
+    flex-direction: column;
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.97);
+    box-shadow: 0 10px 28px rgba(15, 23, 42, 0.16);
+    user-select: text;
+}
+
+.tripatha-graph-insp-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 9px 12px;
+    border-bottom: 1px solid #e2e8f0;
+    background: #f8fafc;
+    border-radius: 8px 8px 0 0;
+    font-size: 13px;
+}
+
+.tripatha-graph-insp-close {
+    border: 0;
+    background: transparent;
+    color: #64748b;
+    font-size: 18px;
+    line-height: 1;
+    cursor: pointer;
+}
+
+.tripatha-graph-insp-body {
+    flex: 1 1 auto;
+    overflow-y: auto;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    font-size: 12px;
+}
+
+.tripatha-graph-insp-k {
+    color: #64748b;
+    font-size: 10.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    margin-bottom: 2px;
+}
+
+.tripatha-graph-insp-v {
+    color: #0f172a;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11.5px;
+    word-break: break-word;
+}
+
+.tripatha-graph-tt-parts,
+.tripatha-graph-prop-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.tripatha-graph-tt-k,
+.tripatha-graph-prop-k {
+    color: #475569;
+    font-weight: 600;
+}
+
+.tripatha-graph-link-btn {
+    padding: 1px 5px;
+    border: 1px solid #cbd5e1;
+    border-radius: 4px;
+    background: #f8fafc;
+    color: #0e7490;
+    font: inherit;
+    cursor: pointer;
+    text-align: left;
+}
+
+.tripatha-graph-link-btn:hover {
+    background: #ecfeff;
+    border-color: #0e7490;
+}
+
+.tripatha-graph-lang-chip {
+    display: inline-block;
+    margin-left: 4px;
+    padding: 0 4px;
+    border-radius: 3px;
+    background: #dcfce7;
+    color: #065f46;
+    font-size: 10.5px;
+}
+
+.tripatha-graph-insp-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding-top: 6px;
+    border-top: 1px solid #e2e8f0;
+}
+
+/* Footer: status, stats & RDF 1.2 legend */
+
+.tripatha-graph-footer {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 16px;
+    padding: 7px 12px;
+    border-top: 1px solid #e2e8f0;
+    background: #f8fafc;
+    font-size: 12px;
+}
+
+.tripatha-graph-status {
+    color: #475569;
+}
+
+.tripatha-graph-status-ok {
+    color: #15803d;
+    font-weight: 600;
+}
+
+.tripatha-graph-status-error {
+    color: #b91c1c;
+    font-weight: 600;
+}
+
+.tripatha-graph-status-busy {
+    color: #0e7490;
+    font-weight: 600;
+}
+
+.tripatha-graph-stats {
+    color: #334155;
+    font-variant-numeric: tabular-nums;
+}
+
+.tripatha-graph-legend {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    color: #475569;
+    font-size: 11.5px;
+}
+
+.tripatha-graph-leg-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+}
+
+.tripatha-graph-leg-dot {
+    display: inline-block;
+    width: 11px;
+    height: 11px;
+    border-radius: 3px;
+    border: 1.5px solid transparent;
+}
+
+.tripatha-graph-leg-iri {
+    border-radius: 999px;
+    background: #ecfeff;
+    border-color: #0e7490;
+}
+
+.tripatha-graph-leg-bnode {
+    border-radius: 999px;
+    background: #fffbeb;
+    border: 1.5px dashed #d97706;
+}
+
+.tripatha-graph-leg-literal {
+    background: #f8fafc;
+    border-color: #64748b;
+}
+
+.tripatha-graph-leg-dirlit {
+    background: #f0fdf4;
+    border-color: #059669;
+}
+
+.tripatha-graph-leg-triple {
+    background: #eef2ff;
+    border-color: #4f46e5;
+    box-shadow: inset 0 0 0 1.5px #ffffff, inset 0 0 0 2.5px #7c3aed;
+}
+
+.tripatha-graph-leg-reifier {
+    background: #f5f3ff;
+    border-color: #7c3aed;
+    transform: rotate(45deg) scale(0.85);
+}
+
 @media (max-width: 640px) {
     .tripatha-bar {
         padding: 10px 16px;

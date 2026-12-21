@@ -216,6 +216,7 @@ public record RyaProperties(
      * @param allowFederation whether SPARQL 1.1 {@code SERVICE} federated queries to remote HTTP endpoints are enabled (default {@code false}).
      * @param federationAllowedHosts optional allowlist of remote hostnames or {@code *.suffix} patterns permitted for {@code SERVICE} calls (when empty, private/local/metadata IPs are blocked).
      * @param auditLog when {@code true}, emits structured single-line JSON audit records under logger {@code org.tripatha.sparql.audit}.
+     * @param uiExamples when {@code true}, enables the built-in Examples / sample-data menu in the web query UI (default {@code false}).
      */
     public record Sparql(
             @DefaultValue List<String> authorizations,
@@ -236,6 +237,7 @@ public record RyaProperties(
             @DefaultValue("false") boolean allowFederation,
             @DefaultValue List<String> federationAllowedHosts,
             @DefaultValue("false") boolean auditLog,
+            @DefaultValue("false") boolean uiExamples,
             @DefaultValue Jwt jwt) {
         public Sparql {
             authorizations = List.copyOf(authorizations);
