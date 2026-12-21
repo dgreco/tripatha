@@ -19,7 +19,7 @@ limitations under the License.
     <parent>
         <groupId>org.tripatha</groupId>
         <artifactId>tripatha</artifactId>
-        <version>1.2.6-SNAPSHOT</version>
+        <version>1.2.6</version>
     </parent>
 
     <artifactId>tripatha.store</artifactId>
