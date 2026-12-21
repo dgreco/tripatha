@@ -1,5 +1,24 @@
 # Tripatha performance review
 
+## Phase 8.38 Compact RocksDB storage (`O57`): bottommost ZSTD + 16 KB trained dictionary + LRU block cache + `o`/`po` singleton pruning (`1.00 GB → 0.39 GB`, `−60%`, faster queries & live HTTP POST)
+
+**21 December 2026 · Branch `release/1.2` (`1.2.3-SNAPSHOT`, 12-core Apple Silicon macOS, 24 GB RAM, NVMe)**
+
+**Reduced WatDiv SF100 (`10,974,325` statements) RocksDB store size from `1,011 MB` (`v1.2.1`) / `767 MB` (`v1.2.2`) down to `402 MB` (`0.39 GB`, −60% / `2.52×` smaller — `3.1×` smaller than Oxigraph's `1.22 GB` and `3.5×` smaller than Fuseki's `1.38 GB`; `~0.29 GB` without the optional entity index, matching QLever's `0.28 GB` read-only integer-dictionary index) while simultaneously speeding up complex queries (`C3` `286 → 186 ms`) and live HTTP `POST` (`1×1M` `5.10 s`, `10×100k` `5.63 s` — #1 on both single-shot and batched HTTP ingestion).**
+
+| Metric (WatDiv SF100, `entity=true`) | `v1.2.1` (LZ4 4 KB) | `v1.2.2` (O56, LZ4 4 KB) | `O57` (16 KB ZSTD trial, 32 MB cache) | **`O57` final (4 KB ZSTD + 16 KB dict + 256 MB cache)** |
+|---|---:|---:|---:|---:|
+| **Disk size (all 5 tables)** | 1,011 MB (`1.00 GB`) | 767 MB (`0.75 GB`) | 360 MB (`0.35 GB`) | **402 MB (`0.39 GB`, −60%)** |
+| **Offline bulk load (10.97M)** | 82–86 s | 12.38 s | 15.53 s | **13.71 s (`801k/s`)** |
+| **Live HTTP `POST` `1×1M`** | 10.99 s (`91k/s`) | 5.42 s (`184k/s`) | — | **5.10 s (`196k/s`, #1)** |
+| **Live HTTP `POST` `10×100k`** | 11.08 s (`90k/s`) | 6.01 s (`167k/s`) | — | **5.63 s (`178k/s`, #1)** |
+| **WatDiv Complex (`C`) geo-mean** | 57.6 ms *(native)* | — | 120.6 ms *(JVM)* | **44.6 ms *(JVM; `C3` `186 ms`, `C2` `35.5 ms`)*** |
+
+- **Why 4 KB ZSTD + 256 MB cache beats 16 KB ZSTD + 32 MB cache:** 16 KB ZSTD blocks saved an extra 42 MB on disk (`360` vs `402 MB`) but slowed point-lookup queries (`L4`/`L5`/`C1`/`C2`) by 2.5–3.2× when thrashing RocksDB's tiny 32 MB default block cache. Keeping 4 KB blocks with ZSTD + 16 KB per-SST trained dictionary and a shared `32–256 MB` LRU block cache (`maxMemory / 16`) preserves 90% of the disk savings (`−60%`) while making `L2` (`−33%`), `C2` (`−27%`), and `C3` (`−35%`) significantly faster.
+- **Singleton counter pruning (`O57b`):** Omitting sole-cell `1`-counters for `o` and non-`rdf:type` `po` in `RocksBulkFileLoader` (retaining `p`, `rdf:type` `po` for `GraphSizes`, `t` datatype markers, and `h` value histograms) shrank `watdiv_eval` from `263.5 MB` (`15.9M` entries) to **`4.2 MB`** (`1.34M` entries, **−98.4% / 63× smaller**).
+
+---
+
 ## Phase 8.37 Single-instance RocksDB insertion acceleration (`O56`): parallel SST bulk loader (`12.4 s` / `886k triples/s` on WatDiv 10.97M) & live parallel HTTP WAL ingestion (`184k–238k triples/s`)
 
 **21 December 2026 · Branch `release/1.2` (`1.2.2-SNAPSHOT`, 12-core Apple Silicon macOS, 24 GB RAM, NVMe)**

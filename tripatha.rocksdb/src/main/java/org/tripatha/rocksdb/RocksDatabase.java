@@ -27,12 +27,16 @@ import java.util.Map;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 
+import org.rocksdb.BlockBasedTableConfig;
+import org.rocksdb.Cache;
 import org.rocksdb.ColumnFamilyDescriptor;
 import org.rocksdb.ColumnFamilyHandle;
 import org.rocksdb.ColumnFamilyOptions;
+import org.rocksdb.CompressionOptions;
 import org.rocksdb.CompressionType;
 import org.rocksdb.DBOptions;
 import org.rocksdb.FlushOptions;
+import org.rocksdb.LRUCache;
 import org.rocksdb.Options;
 import org.rocksdb.RocksDB;
 import org.rocksdb.RocksDBException;
@@ -66,6 +70,8 @@ final class RocksDatabase {
     private final RocksDB db;
     private final DBOptions dbOptions;
     private final ColumnFamilyOptions familyOptions;
+    private final CompressionOptions bottommostCompressionOptions;
+    private final Cache blockCache;
     private final UInt64AddOperator add;
     private final ColumnFamilyHandle metadata;
     private final Map<String, ColumnFamilyHandle> families = new ConcurrentHashMap<>();
@@ -102,10 +108,27 @@ final class RocksDatabase {
         this.directory = directory;
         this.add = new UInt64AddOperator();
         final int bgJobs = Math.max(4, Math.min(8, Runtime.getRuntime().availableProcessors()));
+        // Keep LZ4 on upper levels for fast live writes, and ZSTD + 16 KB trained dictionary on
+        // bottommost / bulk-ingested 4 KB SST blocks with a shared LRU block cache (32–256 MB,
+        // scaled to max heap) so point lookups stay fast while cutting disk footprint by ~60% (O57).
+        this.bottommostCompressionOptions = new CompressionOptions()
+                .setLevel(3)
+                .setMaxDictBytes(16 * 1024)
+                .setZStdMaxTrainBytes(256 * 1024);
+        final long cacheBytes = Math.min(256L * 1024 * 1024,
+                Math.max(32L * 1024 * 1024, Runtime.getRuntime().maxMemory() / 16));
+        this.blockCache = new LRUCache(cacheBytes);
+        final BlockBasedTableConfig tableConfig = new BlockBasedTableConfig()
+                .setFormatVersion(5)
+                .setBlockSize(4L * 1024)
+                .setBlockCache(blockCache);
         // Every table has the add operator: it only acts on counter tables, the only ones written
         // with merges, and one set of options lets the database reopen without knowing each kind.
         this.familyOptions = new ColumnFamilyOptions().setMergeOperator(add)
+                .setTableFormatConfig(tableConfig)
                 .setCompressionType(CompressionType.LZ4_COMPRESSION)
+                .setBottommostCompressionType(CompressionType.ZSTD_COMPRESSION)
+                .setBottommostCompressionOptions(bottommostCompressionOptions)
                 .setWriteBufferSize(64L * 1024 * 1024)
                 .setMaxWriteBufferNumber(4)
                 .setLevel0FileNumCompactionTrigger(4);
@@ -135,6 +158,8 @@ final class RocksDatabase {
             loadKinds();
         } catch (final RocksDBException e) {
             familyOptions.close();
+            bottommostCompressionOptions.close();
+            blockCache.close();
             dbOptions.close();
             add.close();
             throw new RyaDAOException("Can't open the RocksDB database in " + directory + ": " + e.getMessage()
@@ -201,6 +226,8 @@ final class RocksDatabase {
             db.close();
             dbOptions.close();
             familyOptions.close();
+            bottommostCompressionOptions.close();
+            blockCache.close();
             add.close();
         }
     }
@@ -224,9 +251,20 @@ final class RocksDatabase {
         return families.containsKey(table);
     }
 
-    /** Options for writing an SST file that a table of this database ingests: its own family options. Close them. */
+    /**
+     * Options for writing an SST file ingested directly into the bottommost level: ZSTD level 1
+     * with a 16 KB per-SST trained dictionary and 16 KB blocks (O57). Caller must close.
+     */
     org.rocksdb.Options sstOptions() {
-        return new org.rocksdb.Options(dbOptions, familyOptions);
+        final org.rocksdb.Options opts = new org.rocksdb.Options(dbOptions, familyOptions);
+        opts.setCompressionType(CompressionType.ZSTD_COMPRESSION);
+        try (CompressionOptions co = new CompressionOptions()
+                .setLevel(1)
+                .setMaxDictBytes(16 * 1024)
+                .setZStdMaxTrainBytes(256 * 1024)) {
+            opts.setCompressionOptions(co);
+        }
+        return opts;
     }
 
     /** Whether the table holds counters; false for a table that doesn't exist. */

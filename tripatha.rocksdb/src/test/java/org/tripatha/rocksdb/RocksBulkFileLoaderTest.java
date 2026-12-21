@@ -16,6 +16,7 @@
 package org.tripatha.rocksdb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.OutputStream;
@@ -67,6 +68,8 @@ class RocksBulkFileLoaderTest {
         }
         // Duplicate statement to verify deduplication in SST output.
         nq.append("<urn:entity:0> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <urn:TypeA> .\n");
+        // Singleton rdf:type class: its po counter must be retained for GraphSizes.classSizes().
+        nq.append("<urn:entity:0> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <urn:UniqueClass> .\n");
 
         final Path gzFile = tempDir.resolve("sample.nq.gz");
         try (OutputStream out = new GZIPOutputStream(Files.newOutputStream(gzFile))) {
@@ -97,7 +100,7 @@ class RocksBulkFileLoaderTest {
             try (RocksStore bulkStore = RocksStore.open(bulkDir)) {
                 final RocksBulkFileLoader.LoadStats stats = RocksBulkFileLoader.load(
                         bulkStore, new StoreRdfConfiguration(conf), gzFile, null, false, "PUBLIC", 4, null);
-                assertEquals(2001L, stats.statements());
+                assertEquals(2002L, stats.statements());
 
                 final TableLayoutStrategy t = conf.getTableLayoutStrategy();
                 for (final String table : List.of(t.getSpo(), t.getPo(), t.getOsp(), t.getEntity(), t.getGraphs())) {
@@ -109,7 +112,7 @@ class RocksBulkFileLoaderTest {
                 final IndexVerifier.Report check = IndexVerifier.verify(bulkStore, conf, IndexType.ENTITY);
                 assertTrue(check.isClean(), () -> "Entity index mismatch: " + check);
 
-                // Eval table: datatype markers ('t'), value histograms ('h'), and non-subject counters ('p', 'o', 'po') match exactly.
+                // Eval table: datatype markers ('t'), value histograms ('h'), and counters match semantically.
                 final Map<String, Long> onlineEval = evalMap(onlineStore, t.getEval());
                 final Map<String, Long> bulkEval = evalMap(bulkStore, t.getEval());
                 for (final Map.Entry<String, Long> e : onlineEval.entrySet()) {
@@ -125,6 +128,15 @@ class RocksBulkFileLoaderTest {
                         assertEquals(expected, actual, "Counter mismatch for " + k);
                     }
                 }
+                // Singleton rdf:type po counter MUST be retained (GraphSizes scans po for rdf:type classes).
+                assertEquals(1L,
+                        bulkEval.get("http://www.w3.org/1999/02/22-rdf-syntax-ns#type\u0000urn:UniqueClass|po||PUBLIC"),
+                        "Singleton rdf:type po counter must be kept for GraphSizes.classSizes");
+                // Non-rdf:type singleton o and po counters are omitted (missing eval counter reads as 1).
+                assertFalse(bulkEval.containsKey("urn:label\u0000item-0|po||PUBLIC"),
+                        "Non-rdf:type singleton po counter should be omitted");
+                assertFalse(bulkEval.containsKey("item-0|o||PUBLIC"),
+                        "Singleton o counter should be omitted");
             }
         }
     }
