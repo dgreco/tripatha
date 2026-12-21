@@ -1098,10 +1098,13 @@ public class TransactionIT extends RyaSailITBase {
                     new TxBatch("poison-pill-tx1", "", List.of(new TxBatch.Add(badStmt))),
                     now - 35_000L, now - 2_000L);
 
-            // Recovery must quarantine the unrecoverable entry without throwing.
+            // Recovery must quarantine the unrecoverable entry without throwing, preserving its full raw payload.
             assertEquals(0, dao.recoverTransactions(true));
             assertTrue(dao.pendingTransactions(false).isEmpty(),
                     "Poison-pill entry must be quarantined out of pending tx: rows");
+            final byte[] preserved = dao.txCoordinator().journal().readQuarantinedEntry("poison-pill-tx1");
+            assertTrue(preserved != null && preserved.length > 17,
+                    "Quarantined failed:<txId> row must preserve the complete raw journal entry");
 
             // Subsequent commits to named and default graphs must succeed cleanly.
             try (SailRepositoryConnection c = repo.getConnection()) {
@@ -1115,6 +1118,384 @@ public class TransactionIT extends RyaSailITBase {
             }
         } finally {
             repo.shutDown();
+        }
+    }
+
+    /**
+     * Verifies quarantine safety invariants:
+     * <ul>
+     *   <li>A transient/one-off {@code IllegalArgumentException} during recovery never discards a
+     *       committed transaction.</li>
+     *   <li>An unexpired journal entry is never quarantined even on {@code recover(onlyExpired=false)}.</li>
+     *   <li>An entry written in a newer/unknown journal format version is never deleted by
+     *       {@code listPending} (status checks) or {@code recoverTransactions}.</li>
+     * </ul>
+     */
+    @Test
+    public void quarantineNeverDiscardsOneOffIllegalArgUnexpiredOrUnknownFormatEntries() {
+        final StoreRdfConfiguration conf = txConf("graph");
+        conf.setTxRecoveryIntervalMs(0L);
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail = RyaSailFactory.createSail(getStore(), conf);
+        final SailRepository repo = new SailRepository(sail);
+        repo.init();
+        try {
+            final RyaStoreDAO dao = (RyaStoreDAO) sail.getRyaDAO();
+            final long now = System.currentTimeMillis();
+
+            // 1. One-off IllegalArgumentException during recovery must NOT quarantine/delete the entry.
+            final RyaStatement goodStmt = new RyaStatement(new RyaIRI(ALICE.stringValue()),
+                    new RyaIRI(STATE.stringValue()), new RyaType("survives-one-off-iae"),
+                    new RyaIRI(G1.stringValue()), null, null, null, now - 5_000L);
+            dao.txCoordinator().journal().writeCommittedAt(
+                    new TxBatch("one-off-iae-tx", "", List.of(new TxBatch.Add(goodStmt))),
+                    now - 35_000L, now - 2_000L);
+            assertThrows(IllegalArgumentException.class, () -> dao.txCoordinator().recover(batch -> {
+                throw new IllegalArgumentException("simulated one-off bug");
+            }, true, 30_000L));
+            assertEquals(1, dao.pendingTransactions(false).size(),
+                    "One-off IllegalArgumentException must leave committed tx intact");
+            assertEquals(null, dao.txCoordinator().journal().readQuarantinedEntry("one-off-iae-tx"));
+            // Next recovery attempt applies it cleanly.
+            assertEquals(1, dao.recoverTransactions(true));
+            try (SailRepositoryConnection verify = repo.getConnection()) {
+                assertEquals(Set.of("survives-one-off-iae"), selectStates(verify));
+            }
+
+            // 2. Unexpired entry must NEVER be quarantined even on recover(onlyExpired=false).
+            final RyaStatement badUnexpired = new RyaStatement(new RyaIRI("urn:a"), new RyaIRI("urn:p"),
+                    new RyaType("x"), new RyaIRI("urn:bad\u0000g"), null, null, null, now);
+            dao.txCoordinator().journal().writeCommittedAt(
+                    new TxBatch("unexpired-bad-tx", "", List.of(new TxBatch.Add(badUnexpired))),
+                    now, now + 60_000L);
+            assertThrows(RuntimeException.class, () -> dao.recoverTransactions(false));
+            assertEquals(1, dao.pendingTransactions(false).size(),
+                    "Unexpired journal entry must not be quarantined");
+            dao.txCoordinator().journal().markComplete("unexpired-bad-tx");
+
+            // 3. Entry in an unknown/newer format version (rolling upgrade) must NEVER be deleted by status or recovery.
+            final byte[] futurePayload = java.nio.ByteBuffer.allocate(1 + 8 + 8 + 4)
+                    .put((byte) 1) // STATUS_COMMITTED
+                    .putLong(now)
+                    .putLong(now + 60_000L) // still live!
+                    .put((byte) 99) // unknown future format version 99
+                    .put((byte) 1).put((byte) 2).put((byte) 3)
+                    .array();
+            final String txLog = conf.getTableLayoutStrategy().getTxLog();
+            final byte[] futureRow = "tx:future-v99-tx".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            assertTrue(getStore().compareAndSet(txLog, futureRow,
+                    "j".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                    "entry".getBytes(java.nio.charset.StandardCharsets.UTF_8), null, futurePayload));
+
+            // Status scan and recovery must leave tx:future-v99-tx untouched in txlog.
+            assertTrue(dao.pendingTransactions(false).isEmpty());
+            assertEquals(0, dao.recoverTransactions(true));
+            try (var cells = getStore().scan(txLog, org.tripatha.store.spi.KeyRange.row(futureRow),
+                    org.tripatha.store.spi.ScanSpec.builder(org.tripatha.store.spi.Auths.NONE).build())) {
+                assertTrue(cells.hasNext(), "Unknown-version journal entry must NOT be deleted by scan/recovery");
+            }
+        } finally {
+            repo.shutDown();
+        }
+    }
+
+    /**
+     * Regression test for lost updates on named graphs read via SPARQL {@code GRAPH <g>} and
+     * variable {@code GRAPH ?g} (critical on Accumulo and HBase where there is no multi-table
+     * snapshot isolation). Verifies both conflict detection on overlapping graphs and non-conflict
+     * on disjoint graphs.
+     */
+    @Test
+    public void namedGraphAndVariableGraphSparqlReadsDetectLostUpdates() {
+        final StoreRdfConfiguration conf = txConf("graph");
+        conf.setTxRecoveryIntervalMs(0L);
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail = RyaSailFactory.createSail(getStore(), conf);
+        final SailRepository repo = new SailRepository(sail);
+        repo.init();
+        try {
+            final IRI counter = VF.createIRI("urn:counter");
+            final IRI countPred = VF.createIRI("urn:count");
+            try (SailRepositoryConnection seed = repo.getConnection()) {
+                seed.begin();
+                seed.add(counter, countPred, VF.createLiteral(0), G1);
+                seed.commit();
+            }
+
+            // 1. Explicit GRAPH <urn:graph1> read-modify-write lost-update detection.
+            final String explicitGraphQuery = "SELECT ?n WHERE { GRAPH <" + G1 + "> { <" + counter + "> <" + countPred + "> ?n } }";
+            try (SailRepositoryConnection c1 = repo.getConnection();
+                 SailRepositoryConnection c2 = repo.getConnection()) {
+                c2.begin();
+                final int n2 = selectInt(c2, explicitGraphQuery);
+                assertEquals(0, n2);
+
+                c1.begin();
+                final int n1 = selectInt(c1, explicitGraphQuery);
+                c1.remove(counter, countPred, VF.createLiteral(n1), G1);
+                c1.add(counter, countPred, VF.createLiteral(n1 + 1), G1);
+                c1.commit();
+
+                // Client 2 now writes its stale increment -> MUST conflict (not silently overwrite 1 with 1)!
+                c2.remove(counter, countPred, VF.createLiteral(n2), G1);
+                c2.add(counter, countPred, VF.createLiteral(n2 + 1), G1);
+                final RepositoryException err = assertThrows(RepositoryException.class, c2::commit);
+                assertTrue(hasCause(err, SailConflictException.class),
+                        () -> "Expected SailConflictException for GRAPH <g> lost update, got: " + err);
+                c2.rollback();
+            }
+
+            // Retry Client 2 cleanly -> counter advances to 2.
+            try (SailRepositoryConnection c2Retry = repo.getConnection()) {
+                c2Retry.begin();
+                final int n2 = selectInt(c2Retry, explicitGraphQuery);
+                assertEquals(1, n2);
+                c2Retry.remove(counter, countPred, VF.createLiteral(n2), G1);
+                c2Retry.add(counter, countPred, VF.createLiteral(n2 + 1), G1);
+                c2Retry.commit();
+            }
+            try (SailRepositoryConnection verify = repo.getConnection()) {
+                assertEquals(2, selectInt(verify, explicitGraphQuery));
+            }
+
+            // Disjoint graph G2 commit must NOT cause a false conflict for a transaction reading GRAPH <G1>.
+            try (SailRepositoryConnection cReadG1 = repo.getConnection();
+                 SailRepositoryConnection cWriteG2 = repo.getConnection()) {
+                cReadG1.begin();
+                final int n = selectInt(cReadG1, explicitGraphQuery);
+                assertEquals(2, n);
+
+                cWriteG2.begin();
+                cWriteG2.add(BOB, STATE, VF.createLiteral("g2-independent"), G2);
+                cWriteG2.commit();
+
+                cReadG1.remove(counter, countPred, VF.createLiteral(n), G1);
+                cReadG1.add(counter, countPred, VF.createLiteral(n + 1), G1);
+                cReadG1.commit();
+            }
+            try (SailRepositoryConnection verify = repo.getConnection()) {
+                assertEquals(3, selectInt(verify, explicitGraphQuery));
+            }
+
+            // 2. Variable GRAPH ?g read-modify-write MUST detect concurrent commit to ANY graph via anyWriteScope.
+            final String varGraphQuery = "SELECT ?n WHERE { GRAPH ?g { <" + counter + "> <" + countPred + "> ?n } FILTER(?g = <" + G1 + ">) }";
+            try (SailRepositoryConnection c1 = repo.getConnection();
+                 SailRepositoryConnection c2 = repo.getConnection()) {
+                c2.begin();
+                final int n2 = selectInt(c2, varGraphQuery);
+                assertEquals(3, n2);
+
+                c1.begin();
+                final int n1 = selectInt(c1, explicitGraphQuery);
+                c1.remove(counter, countPred, VF.createLiteral(n1), G1);
+                c1.add(counter, countPred, VF.createLiteral(n1 + 1), G1);
+                c1.commit();
+
+                c2.remove(counter, countPred, VF.createLiteral(n2), G1);
+                c2.add(counter, countPred, VF.createLiteral(n2 + 1), G1);
+                final RepositoryException err = assertThrows(RepositoryException.class, c2::commit);
+                assertTrue(hasCause(err, SailConflictException.class),
+                        () -> "Expected SailConflictException for GRAPH ?g lost update, got: " + err);
+                c2.rollback();
+            }
+            try (SailRepositoryConnection c2Retry = repo.getConnection()) {
+                c2Retry.begin();
+                final int n2 = selectInt(c2Retry, varGraphQuery);
+                assertEquals(4, n2);
+                c2Retry.remove(counter, countPred, VF.createLiteral(n2), G1);
+                c2Retry.add(counter, countPred, VF.createLiteral(n2 + 1), G1);
+                c2Retry.commit();
+            }
+            try (SailRepositoryConnection verify = repo.getConnection()) {
+                assertEquals(5, selectInt(verify, explicitGraphQuery));
+            }
+        } finally {
+            repo.shutDown();
+        }
+    }
+
+    /**
+     * Randomized multi-client concurrency and fault-injection test across two independent
+     * {@code SailRepository}/{@code RyaStoreDAO} instances sharing one {@code Store}:
+     * four concurrent workers randomly read-modify-write counters across three named graphs using
+     * explicit {@code GRAPH <g>}, variable {@code GRAPH ?g}, and Sail {@code getStatements} with
+     * random pauses, interleaved with an invalid update and a simulated crashed journal entry.
+     * Verifies strict conservation of acknowledged updates (zero lost updates, zero duplicates).
+     */
+    @Test
+    public void randomizedConcurrentCounterIncrementsWithPausesAndCrashesLoseZeroUpdates() throws Exception {
+        final StoreRdfConfiguration conf1 = txConf("graph");
+        conf1.setTxLockLeaseMs(2_000L);
+        conf1.setTxRecoveryIntervalMs(250L);
+        final StoreRdfConfiguration conf2 = new StoreRdfConfiguration(conf1);
+
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail1 = RyaSailFactory.createSail(getStore(), conf1);
+        final SailRepository repo1 = new SailRepository(sail1);
+        repo1.init();
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail2 = RyaSailFactory.createSail(getStore(), conf2);
+        final SailRepository repo2 = new SailRepository(sail2);
+        repo2.init();
+        try {
+            final IRI g3 = VF.createIRI("urn:graph3");
+            final IRI[] graphs = {G1, G2, g3};
+            final IRI counter = VF.createIRI("urn:fuzz:counter");
+            final IRI countPred = VF.createIRI("urn:fuzz:count");
+            final IRI markerPred = VF.createIRI("urn:fuzz:crashedMarker");
+
+            try (SailRepositoryConnection seed = repo1.getConnection()) {
+                seed.begin();
+                for (final IRI g : graphs) {
+                    seed.add(counter, countPred, VF.createLiteral(0), g);
+                }
+                seed.commit();
+            }
+
+            // Inject a crashed journaled transaction adding a marker triple in G1 (expired lease).
+            final RyaStoreDAO dao1 = (RyaStoreDAO) sail1.getRyaDAO();
+            final long now = System.currentTimeMillis();
+            final RyaStatement crashedMarker = new RyaStatement(new RyaIRI(counter.stringValue()),
+                    new RyaIRI(markerPred.stringValue()), new RyaType("recovered-under-load"),
+                    new RyaIRI(G1.stringValue()), null, null, null, now - 5_000L);
+            dao1.txCoordinator().journal().writeCommittedAt(
+                    new TxBatch("fuzz-crashed-tx", "", List.of(new TxBatch.Add(crashedMarker))),
+                    now - 35_000L, now - 1_000L);
+
+            final int workers = 4;
+            final int opsPerWorker = 10;
+            final java.util.concurrent.atomic.AtomicInteger[] acked = {
+                new java.util.concurrent.atomic.AtomicInteger(),
+                new java.util.concurrent.atomic.AtomicInteger(),
+                new java.util.concurrent.atomic.AtomicInteger()
+            };
+            final java.util.List<Throwable> unexpectedErrors = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+            final SailRepository[] repos = {repo1, repo2};
+            final Thread[] threads = new Thread[workers];
+            for (int w = 0; w < workers; w++) {
+                final int workerId = w;
+                threads[w] = new Thread(() -> {
+                    final java.util.Random rng = new java.util.Random(42L + workerId * 997L);
+                    for (int op = 0; op < opsPerWorker; op++) {
+                        // Occasionally fire an invalid update to verify it never poisons concurrent workers.
+                        if (op == 4 && workerId == 0) {
+                            try (SailRepositoryConnection bad = repos[0].getConnection()) {
+                                bad.begin();
+                                bad.prepareUpdate(QueryLanguage.SPARQL,
+                                        "INSERT { GRAPH ?g { <urn:a> <urn:p> \"x\" } } WHERE { BIND(IRI(CONCAT(\"urn:bad\", \"\\u0000\", \"g\")) AS ?g) }")
+                                        .execute();
+                                bad.commit();
+                                unexpectedErrors.add(new AssertionError("Invalid U+0000 update unexpectedly succeeded"));
+                            } catch (final RuntimeException expected) {
+                                if (!hasCause(expected, org.tripatha.api.resolver.UnsupportedValueException.class)) {
+                                    unexpectedErrors.add(expected);
+                                }
+                            }
+                        }
+
+                        final int gi = rng.nextInt(graphs.length);
+                        final IRI targetGraph = graphs[gi];
+                        final int readMode = rng.nextInt(3); // 0=GRAPH <g>, 1=GRAPH ?g, 2=getStatements
+                        boolean committed = false;
+                        for (int retry = 0; retry < 40 && !committed; retry++) {
+                            final SailRepository repo = repos[(workerId + retry) & 1];
+                            try (SailRepositoryConnection c = repo.getConnection()) {
+                                c.begin();
+                                final int cur;
+                                if (readMode == 0) {
+                                    final List<Integer> vals = selectInts(c, "SELECT ?n WHERE { GRAPH <" + targetGraph + "> { <"
+                                            + counter + "> <" + countPred + "> ?n } }");
+                                    if (vals.size() != 1) {
+                                        if (getStore().supportsSnapshots()) {
+                                            throw new AssertionError("Snapshot reader saw " + vals.size() + " counter rows in " + targetGraph + ": " + vals);
+                                        }
+                                        c.rollback();
+                                        Thread.sleep(5 + rng.nextInt(15));
+                                        continue;
+                                    }
+                                    cur = vals.get(0);
+                                } else if (readMode == 1) {
+                                    final List<Integer> vals = selectInts(c, "SELECT ?n WHERE { GRAPH ?g { <" + counter + "> <"
+                                            + countPred + "> ?n } FILTER(?g = <" + targetGraph + ">) }");
+                                    if (vals.size() != 1) {
+                                        if (getStore().supportsSnapshots()) {
+                                            throw new AssertionError("Snapshot reader saw " + vals.size() + " counter rows in " + targetGraph + ": " + vals);
+                                        }
+                                        c.rollback();
+                                        Thread.sleep(5 + rng.nextInt(15));
+                                        continue;
+                                    }
+                                    cur = vals.get(0);
+                                } else {
+                                    final List<Statement> stmts = c.getStatements(counter, countPred, null, false, targetGraph)
+                                            .stream().toList();
+                                    if (stmts.size() != 1) {
+                                        if (getStore().supportsSnapshots()) {
+                                            throw new AssertionError("Snapshot reader saw " + stmts.size() + " counter triples in " + targetGraph + ": " + stmts);
+                                        }
+                                        c.rollback();
+                                        Thread.sleep(5 + rng.nextInt(15));
+                                        continue;
+                                    }
+                                    cur = ((org.eclipse.rdf4j.model.Literal) stmts.get(0).getObject()).intValue();
+                                }
+                                final int pauseMs = rng.nextInt(20);
+                                if (pauseMs > 0) {
+                                    Thread.sleep(pauseMs);
+                                }
+                                c.remove(counter, countPred, VF.createLiteral(cur), targetGraph);
+                                c.add(counter, countPred, VF.createLiteral(cur + 1), targetGraph);
+                                c.commit();
+                                acked[gi].incrementAndGet();
+                                committed = true;
+                            } catch (final RepositoryException err) {
+                                if (!hasCause(err, SailConflictException.class)) {
+                                    unexpectedErrors.add(err);
+                                    break;
+                                }
+                                try {
+                                    Thread.sleep(5 + rng.nextInt(25));
+                                } catch (final InterruptedException ie) {
+                                    Thread.currentThread().interrupt();
+                                    break;
+                                }
+                            } catch (final Throwable t) {
+                                unexpectedErrors.add(t);
+                                break;
+                            }
+                        }
+                        if (!committed && unexpectedErrors.isEmpty()) {
+                            unexpectedErrors.add(new AssertionError("Worker " + workerId + " exhausted retries on op " + op));
+                        }
+                    }
+                }, "fuzz-tx-worker-" + w);
+                threads[w].start();
+            }
+
+            for (final Thread t : threads) {
+                t.join(60_000L);
+                assertFalse(t.isAlive(), "Worker thread timed out: " + t.getName());
+            }
+            assertTrue(unexpectedErrors.isEmpty(), () -> "Unexpected errors during fuzz run: " + unexpectedErrors);
+
+            // Drain any remaining expired recovery entries.
+            dao1.recoverTransactions(true);
+            assertTrue(dao1.pendingTransactions(false).isEmpty(), "All journal entries must be drained");
+
+            // Strict conservation check: every graph has exactly 1 counter triple == total acknowledged increments.
+            int totalAcked = 0;
+            try (SailRepositoryConnection verify = repo2.getConnection()) {
+                for (int i = 0; i < graphs.length; i++) {
+                    final List<Statement> stmts = verify.getStatements(counter, countPred, null, false, graphs[i])
+                            .stream().toList();
+                    assertEquals(1, stmts.size(), "Expected exactly 1 counter triple in " + graphs[i] + ", got " + stmts);
+                    final int actual = ((org.eclipse.rdf4j.model.Literal) stmts.get(0).getObject()).intValue();
+                    assertEquals(acked[i].get(), actual, "Lost or duplicated update in " + graphs[i]);
+                    totalAcked += acked[i].get();
+                }
+                assertEquals(workers * opsPerWorker, totalAcked);
+                assertTrue(verify.hasStatement(counter, markerPred, VF.createLiteral("recovered-under-load"), false, G1),
+                        "Crashed journal transaction marker must have been recovered cleanly");
+            }
+        } finally {
+            repo2.shutDown();
+            repo1.shutDown();
         }
     }
 
@@ -1168,6 +1549,22 @@ public class TransactionIT extends RyaSailITBase {
         } finally {
             repo.shutDown();
         }
+    }
+
+    private static int selectInt(final SailRepositoryConnection conn, final String sparql) {
+        final List<Integer> vals = selectInts(conn, sparql);
+        assertEquals(1, vals.size(), () -> "Expected 1 integer binding for " + sparql + ", got: " + vals);
+        return vals.get(0);
+    }
+
+    private static List<Integer> selectInts(final SailRepositoryConnection conn, final String sparql) {
+        final List<Integer> out = new java.util.ArrayList<>();
+        try (TupleQueryResult res = conn.prepareTupleQuery(sparql).evaluate()) {
+            while (res.hasNext()) {
+                out.add(((org.eclipse.rdf4j.model.Literal) res.next().getValue("n")).intValue());
+            }
+        }
+        return out;
     }
 
     private static Set<String> selectStates(final SailRepositoryConnection conn) {

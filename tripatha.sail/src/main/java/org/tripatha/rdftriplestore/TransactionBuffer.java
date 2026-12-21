@@ -248,6 +248,11 @@ final class TransactionBuffer {
                 }
             }
         }
+        if (!bumps.isEmpty()) {
+            // Bump the per-visibility write-generation counter (version-only, never locked) so
+            // transactions that ran variable-graph or unscoped queries detect this commit.
+            bumps.add(TxLockManager.anyWriteScope(visibility));
+        }
         return new LockPlan(locks, bumps);
     }
 

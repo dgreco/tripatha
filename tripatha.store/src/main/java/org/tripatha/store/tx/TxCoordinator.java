@@ -129,12 +129,17 @@ public final class TxCoordinator {
         }
 
         final Set<String> overlapScopes = new LinkedHashSet<>(lockScopes);
-        overlapScopes.addAll(bumpScopes);
-        // Exclude observed wildcard all:<vis> scopes unless this transaction actually locks/bumps
-        // all:<vis>: a pending CLEAR ALL already overlaps every graph/subject scope in lockScopes,
-        // whereas including observed all:<vis> here would make unrelated graphs block each other.
+        for (final String b : bumpScopes) {
+            if (!TxLockManager.isAnyWriteScope(b)) {
+                overlapScopes.add(b);
+            }
+        }
+        // Exclude observed wildcard all:<vis> and version-only any:<vis> scopes unless this
+        // transaction actually locks all:<vis>: a pending CLEAR ALL already overlaps every
+        // graph/subject scope in lockScopes, whereas including all:/any: here would serialize
+        // unrelated graphs against each other.
         for (final String observed : expectedVersions.keySet()) {
-            if (!TxLockManager.isWildcardScope(observed)) {
+            if (!TxLockManager.isWildcardScope(observed) && !TxLockManager.isAnyWriteScope(observed)) {
                 overlapScopes.add(observed);
             }
         }
@@ -186,7 +191,9 @@ public final class TxCoordinator {
                 final Map<String, Long> preCommitVersions = new LinkedHashMap<>();
                 if (mode != TxLockMode.NONE && !bumpScopes.isEmpty()) {
                     for (final String scope : bumpScopes) {
-                        preCommitVersions.put(scope, locks.readVersion(scope));
+                        if (!TxLockManager.isAnyWriteScope(scope)) {
+                            preCommitVersions.put(scope, locks.readVersion(scope));
+                        }
                     }
                 }
 
@@ -264,7 +271,11 @@ public final class TxCoordinator {
             return true;
         }
         final Set<String> pendingScopes = new LinkedHashSet<>(pending.effectiveLockScopes());
-        pendingScopes.addAll(pending.effectiveBumpScopes());
+        for (final String b : pending.effectiveBumpScopes()) {
+            if (!TxLockManager.isAnyWriteScope(b)) {
+                pendingScopes.add(b);
+            }
+        }
         if (pendingScopes.isEmpty()) {
             return true;
         }

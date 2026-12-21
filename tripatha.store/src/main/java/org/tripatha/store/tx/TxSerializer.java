@@ -53,6 +53,12 @@ public final class TxSerializer {
     private TxSerializer() {
     }
 
+    /** Returns {@code true} if {@code payload} begins with a format version supported by this code. */
+    public static boolean isKnownFormatVersion(final byte[] payload) {
+        return payload != null && payload.length > 0
+                && (payload[0] == FORMAT_VERSION_V1 || payload[0] == FORMAT_VERSION_V2);
+    }
+
     public static byte[] serialize(final TxBatch batch) {
         try {
             final ByteArrayOutputStream baos = new ByteArrayOutputStream(256);
