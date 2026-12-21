@@ -129,6 +129,16 @@ public abstract class RdfCloudTripleStoreConfiguration extends Configuration {
     /** Periodic background recovery interval in milliseconds for expired journal entries (default 60,000; 0 disables). */
     public static final String CONF_TX_RECOVERY_INTERVAL_MS = "tx.recoveryintervalms";
     /**
+     * Enable seqlock read-verify-retry consistency on backends without native snapshots (Accumulo,
+     * HBase) when {@code tx.enabled=true} and {@code tx.locking != none}, so read-only queries
+     * never return half-applied commits (default true).
+     */
+    public static final String CONF_TX_CONSISTENT_READS = "tx.consistentreads";
+    /** Maximum retry attempts for a consistent read when an overlapping commit is in progress (default 5). */
+    public static final String CONF_TX_CONSISTENT_READ_RETRIES = "tx.consistentreadretries";
+    /** Maximum rows/statements buffered per consistent read before failing fast (default 100,000; 0 = unlimited). */
+    public static final String CONF_TX_CONSISTENT_READ_MAX_ROWS = "tx.consistentreadmaxrows";
+    /**
      * Merge joins of a star's constant patterns (ARCH.md 20.4.1, O22): a pattern {@code ?x p o}
      * whose list of subjects is at most this many times the shortest such list of the star is
      * read in subject order and intersected with it, instead of being looked up once per row.
@@ -1097,5 +1107,32 @@ public abstract class RdfCloudTripleStoreConfiguration extends Configuration {
 
     public void setTxRecoveryIntervalMs(final long intervalMs) {
         setLong(CONF_TX_RECOVERY_INTERVAL_MS, intervalMs);
+    }
+
+    /** Whether seqlock read-verify-retry is enabled for reads on non-snapshot backends (default true). */
+    public boolean isTxConsistentReads() {
+        return getBoolean(CONF_TX_CONSISTENT_READS, true);
+    }
+
+    public void setTxConsistentReads(final boolean consistentReads) {
+        setBoolean(CONF_TX_CONSISTENT_READS, consistentReads);
+    }
+
+    /** Maximum retries for consistent reads when an overlapping commit is active (default 5). */
+    public int getTxConsistentReadRetries() {
+        return Math.max(0, getInt(CONF_TX_CONSISTENT_READ_RETRIES, 5));
+    }
+
+    public void setTxConsistentReadRetries(final int retries) {
+        setInt(CONF_TX_CONSISTENT_READ_RETRIES, retries);
+    }
+
+    /** Maximum buffered rows/statements per consistent read (default 100,000; 0 = unlimited). */
+    public int getTxConsistentReadMaxRows() {
+        return Math.max(0, getInt(CONF_TX_CONSISTENT_READ_MAX_ROWS, 100_000));
+    }
+
+    public void setTxConsistentReadMaxRows(final int maxRows) {
+        setInt(CONF_TX_CONSISTENT_READ_MAX_ROWS, maxRows);
     }
 }

@@ -138,6 +138,8 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
     private Map<String, Long> observedVersions;
     /** Native read snapshot for Level 4a Snapshot Isolation (e.g. RocksDB {@code Snapshot}). */
     private org.tripatha.store.spi.StoreSnapshot txSnapshot;
+    /** Nesting depth inside an active seqlock consistent read (avoids double-buffering helper calls). */
+    private int consistentReadDepth;
     /** Guards {@link #closingIterations} while cross-thread iteration closes (query timeouts) finish. */
     private final Object iterationCloseLock = new Object();
     private int closingIterations;
@@ -268,7 +270,24 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
     @Override
     protected CloseableIteration<? extends Statement> getStatementsInternal(final Resource subject, final IRI predicate,
             final Value object, final boolean includeInferred, final Resource... contexts) throws SailException {
-        observeScopesForRead(subject, contexts);
+        if (useConsistentReads()) {
+            final Set<String> scopes = collectScopesForRead(subject, includeInferred, contexts);
+            final List<Statement> rows = executeConsistentRead(scopes, () -> {
+                try (CloseableIteration<? extends Statement> it =
+                        getStatementsDirect(subject, predicate, object, includeInferred, contexts)) {
+                    return drainConsistentRead(it, conf.getTxConsistentReadMaxRows());
+                }
+            });
+            return new CloseableIteratorIteration<>(rows.iterator());
+        }
+        if (consistentReadDepth == 0) {
+            observeScopesForRead(subject, contexts);
+        }
+        return getStatementsDirect(subject, predicate, object, includeInferred, contexts);
+    }
+
+    private CloseableIteration<? extends Statement> getStatementsDirect(final Resource subject, final IRI predicate,
+            final Value object, final boolean includeInferred, final Resource... contexts) throws SailException {
         // Inferred lookups go through the query engine, which only supports "all graphs" here;
         // a context-restricted lookup (ADD/COPY/MOVE, the default graph) returns stored statements.
         if (includeInferred && conf.isInfer() && inferenceEngine != null && (contexts == null || contexts.length == 0)) {
@@ -394,7 +413,9 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
                 && statistics instanceof RdfCloudTripleStoreEvaluationStatistics<?> countedStats
                 ? countedStats::cachedPredicateObjectCount : null;
         final boolean bufferedReads = txBuffer != null && !txBuffer.isEmpty();
-        observeScopesForQuery(tupleExpr, dataset, bindings);
+        if (consistentReadDepth == 0) {
+            observeScopesForQuery(tupleExpr, dataset, bindings, queryConf);
+        }
         final TripleSource baseSource = new StoreTripleSource<>(queryConf, ryaDAO, hasMultiBlockReuse(tupleExpr), adaptiveStats);
         final TripleSource tripleSource = bufferedReads
                 ? new TransactionBuffer.BufferedTripleSource(baseSource, txBuffer) : baseSource;
@@ -478,6 +499,19 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
     @Override
     protected CloseableIteration<? extends BindingSet> evaluateInternal(final TupleExpr tupleExpr, final Dataset dataset,
             final BindingSet bindings, final boolean includeInferred) throws SailException {
+        if (useConsistentReads()) {
+            final C queryConf = queryConfiguration(bindings);
+            final Set<String> scopes = collectScopesForQuery(tupleExpr, dataset, bindings, queryConf);
+            final List<BindingSet> rows = executeConsistentRead(scopes, () -> {
+                try (CloseableIteration<? extends BindingSet> it =
+                        plan(tupleExpr, dataset, bindings, includeInferred).step().evaluate(bindings)) {
+                    return drainConsistentRead(it, conf.getTxConsistentReadMaxRows());
+                } catch (final QueryEvaluationException e) {
+                    throw new SailException(e);
+                }
+            });
+            return new CloseableIteratorIteration<>(rows.iterator());
+        }
         try {
             return plan(tupleExpr, dataset, bindings, includeInferred).step().evaluate(bindings);
         } catch (final QueryEvaluationException e) {
@@ -528,7 +562,18 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
 
     @Override
     protected CloseableIteration<? extends Resource> getContextIDsInternal() throws SailException {
-        observeScopesForRead(null);
+        if (useConsistentReads()) {
+            final Set<String> scopes = collectScopesForRead(null, false);
+            final List<Resource> graphs = executeConsistentRead(scopes, this::getContextIDsDirect);
+            return new CloseableIteratorIteration<>(graphs.iterator());
+        }
+        if (consistentReadDepth == 0) {
+            observeScopesForRead(null);
+        }
+        return new CloseableIteratorIteration<>(getContextIDsDirect().iterator());
+    }
+
+    private List<Resource> getContextIDsDirect() throws SailException {
         try {
             final List<Resource> graphs = new ArrayList<>();
             try (CloseableIteration<RyaIRI> ids = ryaDAO.getContextIDs(conf)) {
@@ -547,9 +592,9 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
                         }
                     }
                 }
-                return new CloseableIteratorIteration<>(nonEmpty.iterator());
+                return nonEmpty;
             }
-            return new CloseableIteratorIteration<>(graphs.iterator());
+            return graphs;
         } catch (final RyaDAOException e) {
             throw new SailException(e);
         }
@@ -557,7 +602,17 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
 
     @Override
     protected long sizeInternal(final Resource... contexts) throws SailException {
-        observeScopesForRead(null, contexts);
+        if (useConsistentReads()) {
+            final Set<String> scopes = collectScopesForRead(null, false, contexts);
+            return executeConsistentRead(scopes, () -> sizeDirect(contexts));
+        }
+        if (consistentReadDepth == 0) {
+            observeScopesForRead(null, contexts);
+        }
+        return sizeDirect(contexts);
+    }
+
+    private long sizeDirect(final Resource... contexts) throws SailException {
         if (txBuffer != null && !txBuffer.isEmpty()) {
             long count = 0L;
             try (CloseableIteration<? extends Statement> it =
@@ -633,10 +688,52 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
      * access (e.g. both read {@code A} and {@code B}, one writes {@code A} and one writes
      * {@code B}) without leaking conflicts across disjoint tenants.
      */
+    private boolean useConsistentReads() {
+        return consistentReadDepth == 0
+                && isTransactional()
+                && conf.isTxConsistentReads()
+                && txLockMode() != TxLockMode.NONE
+                && ryaDAO instanceof RyaStoreDAO dao
+                && !dao.getStore().supportsSnapshots();
+    }
+
+    private <T> T executeConsistentRead(final Set<String> readScopes, final Supplier<T> reader) throws SailException {
+        final RyaStoreDAO dao = (RyaStoreDAO) ryaDAO;
+        final StoreRdfConfiguration storeConf = (StoreRdfConfiguration) conf;
+        consistentReadDepth++;
+        try {
+            return dao.txCoordinator().executeConsistentRead(
+                    storeConf, readScopes, observedVersions, dao::replayTxBatch, reader);
+        } catch (final TxConflictException conflict) {
+            throw new SailConflictException(conflict.getMessage(), conflict);
+        } catch (final RyaDAOException e) {
+            throw new SailException(e);
+        } finally {
+            consistentReadDepth--;
+        }
+    }
+
+    private static <T> List<T> drainConsistentRead(final CloseableIteration<? extends T> iter, final int maxRows) {
+        final List<T> out = new ArrayList<>();
+        while (iter.hasNext()) {
+            if (maxRows > 0 && out.size() >= maxRows) {
+                throw new SailException("Consistent read exceeded tx.consistentreadmaxrows (" + maxRows
+                        + " rows); raise tripatha.tx.consistent-read-max-rows, add a LIMIT, or disable "
+                        + "tripatha.tx.consistent-reads for large streaming exports");
+            }
+            out.add(iter.next());
+        }
+        return out;
+    }
+
     private Set<String> txReadLabels() {
+        return txReadLabels(conf);
+    }
+
+    private static Set<String> txReadLabels(final RdfCloudTripleStoreConfiguration cfg) {
         final java.util.LinkedHashSet<String> labels = new java.util.LinkedHashSet<>();
         labels.add("");
-        final String[] auths = conf.getAuths();
+        final String[] auths = cfg.getAuths();
         if (auths != null) {
             for (final String a : auths) {
                 if (a != null && !a.isEmpty()) {
@@ -644,7 +741,8 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
                 }
             }
         }
-        labels.addAll(TxLockManager.visibilityTokens(txVisibility()));
+        final String cv = cfg.getCv();
+        labels.addAll(TxLockManager.visibilityTokens(cv == null ? "" : cv));
         return labels;
     }
 
@@ -756,33 +854,71 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
         }
     }
 
+    private Set<String> collectScopesForRead(final Resource subject, final boolean includeInferred,
+            final Resource... contexts) {
+        final Set<String> scopes = new LinkedHashSet<>();
+        if (txLockMode() == TxLockMode.NONE) {
+            return scopes;
+        }
+        final Set<String> labels = txReadLabels();
+        for (final String vis : labels) {
+            scopes.add(TxLockManager.allGraphsScope(vis));
+        }
+        if (includeInferred && conf.isInfer() && inferenceEngine != null && (contexts == null || contexts.length == 0)) {
+            for (final String vis : labels) {
+                scopes.add(TxLockManager.anyWriteScope(vis));
+            }
+            return scopes;
+        }
+        if (txLockMode() == TxLockMode.SUBJECT) {
+            if (subject != null) {
+                final RyaIRI subj = RdfToRyaConversions.convertResource(subject);
+                for (final String vis : labels) {
+                    scopes.add(TxLockManager.subjectScope(subj, vis));
+                }
+            } else {
+                for (final String vis : labels) {
+                    scopes.add(TxLockManager.anyWriteScope(vis));
+                }
+            }
+            return scopes;
+        }
+        if (contexts == null || contexts.length == 0) {
+            // Empty contexts in RDF4J reads across all graphs (default + every named graph).
+            for (final String vis : labels) {
+                scopes.add(TxLockManager.anyWriteScope(vis));
+            }
+        } else {
+            for (final Resource ctx : distinct(contexts)) {
+                final RyaIRI g = ctx == null ? null : RdfToRyaConversions.convertResource(ctx);
+                for (final String vis : labels) {
+                    scopes.add(TxLockManager.graphScope(g, vis));
+                }
+            }
+        }
+        return scopes;
+    }
+
     private void observeScopesForRead(final Resource subject, final Resource... contexts) {
         if (observedVersions == null || txLockMode() == TxLockMode.NONE) {
             return;
         }
-        if (txLockMode() == TxLockMode.SUBJECT) {
-            if (subject != null) {
-                observeSubjectForReadableLabels(RdfToRyaConversions.convertResource(subject));
-            } else {
-                observeAnyWriteForReadableLabels();
-            }
-            return;
-        }
-        if (contexts == null || contexts.length == 0) {
-            // Empty contexts in RDF4J reads across all graphs (default + every named graph).
-            observeAnyWriteForReadableLabels();
-        } else {
-            for (final Resource ctx : distinct(contexts)) {
-                observeGraphForReadableLabels(ctx == null ? null : RdfToRyaConversions.convertResource(ctx));
-            }
+        for (final String scope : collectScopesForRead(subject, false, contexts)) {
+            recordObservedVersion(scope);
         }
     }
 
-    private void observeScopesForQuery(final TupleExpr tupleExpr, final Dataset dataset, final BindingSet bindings) {
-        if (observedVersions == null || txLockMode() == TxLockMode.NONE) {
-            return;
-        }
+    private Set<String> collectScopesForQuery(final TupleExpr tupleExpr, final Dataset dataset,
+            final BindingSet bindings, final RdfCloudTripleStoreConfiguration queryConf) {
+        final Set<String> scopes = new LinkedHashSet<>();
         final TxLockMode mode = txLockMode();
+        if (mode == TxLockMode.NONE) {
+            return scopes;
+        }
+        final Set<String> labels = txReadLabels(queryConf);
+        for (final String vis : labels) {
+            scopes.add(TxLockManager.allGraphsScope(vis));
+        }
         if (mode == TxLockMode.SUBJECT) {
             final boolean[] needsAny = {false};
             tupleExpr.visit(new org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor<RuntimeException>() {
@@ -790,7 +926,10 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
                 public void meet(final StatementPattern sp) {
                     final Value subj = resolveVar(sp.getSubjectVar(), bindings);
                     if (subj instanceof Resource res) {
-                        observeSubjectForReadableLabels(RdfToRyaConversions.convertResource(res));
+                        final RyaIRI ryaSubj = RdfToRyaConversions.convertResource(res);
+                        for (final String vis : labels) {
+                            scopes.add(TxLockManager.subjectScope(ryaSubj, vis));
+                        }
                     } else {
                         needsAny[0] = true;
                     }
@@ -809,9 +948,11 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
                 }
             });
             if (needsAny[0]) {
-                observeAnyWriteForReadableLabels();
+                for (final String vis : labels) {
+                    scopes.add(TxLockManager.anyWriteScope(vis));
+                }
             }
-            return;
+            return scopes;
         }
 
         // GRAPH locking mode: inspect dataset AND every StatementPattern/path graph clause in the query AST.
@@ -820,13 +961,19 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
         if (hasDatasetDefault) {
             for (final IRI g : dataset.getDefaultGraphs()) {
                 final Resource norm = normalizeContext(g);
-                observeGraphForReadableLabels(norm == null ? null : RdfToRyaConversions.convertResource(norm));
+                final RyaIRI ryaG = norm == null ? null : RdfToRyaConversions.convertResource(norm);
+                for (final String vis : labels) {
+                    scopes.add(TxLockManager.graphScope(ryaG, vis));
+                }
             }
         }
         if (hasDatasetNamed) {
             for (final IRI g : dataset.getNamedGraphs()) {
                 final Resource norm = normalizeContext(g);
-                observeGraphForReadableLabels(norm == null ? null : RdfToRyaConversions.convertResource(norm));
+                final RyaIRI ryaG = norm == null ? null : RdfToRyaConversions.convertResource(norm);
+                for (final String vis : labels) {
+                    scopes.add(TxLockManager.graphScope(ryaG, vis));
+                }
             }
         }
 
@@ -839,7 +986,10 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
                     final Value ctxVal = resolveVar(ctxVar, bindings);
                     if (ctxVal instanceof Resource res) {
                         final Resource norm = normalizeContext(res);
-                        observeGraphForReadableLabels(norm == null ? null : RdfToRyaConversions.convertResource(norm));
+                        final RyaIRI ryaG = norm == null ? null : RdfToRyaConversions.convertResource(norm);
+                        for (final String vis : labels) {
+                            scopes.add(TxLockManager.graphScope(ryaG, vis));
+                        }
                     } else if (!hasDatasetNamed) {
                         // Variable GRAPH ?g without an enumerated dataset named-graph list: any commit conflicts.
                         needsAnyGraph[0] = true;
@@ -868,9 +1018,24 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
             }
         });
         if (needsAnyGraph[0]) {
-            observeAnyWriteForReadableLabels();
+            for (final String vis : labels) {
+                scopes.add(TxLockManager.anyWriteScope(vis));
+            }
         } else if (!sawPattern[0] && !hasDatasetDefault && !hasDatasetNamed) {
-            observeGraphForReadableLabels(null);
+            for (final String vis : labels) {
+                scopes.add(TxLockManager.graphScope(null, vis));
+            }
+        }
+        return scopes;
+    }
+
+    private void observeScopesForQuery(final TupleExpr tupleExpr, final Dataset dataset, final BindingSet bindings,
+            final RdfCloudTripleStoreConfiguration queryConf) {
+        if (observedVersions == null || txLockMode() == TxLockMode.NONE) {
+            return;
+        }
+        for (final String scope : collectScopesForQuery(tupleExpr, dataset, bindings, queryConf)) {
+            recordObservedVersion(scope);
         }
     }
 

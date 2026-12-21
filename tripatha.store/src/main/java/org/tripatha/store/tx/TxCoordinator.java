@@ -94,6 +94,230 @@ public final class TxCoordinator {
     }
 
     /**
+     * Executes a read operation under a seqlock read-verify-retry barrier so callers on backends
+     * without native multi-table snapshots (Accumulo, HBase) never observe a half-applied commit.
+     *
+     * <p>Protocol:
+     * <ol>
+     *   <li>Verify no live overlapping commit holds locks/active slots or a pending journal entry
+     *       (recovering any expired pending entry first, and backing off briefly if a live commit
+     *       is currently applying).</li>
+     *   <li>Read {@code beforeVersions} for every scope in {@code readScopes}. If
+     *       {@code pinnedVersions} already recorded an earlier version for any scope (multi-query
+     *       transaction) and that version has advanced, throw {@link TxConflictException}
+     *       immediately instead of mixing snapshots.</li>
+     *   <li>Execute {@code reader} (materializing its result).</li>
+     *   <li>Re-check locks/active slots/pending journal and verify {@code afterVersions} equals
+     *       {@code beforeVersions}. If an overlapping commit started or finished during the read,
+     *       discard the result and retry up to {@code conf.getTxConsistentReadRetries()}.</li>
+     *   <li>Record the verified versions into {@code pinnedVersions} (when non-null) and return.</li>
+     * </ol>
+     */
+    public <T> T executeConsistentRead(final StoreRdfConfiguration conf, final Set<String> readScopes,
+            final Map<String, Long> pinnedVersions, final Consumer<TxBatch> recoveryApplier,
+            final Supplier<T> reader) {
+        final TxLockMode mode = TxLockMode.parse(conf.getTxLocking());
+        if (mode == TxLockMode.NONE || readScopes == null || readScopes.isEmpty()
+                || !store.tables().exists(txLogTable)) {
+            return reader.get();
+        }
+        final boolean useJournal = conf.isTxJournal();
+        final long leaseMs = conf.getTxLockLeaseMs();
+        final int maxRetries = conf.getTxConsistentReadRetries();
+
+        final Set<String> anyVisibilities = new LinkedHashSet<>();
+        final Set<String> concreteScopes = new LinkedHashSet<>();
+        final Set<String> wildcardScopes = new LinkedHashSet<>();
+        final Set<String> lockCheckScopes = new LinkedHashSet<>();
+        for (final String scope : readScopes) {
+            if (TxLockManager.isAnyWriteScope(scope)) {
+                anyVisibilities.add(TxLockManager.visibilityOfScope(scope));
+            } else if (TxLockManager.isWildcardScope(scope)) {
+                wildcardScopes.add(scope);
+                lockCheckScopes.add(scope);
+            } else {
+                concreteScopes.add(scope);
+                lockCheckScopes.add(scope);
+            }
+        }
+
+        int busyRetries = 0;
+        int recoveryAttempts = 0;
+        while (true) {
+            final ReadStability pre = checkReadStability(mode, useJournal, leaseMs,
+                    lockCheckScopes, concreteScopes, wildcardScopes, anyVisibilities, recoveryApplier);
+            if (pre == ReadStability.RECOVERED) {
+                if (++recoveryAttempts <= MAX_RECOVERY_RETRIES) {
+                    continue;
+                }
+                throw new TxConflictException("Consistent read: pending recovery did not settle after "
+                        + MAX_RECOVERY_RETRIES + " attempts");
+            }
+            if (pre == ReadStability.BUSY) {
+                if (busyRetries < maxRetries) {
+                    sleepBackoff(busyRetries++);
+                    continue;
+                }
+                throw new TxConflictException("Consistent read could not observe a stable snapshot after "
+                        + maxRetries + " retries: concurrent commit in progress");
+            }
+
+            final Map<String, Long> beforeVersions = new LinkedHashMap<>(readScopes.size());
+            for (final String scope : readScopes) {
+                final long ver = locks.readVersion(scope);
+                if (pinnedVersions != null) {
+                    final Long pinned = pinnedVersions.get(scope);
+                    if (pinned != null && pinned != ver) {
+                        throw new TxConflictException("Optimistic concurrency conflict during transactional read on "
+                                + scope.replace('\u0001', ':') + ": expected version " + pinned + " but found " + ver);
+                    }
+                }
+                beforeVersions.put(scope, ver);
+            }
+
+            final T result = reader.get();
+
+            final ReadStability post = checkReadStability(mode, useJournal, leaseMs,
+                    lockCheckScopes, concreteScopes, wildcardScopes, anyVisibilities, recoveryApplier);
+            if (post == ReadStability.RECOVERED) {
+                if (++recoveryAttempts <= MAX_RECOVERY_RETRIES) {
+                    continue;
+                }
+                throw new TxConflictException("Consistent read: pending recovery did not settle after "
+                        + MAX_RECOVERY_RETRIES + " attempts");
+            }
+            if (post == ReadStability.BUSY) {
+                if (busyRetries < maxRetries) {
+                    sleepBackoff(busyRetries++);
+                    continue;
+                }
+                throw new TxConflictException("Consistent read detected a concurrent commit in progress after "
+                        + maxRetries + " retries");
+            }
+
+            boolean versionChanged = false;
+            for (final Map.Entry<String, Long> entry : beforeVersions.entrySet()) {
+                final long after = locks.readVersion(entry.getKey());
+                if (after != entry.getValue()) {
+                    if (pinnedVersions != null && pinnedVersions.containsKey(entry.getKey())) {
+                        throw new TxConflictException("Optimistic concurrency conflict during transactional read on "
+                                + entry.getKey().replace('\u0001', ':') + ": expected version " + entry.getValue()
+                                + " but found " + after);
+                    }
+                    versionChanged = true;
+                    break;
+                }
+            }
+            if (versionChanged) {
+                if (busyRetries < maxRetries) {
+                    busyRetries++;
+                    continue;
+                }
+                throw new TxConflictException("Consistent read detected concurrent commits across "
+                        + maxRetries + " retries");
+            }
+
+            if (pinnedVersions != null) {
+                for (final Map.Entry<String, Long> entry : beforeVersions.entrySet()) {
+                    pinnedVersions.putIfAbsent(entry.getKey(), entry.getValue());
+                }
+            }
+            return result;
+        }
+    }
+
+    private enum ReadStability {
+        CLEAR,
+        BUSY,
+        RECOVERED
+    }
+
+    private ReadStability checkReadStability(final TxLockMode mode, final boolean useJournal, final long leaseMs,
+            final Set<String> lockCheckScopes, final Set<String> concreteScopes,
+            final Set<String> wildcardScopes, final Set<String> anyVisibilities,
+            final Consumer<TxBatch> recoveryApplier) {
+        try {
+            final String expiredAny = locks.checkConcurrentLocksForVisibilities(
+                    anyVisibilities, "", useJournal ? journal::hasPending : id -> false);
+            if (expiredAny != null) {
+                final TxJournal.PendingEntry p = journal.getPending(expiredAny);
+                if (p != null) {
+                    journal.recoverEntry(p, recoveryApplier, true, leaseMs);
+                    return ReadStability.RECOVERED;
+                }
+            }
+            final String expiredScope = locks.checkReadScopeLocks(
+                    lockCheckScopes, "", useJournal ? journal::hasPending : id -> false);
+            if (expiredScope != null) {
+                final TxJournal.PendingEntry p = journal.getPending(expiredScope);
+                if (p != null) {
+                    journal.recoverEntry(p, recoveryApplier, true, leaseMs);
+                    return ReadStability.RECOVERED;
+                }
+            }
+        } catch (final TxConflictException liveCommit) {
+            return ReadStability.BUSY;
+        }
+        if (useJournal) {
+            final long now = System.currentTimeMillis();
+            final List<TxJournal.PendingEntry> allPending = journal.listPending(false, now);
+            for (final TxJournal.PendingEntry p : allPending) {
+                if (!readOverlapsPending(mode, concreteScopes, wildcardScopes, anyVisibilities, p.batch())) {
+                    continue;
+                }
+                if (p.leaseExpiresAtMs() < now) {
+                    journal.recoverEntry(p, recoveryApplier, true, leaseMs);
+                    return ReadStability.RECOVERED;
+                }
+                return ReadStability.BUSY;
+            }
+        }
+        return ReadStability.CLEAR;
+    }
+
+    private static boolean readOverlapsPending(final TxLockMode mode, final Set<String> concreteScopes,
+            final Set<String> wildcardScopes, final Set<String> anyVisibilities, final TxBatch pending) {
+        if (mode == TxLockMode.NONE) {
+            return true;
+        }
+        final Set<String> pendingScopes = new LinkedHashSet<>(pending.effectiveLockScopes());
+        for (final String b : pending.effectiveBumpScopes()) {
+            if (!TxLockManager.isAnyWriteScope(b)) {
+                pendingScopes.add(b);
+            }
+        }
+        if (pendingScopes.isEmpty()) {
+            return true;
+        }
+        if (!anyVisibilities.isEmpty()) {
+            for (final String ps : pendingScopes) {
+                if (anyVisibilities.contains(TxLockManager.visibilityOfScope(ps))) {
+                    return true;
+                }
+            }
+        }
+        if (!wildcardScopes.isEmpty()) {
+            for (final String ps : pendingScopes) {
+                if (wildcardScopes.contains(ps)) {
+                    return true;
+                }
+            }
+        }
+        return TxLockManager.scopesOverlap(concreteScopes, pendingScopes);
+    }
+
+    private static void sleepBackoff(final int retry) {
+        final long baseMs = Math.min(200L, 5L << Math.min(retry, 5));
+        final long jitterMs = java.util.concurrent.ThreadLocalRandom.current().nextLong(0L, 6L);
+        try {
+            Thread.sleep(baseMs + jitterMs);
+        } catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new TxConflictException("Consistent read interrupted while waiting for concurrent commit");
+        }
+    }
+
+    /**
      * Executes a full transactional commit with configured Level 3 OCC locking and Level 2
      * commit journaling, using {@code applier} for both normal apply and pre-takeover recovery.
      */
