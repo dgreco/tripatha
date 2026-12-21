@@ -2511,6 +2511,7 @@ Each optimization has a short tag, such as `O26`, by which the code, the commit 
 | 20.6.9 | The Spark build's counters added up across calls without objects | O32 | [18.7](#187-the-spark-build) |
 | 20.6.10 | The DAO's counter sums keyed by bytes | O35 | [9.3](#93-counters-are-summed-before-they-are-written) |
 | 20.6.11 | File compression | O34 | `TableAdmin.setCompression` |
+| 20.6.12 | Single-instance RocksDB parallel SST bulk loader & live parallel WAL ingestion (`RocksBulkFileLoader`, `RocksLiveIngest`, `FastNTriplesParser`) | O56 | [18.5](#185-build-the-bulk-build) |
 | **20.7** | **10^12 triples: the work goes to the servers** (a summary across the entries) | | |
 | **20.8** | **Not done, and why** *(plus `O12` Spark DataSource V2, implemented in `v1.1.16`)* | O4, O9, O11, O12, O18, O31 | |
 
@@ -3736,6 +3737,23 @@ The hold is reversible across processes (section 18.2). `TableAdminIT` checks re
 #### 20.6.11 File compression (O34)
 
 The loader's `prepare` and `SparkBuild` accept `--file-compression CODEC` through `TableAdmin.setCompression`. The default remains `gz`. In the Spark build measurements, gzip took 6 to 12 % of reduce CPU. Compactions also pay that cost. Snappy wrote files 3 to 4 times faster and made them 47 to 76 % larger. Check storage capacity and read performance before changing the codec.
+
+#### 20.6.12 Single-instance RocksDB parallel SST bulk loader & live parallel WAL ingestion (O56)
+
+**The problem.** On single-instance RocksDB, `RdfFileLoad` (used by `compare.sh`) previously streamed N-Triples through the live online `RyaStoreDAO` WAL/memtable/compaction path and compacted sequentially afterwards — taking **82–86 s** (`1.00 GB`) on WatDiv SF100 (`10,974,325` statements) where QLever (`qlever-index`, `9 s`), Oxigraph (`oxigraph load` + `optimize`, `11 s`), and Apache Jena Fuseki (`tdb2.tdbloader --loader=parallel` + `tdb2.tdbstats`, `19 s`) all used offline parallel bulk loaders. Similarly, live HTTP `POST /sparql/data` ran single-threaded through `RyaStoreDAO.add()`, taking `10.99 s` (`91k triples/s`) on 1M WatDiv triples vs Oxigraph's `6.11 s` and Fuseki's `6.82 s`.
+
+**How it works (`O56a`–`O56c`):**
+- **`O56a` (`FastNTriplesParser` + `RocksBulkFileLoader`, offline parallel SST bulk load):** Samples the first 2 MB of the input stream to estimate 64 quantile range splits per table (truncating `spo` splits at subject boundaries so no subject ever crosses a bucket), parses line-aligned 4 MB UTF-8 chunks in parallel via zero-allocation `FastNTriplesParser.parseChunkRaw` (falling back to Rio only for blank nodes, escapes, typed/lang literals, or RDF 1.2 triple terms), encodes `RocksCodec` keys directly into reusable scratch buffers (zero intermediate row/escape allocations), adaptively re-splits heavily skewed buckets (`> 128 MB`), sorts in parallel using pooled reusable arenas (`FileChannel.read`, eliminating humongous G1GC allocations) with a single-pass SIMD `Arrays.mismatch` LCP-skipping MSD radix + 3-way radix quicksort, writes LZ4 SST files via direct `ByteBuffer` `SstFileWriter.put` (deriving exact `s`/`sp`/`so` counters directly from sorted `spo` streams and omitting eligible sole-cell 1-counters when empty, eliminating ~85% of `eval` I/O), and ingests all disjoint SSTs directly to bottommost levels via `ingestExternalFile(moveFiles=true, allowGlobalSeqNo=true)`.
+- **`O56b` (`FastStreamIngester` + `RocksLiveIngest`, live HTTP `POST /sparql/data` & GSP):** Exposed through the backend-agnostic `FastStreamIngester` SPI so `tripatha.sparql` retains zero backend imports. Small payloads (≤ 2 MB) run inline; larger streams fan out line-aligned 2 MB chunks across a bounded daemon worker pool (8 threads), encoding `spo`/`po`/`osp`/`entity` keys directly into per-thread off-heap `ByteBuffer`s for `WriteBatch.put(cf, ByteBuffer, ByteBuffer)` (`putDirect`) alongside thread-local `EvalStatsMutations.CounterBatch.addAllRaw` counters, datatype markers, histograms, and graph markers, committing WAL-backed `WriteBatch`es concurrently via RocksDB's `allowConcurrentMemtableWrite` + `enablePipelinedWrite`.
+- **`O56c` (Layer 1 RocksDB write-path tuning):** Tuned `RocksDatabase` (`maxBackgroundJobs`, `increaseParallelism`, `allowConcurrentMemtableWrite`, `enablePipelinedWrite`, `writeBufferSize = 64 MB`, `maxWriteBufferNumber = 4`), `RocksCellWriter` (cached CF handles + counter flags per `familyGeneration`, cached validated visibility, Java-side `approxBytes` tracking, cached timestamp per `write()`), and `RocksCodec.value` (`LONG_BE` direct write).
+
+**Measured (12-core Apple Silicon, NVMe, exact parity verified by `RocksBulkFileLoaderTest`, `RocksLiveIngestTest`, `IndexVerifier`, and all 100 WatDiv queries):**
+- **Offline bulk load — WatDiv SF100 (`10,974,325` statements, all 4 engines using offline bulk loaders in `compare.sh`):**
+  - Tripatha `RocksBulkFileLoader` (`spo`/`po`/`osp` + 16-shard `entity` + full stats/histograms): **`12.38 s`** (`886,203 statements/s`; `parse/partition = 2.76 s`, `sort/sst = 9.62 s`; **`769 MB` / `0.75 GB`** on disk) — **6.6× faster** than the 82 s baseline (`7.0×` vs prior 86 s), **23% smaller** than 1.00 GB (**37% smaller** than Oxigraph's 1.22 GB), **1.5× faster than Fuseki (`19 s`)**, and within `1.4 s` of Oxigraph (`11 s`) / `3.4 s` of QLever (`9 s`).
+  - Online DAO baseline (`RdfFileLoad --mode online` with O56c): `82 → 76 s` (load `63 → 61 s`, compact `19 → 15 s`).
+- **Live HTTP `POST` (`application/n-triples`, `1,000,000` WatDiv triples, `tripatha.loader/live-ingest-bench.sh`, same HTTP mechanism across all 3 live-writable engines, full WAL durability):**
+  - `1×1M` single POST: **Tripatha (`entity=true`) `5.42 s` (`184,472 triples/s`)** — **2.03× faster** than `v1.2.1` (`10.99 s`), **1.13× faster than Oxigraph (`6.11 s`)**, and **1.26× faster than Fuseki (`6.82 s`)**. With `entity=false` (3 indexes, matching Oxigraph/Fuseki): **`4.21 s` (`237,665 triples/s`)**.
+  - `10×100k` batched POSTs: **Tripatha (`entity=true`) `6.01 s` (`166,511 triples/s`)** (vs `11.08 s` baseline, **1.84× faster**), matching Oxigraph (`6.00 s`) and beating Fuseki (`7.95 s`, **1.32× faster**).
 
 ### 20.7 10^12 triples: the work goes to the servers
 

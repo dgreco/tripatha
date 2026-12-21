@@ -47,6 +47,8 @@ final class RocksCellWriter implements CellWriter {
     private final WriteOptions options;
     private final WriteBatch batch = new WriteBatch();
     private final Map<String, TableWriter> tables = new HashMap<>();
+    private long approxBytes;
+    private byte[] lastValidVisibility = new byte[0];
     private boolean closed;
 
     RocksCellWriter(final RocksDatabase database, final WriterOptions options) {
@@ -76,12 +78,13 @@ final class RocksCellWriter implements CellWriter {
     }
 
     private void write() {
-        if (batch.count() == 0) {
+        if (approxBytes == 0 && batch.count() == 0) {
             return;
         }
         try {
             database.db().write(options, batch);
             batch.clear();
+            approxBytes = 0;
         } catch (final RocksDBException e) {
             throw new RyaDAOException(e);
         }
@@ -105,33 +108,64 @@ final class RocksCellWriter implements CellWriter {
     /** One table's writes. */
     private final class Writer implements TableWriter {
         private final String table;
+        private long cachedGen = -1L;
+        private org.rocksdb.ColumnFamilyHandle cachedCf;
+        private boolean cachedCounters;
 
         Writer(final String table) {
             this.table = table;
         }
 
+        private org.rocksdb.ColumnFamilyHandle resolveCf() {
+            final long gen = database.familyGeneration();
+            if (cachedCf == null || cachedGen != gen) {
+                cachedCf = database.family(table);
+                cachedCounters = database.isCounters(table);
+                cachedGen = gen;
+            }
+            return cachedCf;
+        }
+
         @Override
         public void write(final RowMutation m) {
-            final boolean counters = database.isCounters(table);
-            final long before = batch.getDataSize();
+            final org.rocksdb.ColumnFamilyHandle cf = resolveCf();
+            final boolean counters = cachedCounters;
+            final Trace trace = StoreTrace.current();
+            final long before = trace != null ? batch.getDataSize() : 0L;
             int deletes = 0;
+            long now = 0L;
             try {
                 for (final RowMutation.Update u : m.updates()) {
-                    // Refuses a malformed label here, rather than storing a cell no read could judge.
-                    VisibilityExpression.parse(u.visibility());
-                    final byte[] key = RocksCodec.key(m.row(), u.family(), u.qualifier(), u.visibility());
+                    final byte[] vis = u.visibility();
+                    if (vis.length > 0 && !java.util.Arrays.equals(vis, lastValidVisibility)) {
+                        // Refuses a malformed label here, rather than storing a cell no read could judge.
+                        VisibilityExpression.parse(vis);
+                        lastValidVisibility = vis;
+                    }
+                    final byte[] key = RocksCodec.key(m.row(), u.family(), u.qualifier(), vis);
                     switch (u.op()) {
                         case PUT -> {
                             if (counters) {
                                 // The add operator would count on from a value that isn't a sum.
                                 throw new RyaDAOException("The counter table " + table + " only takes counter deltas");
                             }
-                            final long timestamp = u.timestamp() == RowMutation.SERVER_TIME ? System.currentTimeMillis() : u.timestamp();
-                            batch.put(database.family(table), key, RocksCodec.value(timestamp, u.value()));
+                            final long timestamp;
+                            if (u.timestamp() == RowMutation.SERVER_TIME) {
+                                if (now == 0L) {
+                                    now = System.currentTimeMillis();
+                                }
+                                timestamp = now;
+                            } else {
+                                timestamp = u.timestamp();
+                            }
+                            final byte[] val = RocksCodec.value(timestamp, u.value());
+                            batch.put(cf, key, val);
+                            approxBytes += key.length + val.length + 16L;
                         }
                         case DELETE -> {
-                            if (counters || u.timestamp() == RowMutation.SERVER_TIME || atOrBefore(key, u.timestamp())) {
-                                batch.delete(database.family(table), key);
+                            if (counters || u.timestamp() == RowMutation.SERVER_TIME || atOrBefore(cf, key, u.timestamp())) {
+                                batch.delete(cf, key);
+                                approxBytes += key.length + 16L;
                                 deletes++;
                             }
                         }
@@ -139,18 +173,19 @@ final class RocksCellWriter implements CellWriter {
                             if (!counters) {
                                 throw new RyaDAOException("The table " + table + " isn't a counter table");
                             }
-                            batch.merge(database.family(table), key, RocksCodec.counter(u.delta()));
+                            final byte[] val = RocksCodec.counter(u.delta());
+                            batch.merge(cf, key, val);
+                            approxBytes += key.length + val.length + 16L;
                         }
                     }
                 }
             } catch (final RocksDBException e) {
                 throw new RyaDAOException(e);
             }
-            final Trace trace = StoreTrace.current();
             if (trace != null) {
                 trace.wrote(table, m.updates().size(), deletes, batch.getDataSize() - before);
             }
-            if (batch.getDataSize() >= maxBytes) {
+            if (approxBytes >= maxBytes) {
                 RocksCellWriter.this.write();
             }
         }
@@ -159,9 +194,10 @@ final class RocksCellWriter implements CellWriter {
          * Whether the stored cell is at or before a timestamp, which is what a timestamped delete
          * removes. The buffered writes are stored first, so the cell read is the latest one.
          */
-        private boolean atOrBefore(final byte[] key, final long timestamp) throws RocksDBException {
+        private boolean atOrBefore(final org.rocksdb.ColumnFamilyHandle cf, final byte[] key, final long timestamp)
+                throws RocksDBException {
             RocksCellWriter.this.write();
-            final byte[] stored = database.db().get(database.family(table), key);
+            final byte[] stored = database.db().get(cf, key);
             return stored != null && RocksCodec.timestamp(stored) <= timestamp;
         }
     }
