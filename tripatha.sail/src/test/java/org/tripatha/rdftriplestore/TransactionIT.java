@@ -311,15 +311,19 @@ public class TransactionIT extends RyaSailITBase {
         try {
             try (SailRepositoryConnection cA = repo.getConnection();
                  SailRepositoryConnection cB = repo.getConnection()) {
-                ((RdfCloudTripleStoreConnection<?>) cA.getSailConnection()).getConf().setCv("TENANT_A");
-                ((RdfCloudTripleStoreConnection<?>) cB.getSailConnection()).getConf().setCv("TENANT_B");
+                final var confA = ((RdfCloudTripleStoreConnection<?>) cA.getSailConnection()).getConf();
+                final var confB = ((RdfCloudTripleStoreConnection<?>) cB.getSailConnection()).getConf();
+                confA.setAuths("TENANT_A");
+                confA.setCv("TENANT_A");
+                confB.setAuths("TENANT_B");
+                confB.setCv("TENANT_B");
 
                 cA.begin();
                 cB.begin();
                 cA.add(ALICE, STATE, VF.createLiteral("a-secret"), G1);
                 cB.add(BOB, STATE, VF.createLiteral("b-secret"), G1);
 
-                // Disjoint visibility scopes on the same graph G1 must not conflict.
+                // Disjoint tenants (neither can read the other's label) must not conflict on G1.
                 cA.commit();
                 cB.commit();
             }
@@ -1545,6 +1549,214 @@ public class TransactionIT extends RyaSailITBase {
                 assertEquals(Set.of("replacement-ok", "g2-ok"), selectStates(verify));
                 assertFalse(verify.hasStatement(ALICE, STATE, VF.createLiteral("leaked-after-io-error"), false, G1),
                         "Buffered write from failed commit leaked after storage I/O error!");
+            }
+        } finally {
+            repo.shutDown();
+        }
+    }
+
+    /**
+     * Regression test for shared-authorization writers using different write visibility labels:
+     * two clients can both read labels A and B, Client 1 writes under A and Client 2 writes under B.
+     * Both increment the same counter in {@code G1}; Client 2 MUST conflict and retry so the
+     * counter ends at 2 (not 1), both with and without native snapshots.
+     */
+    @Test
+    public void sharedAuthWritersWithDifferentLabelsDetectLostUpdates() {
+        grantAuthorizations("TENANT_A", "TENANT_B");
+        final StoreRdfConfiguration conf = txConf("graph");
+        conf.setAuths("TENANT_A", "TENANT_B");
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail = RyaSailFactory.createSail(getStore(), conf);
+        final SailRepository repo = new SailRepository(sail);
+        repo.init();
+        try {
+            final IRI counter = VF.createIRI("urn:vis:counter");
+            final IRI countPred = VF.createIRI("urn:vis:count");
+            final String q = "SELECT ?n WHERE { GRAPH <" + G1 + "> { <" + counter + "> <" + countPred + "> ?n } }";
+
+            try (SailRepositoryConnection seed = repo.getConnection()) {
+                ((RdfCloudTripleStoreConnection<?>) seed.getSailConnection()).getConf().setCv("TENANT_A");
+                seed.begin();
+                seed.add(counter, countPred, VF.createLiteral(0), G1);
+                seed.commit();
+            }
+
+            try (SailRepositoryConnection cA = repo.getConnection();
+                 SailRepositoryConnection cB = repo.getConnection()) {
+                ((RdfCloudTripleStoreConnection<?>) cA.getSailConnection()).getConf().setCv("TENANT_A");
+                ((RdfCloudTripleStoreConnection<?>) cB.getSailConnection()).getConf().setCv("TENANT_B");
+
+                cB.begin();
+                final int nB = selectInt(cB, q);
+                assertEquals(0, nB);
+
+                cA.begin();
+                final int nA = selectInt(cA, q);
+                assertEquals(0, nA);
+                cA.remove(counter, countPred, VF.createLiteral(nA), G1);
+                cA.add(counter, countPred, VF.createLiteral(nA + 1), G1);
+                cA.commit();
+
+                // Client B read the same counter and writes under TENANT_B -> MUST conflict!
+                cB.remove(counter, countPred, VF.createLiteral(nB), G1);
+                cB.add(counter, countPred, VF.createLiteral(nB + 1), G1);
+                final RepositoryException err = assertThrows(RepositoryException.class, cB::commit);
+                assertTrue(hasCause(err, SailConflictException.class),
+                        () -> "Expected SailConflictException between shared-auth writers A and B, got: " + err);
+                cB.rollback();
+            }
+
+            // Client B retries -> reads 1 (labeled TENANT_A), replaces with 2 (labeled TENANT_B).
+            try (SailRepositoryConnection cBRetry = repo.getConnection()) {
+                ((RdfCloudTripleStoreConnection<?>) cBRetry.getSailConnection()).getConf().setCv("TENANT_B");
+                cBRetry.begin();
+                final int nB = selectInt(cBRetry, q);
+                assertEquals(1, nB);
+                cBRetry.remove(counter, countPred, VF.createLiteral(nB), G1);
+                cBRetry.add(counter, countPred, VF.createLiteral(nB + 1), G1);
+                cBRetry.commit();
+            }
+            try (SailRepositoryConnection verify = repo.getConnection()) {
+                assertEquals(2, selectInt(verify, q));
+            }
+        } finally {
+            repo.shutDown();
+        }
+    }
+
+    /**
+     * Regression test for saving totals computed from a half-applied cluster commit:
+     * while Client 1 holds the lock replacing {@code G1} (after {@code Clear(G1)} and before
+     * flushing the replacement triple), Client 2 reads across all graphs via {@code GRAPH ?g} and
+     * tries to commit a summary triple to {@code G2}. Client 2 MUST be refused with
+     * {@code SailConflictException} while Client 1's commit is in progress, then succeed on retry.
+     */
+    @Test
+    public void crossGraphReadRejectsCommitWhileAnotherGraphCommitIsInProgress() throws Exception {
+        final StoreRdfConfiguration conf1 = txConf("graph");
+        conf1.setTxRecoveryIntervalMs(0L);
+        final StoreRdfConfiguration conf2 = new StoreRdfConfiguration(conf1);
+
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail1 = RyaSailFactory.createSail(getStore(), conf1);
+        final SailRepository repo1 = new SailRepository(sail1);
+        repo1.init();
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail2 = RyaSailFactory.createSail(getStore(), conf2);
+        final SailRepository repo2 = new SailRepository(sail2);
+        repo2.init();
+        try {
+            final RyaStoreDAO dao1 = (RyaStoreDAO) sail1.getRyaDAO();
+            try (SailRepositoryConnection seed = repo1.getConnection()) {
+                seed.begin();
+                seed.add(ALICE, STATE, VF.createLiteral("v1"), G1);
+                seed.commit();
+            }
+
+            final java.util.concurrent.CountDownLatch midReplace = new java.util.concurrent.CountDownLatch(1);
+            final java.util.concurrent.CountDownLatch finishReplace = new java.util.concurrent.CountDownLatch(1);
+            final java.util.concurrent.atomic.AtomicReference<Throwable> tx1Err =
+                    new java.util.concurrent.atomic.AtomicReference<>();
+
+            dao1.setBeforeTxFlushHookForTest(() -> {
+                dao1.setBeforeTxFlushHookForTest(null);
+                // Clear(G1) has already executed; replacement Add("v2") is buffered and not yet flushed.
+                midReplace.countDown();
+                try {
+                    assertTrue(finishReplace.await(10, java.util.concurrent.TimeUnit.SECONDS));
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException(e);
+                }
+            });
+
+            final Thread tx1 = new Thread(() -> {
+                try (SailRepositoryConnection c1 = repo1.getConnection()) {
+                    c1.begin();
+                    c1.clear(G1);
+                    c1.add(ALICE, STATE, VF.createLiteral("v2"), G1);
+                    c1.commit();
+                } catch (final Throwable t) {
+                    tx1Err.set(t);
+                }
+            });
+            tx1.start();
+            assertTrue(midReplace.await(10, java.util.concurrent.TimeUnit.SECONDS));
+
+            // Client 2 counts triples across GRAPH ?g while Client 1 is mid-replace and tries to save to G2.
+            final String countAllQuery = "SELECT (COUNT(*) AS ?n) WHERE { GRAPH ?g { ?s <urn:state> ?o } }";
+            try (SailRepositoryConnection c2 = repo2.getConnection()) {
+                c2.begin();
+                final int observed = selectInt(c2, countAllQuery);
+                c2.add(BOB, VF.createIRI("urn:total"), VF.createLiteral(observed), G2);
+                final RepositoryException err = assertThrows(RepositoryException.class, c2::commit);
+                assertTrue(hasCause(err, SailConflictException.class),
+                        () -> "Cross-graph read commit must conflict while another commit is active, got: " + err);
+                c2.rollback();
+            }
+
+            finishReplace.countDown();
+            tx1.join(10_000L);
+            assertEquals(null, tx1Err.get(), () -> "Tx1 should complete cleanly: " + tx1Err.get());
+
+            // Retry Client 2 after Client 1 completes -> observes exact count 1 and commits cleanly.
+            try (SailRepositoryConnection c2Retry = repo2.getConnection()) {
+                c2Retry.begin();
+                final int observed = selectInt(c2Retry, countAllQuery);
+                assertEquals(1, observed);
+                c2Retry.add(BOB, VF.createIRI("urn:total"), VF.createLiteral(observed), G2);
+                c2Retry.commit();
+            }
+            try (SailRepositoryConnection verify = repo2.getConnection()) {
+                assertTrue(verify.hasStatement(BOB, VF.createIRI("urn:total"), VF.createLiteral(1), false, G2));
+            }
+        } finally {
+            repo2.shutDown();
+            repo1.shutDown();
+        }
+    }
+
+    /**
+     * Regression test verifying that Sail {@code size()} / {@code size(graph)} and
+     * {@code getContextIDs()} record read versions so subsequent commits detect concurrent writes.
+     */
+    @Test
+    public void sizeAndGetContextIDsReadsDetectConcurrentCommits() {
+        final StoreRdfConfiguration conf = txConf("graph");
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail = RyaSailFactory.createSail(getStore(), conf);
+        final SailRepository repo = new SailRepository(sail);
+        repo.init();
+        try {
+            // 1. size(G1) observes G1 -> concurrent commit to G1 conflicts when c2 writes G2.
+            try (SailRepositoryConnection c1 = repo.getConnection();
+                 SailRepositoryConnection c2 = repo.getConnection()) {
+                c2.begin();
+                assertEquals(0L, c2.size(G1));
+
+                c1.begin();
+                c1.add(ALICE, STATE, VF.createLiteral("added-g1"), G1);
+                c1.commit();
+
+                c2.add(BOB, STATE, VF.createLiteral("from-size-g1"), G2);
+                final RepositoryException err = assertThrows(RepositoryException.class, c2::commit);
+                assertTrue(hasCause(err, SailConflictException.class),
+                        () -> "Expected conflict after size(G1) observed stale version, got: " + err);
+                c2.rollback();
+            }
+
+            // 2. getContextIDs() observes all graphs -> concurrent commit creating G2 conflicts when c2 writes G1.
+            try (SailRepositoryConnection c1 = repo.getConnection();
+                 SailRepositoryConnection c2 = repo.getConnection()) {
+                c2.begin();
+                assertEquals(Set.of(G1), new HashSet<>(c2.getContextIDs().stream().toList()));
+
+                c1.begin();
+                c1.add(BOB, STATE, VF.createLiteral("new-graph-g2"), G2);
+                c1.commit();
+
+                c2.add(ALICE, STATE, VF.createLiteral("from-contexts"), G1);
+                final RepositoryException err = assertThrows(RepositoryException.class, c2::commit);
+                assertTrue(hasCause(err, SailConflictException.class),
+                        () -> "Expected conflict after getContextIDs() observed stale version, got: " + err);
+                c2.rollback();
             }
         } finally {
             repo.shutDown();
