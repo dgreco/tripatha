@@ -2058,9 +2058,10 @@ public class TransactionIT extends RyaSailITBase {
                 assertEquals(1, g2Count);
             }
 
-            // 1b. Read-only query on G1 with retries=1 fails safe with SailConflictException rather than returning 0.
+            // 1b. Read-only query on G1 with short wait budget fails safe with TxReadBusyException (HTTP 503 + Retry-After) rather than returning 0.
             final StoreRdfConfiguration lowRetryConf = new StoreRdfConfiguration(conf2);
             lowRetryConf.setTxConsistentReadRetries(1);
+            lowRetryConf.setTxConsistentReadWaitMs(50L);
             final RdfCloudTripleStore<StoreRdfConfiguration> lowRetrySail =
                     RyaSailFactory.createSail(noSnap, lowRetryConf);
             final SailRepository lowRetryRepo = new SailRepository(lowRetrySail);
@@ -2068,8 +2069,8 @@ public class TransactionIT extends RyaSailITBase {
             try (SailRepositoryConnection cFail = lowRetryRepo.getConnection()) {
                 final RuntimeException err = assertThrows(RuntimeException.class, () ->
                         selectInt(cFail, "SELECT (COUNT(*) AS ?n) WHERE { GRAPH <" + G1 + "> { ?s <urn:state> ?o } }"));
-                assertTrue(hasCause(err, SailConflictException.class),
-                        () -> "Expected SailConflictException when consistent read retries exhaust, got: " + err);
+                assertTrue(hasCause(err, org.tripatha.store.tx.TxReadBusyException.class),
+                        () -> "Expected TxReadBusyException when consistent read wait expires, got: " + err);
             } finally {
                 lowRetryRepo.shutDown();
             }
@@ -2135,27 +2136,166 @@ public class TransactionIT extends RyaSailITBase {
                 txRead.rollback();
             }
 
-            // 4. Row cap enforcement: fails fast instead of silently dropping consistency.
+            // 4. Row cap enforcement: fails fast with TxConsistentReadLimitException (HTTP 413),
+            //    while hasStatement() stops at the first match and succeeds even on graphs above the cap.
             try (SailRepositoryConnection addMore = repo1.getConnection()) {
                 addMore.begin();
                 addMore.add(VF.createIRI("urn:charlie"), STATE, VF.createLiteral("v4"), G1);
                 addMore.commit();
             }
             final StoreRdfConfiguration cappedConf = new StoreRdfConfiguration(conf2);
-            cappedConf.setTxConsistentReadMaxRows(2);
+            cappedConf.setTxConsistentReadMaxRows(1);
             final RdfCloudTripleStore<StoreRdfConfiguration> cappedSail =
                     RyaSailFactory.createSail(noSnap, cappedConf);
             final SailRepository cappedRepo = new SailRepository(cappedSail);
             cappedRepo.init();
             try (SailRepositoryConnection cCap = cappedRepo.getConnection()) {
-                assertThrows(RuntimeException.class, () ->
+                assertTrue(cCap.hasStatement(null, null, null, false, G1),
+                        "hasStatement must stop at the first match even when graph size exceeds consistentReadMaxRows");
+                final RuntimeException err = assertThrows(RuntimeException.class, () ->
                         cCap.getStatements(null, STATE, null, false, G1).stream().toList());
+                assertTrue(hasCause(err, org.tripatha.store.tx.TxConsistentReadLimitException.class),
+                        () -> "Expected TxConsistentReadLimitException (HTTP 413), got: " + err);
             } finally {
                 cappedRepo.shutDown();
+            }
+
+            // 5. Batched txlog RPCs: a single-triple consistent lookup must issue <= 4 total store
+            //    scans (1 pre batchScan + data lookup + 1 post batchScan) rather than 10+ separate scans.
+            final java.util.concurrent.atomic.AtomicInteger scanCalls =
+                    new java.util.concurrent.atomic.AtomicInteger();
+            final org.tripatha.store.spi.Store countingStore = countingNoSnapshotStore(getStore(), scanCalls);
+            final RdfCloudTripleStore<StoreRdfConfiguration> countSail =
+                    RyaSailFactory.createSail(countingStore, new StoreRdfConfiguration(conf2));
+            final SailRepository countRepo = new SailRepository(countSail);
+            countRepo.init();
+            try (SailRepositoryConnection cCount = countRepo.getConnection()) {
+                scanCalls.set(0);
+                final List<Statement> got = cCount.getStatements(ALICE, STATE, null, false, G1).stream().toList();
+                assertEquals(1, got.size());
+                final int totalScans = scanCalls.get();
+                assertTrue(totalScans <= 4,
+                        () -> "Single-triple consistent lookup should use <= 4 store scans (2 batched txlog RPCs + data), used " + totalScans);
+            } finally {
+                countRepo.shutDown();
             }
         } finally {
             repo2.shutDown();
             repo1.shutDown();
+        }
+    }
+
+    /**
+     * Regression test for multi-graph read-only transactions on non-snapshot stores: while a writer
+     * continuously transfers balances between G1 and G2 (invariant G1 + G2 == 100), a reader running
+     * two separate queries (Q1 on G1, then Q2 on G2) inside one read-only transaction and committing
+     * must NEVER return a torn sum != 100, and read-only commit() must also detect post-read drift.
+     */
+    @Test
+    public void multiGraphReadOnlyTransactionNeverSeesTornTransferOnCluster() throws Exception {
+        final org.tripatha.store.spi.Store noSnap = withoutSnapshots(getStore());
+        final StoreRdfConfiguration conf = txConf("graph");
+        conf.setTxRecoveryIntervalMs(0L);
+        conf.setTxConsistentReads(true);
+        conf.setTxConsistentReadWaitMs(100L);
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail = RyaSailFactory.createSail(noSnap, conf);
+        final SailRepository repo = new SailRepository(sail);
+        repo.init();
+        try {
+            final IRI bal = VF.createIRI("urn:balance");
+            final IRI acct = VF.createIRI("urn:acct");
+            try (SailRepositoryConnection seed = repo.getConnection()) {
+                seed.begin();
+                seed.add(acct, bal, VF.createLiteral(50), G1);
+                seed.add(acct, bal, VF.createLiteral(50), G2);
+                seed.commit();
+            }
+
+            // 1. Explicit read-only commit check: Q1 reads G1, writer updates G1 before commit() -> commit() conflicts.
+            try (SailRepositoryConnection ro = repo.getConnection();
+                 SailRepositoryConnection wr = repo.getConnection()) {
+                ro.begin();
+                assertEquals(50, selectInt(ro, "SELECT ?n WHERE { GRAPH <" + G1 + "> { <urn:acct> <urn:balance> ?n } }"));
+
+                wr.begin();
+                wr.clear(G1);
+                wr.add(acct, bal, VF.createLiteral(40), G1);
+                wr.clear(G2);
+                wr.add(acct, bal, VF.createLiteral(60), G2);
+                wr.commit();
+
+                final RepositoryException err = assertThrows(RepositoryException.class, ro::commit);
+                assertTrue(hasCause(err, SailConflictException.class),
+                        () -> "Read-only commit() must reject version drift after Q1, got: " + err);
+                ro.rollback();
+            }
+
+            // 2. Concurrent invariant test: writer continuously transfers between G1 and G2 (sum == 100),
+            //    reader executes Q1(G1) then Q2(G2) in one read-only tx. Zero torn sums allowed!
+            final java.util.concurrent.atomic.AtomicBoolean stop = new java.util.concurrent.atomic.AtomicBoolean(false);
+            final java.util.concurrent.atomic.AtomicReference<Throwable> writerErr =
+                    new java.util.concurrent.atomic.AtomicReference<>();
+            final Thread writer = new Thread(() -> {
+                final java.util.Random rng = new java.util.Random(42L);
+                while (!stop.get()) {
+                    final int a = rng.nextInt(101);
+                    final int b = 100 - a;
+                    try (SailRepositoryConnection w = repo.getConnection()) {
+                        w.begin();
+                        w.clear(G1);
+                        w.add(acct, bal, VF.createLiteral(a), G1);
+                        w.clear(G2);
+                        w.add(acct, bal, VF.createLiteral(b), G2);
+                        w.commit();
+                        Thread.sleep(5L);
+                    } catch (final RepositoryException conflict) {
+                        if (!hasCause(conflict, SailConflictException.class)) {
+                            writerErr.compareAndSet(null, conflict);
+                            return;
+                        }
+                    } catch (final Throwable t) {
+                        writerErr.compareAndSet(null, t);
+                        return;
+                    }
+                }
+            }, "transfer-writer");
+            writer.start();
+
+            int consistentReads = 0;
+            int conflicts = 0;
+            try {
+                final String qG1 = "SELECT ?n WHERE { GRAPH <" + G1 + "> { <urn:acct> <urn:balance> ?n } }";
+                final String qG2 = "SELECT ?n WHERE { GRAPH <" + G2 + "> { <urn:acct> <urn:balance> ?n } }";
+                for (int i = 0; i < 40; i++) {
+                    try (SailRepositoryConnection r = repo.getConnection()) {
+                        r.begin();
+                        try {
+                            final int a = selectInt(r, qG1);
+                            final int b = selectInt(r, qG2);
+                            r.commit();
+                            assertEquals(100, a + b,
+                                    () -> "Torn multi-graph read-only transaction: G1=" + a + ", G2=" + b);
+                            consistentReads++;
+                        } catch (final RuntimeException err) {
+                            if (hasCause(err, SailConflictException.class)) {
+                                conflicts++;
+                                r.rollback();
+                            } else {
+                                throw err;
+                            }
+                        }
+                    }
+                }
+            } finally {
+                stop.set(true);
+                writer.join(10_000L);
+            }
+            assertEquals(null, writerErr.get(), () -> "Writer failed: " + writerErr.get());
+            assertTrue(consistentReads > 0, "Expected at least one consistent multi-graph read-only tx to succeed");
+            assertTrue(consistentReads + conflicts == 40,
+                    "Every read-only tx must either observe sum == 100 or cleanly conflict");
+        } finally {
+            repo.shutDown();
         }
     }
 
@@ -2183,6 +2323,27 @@ public class TransactionIT extends RyaSailITBase {
             }
         }
         return values;
+    }
+
+    private static org.tripatha.store.spi.Store countingNoSnapshotStore(final org.tripatha.store.spi.Store delegate,
+            final java.util.concurrent.atomic.AtomicInteger scanCalls) {
+        return (org.tripatha.store.spi.Store) java.lang.reflect.Proxy.newProxyInstance(
+                org.tripatha.store.spi.Store.class.getClassLoader(),
+                new Class<?>[] { org.tripatha.store.spi.Store.class },
+                (proxy, method, args) -> {
+                    final String name = method.getName();
+                    if ("supportsSnapshots".equals(name) && method.getParameterCount() == 0) {
+                        return false;
+                    }
+                    if ("scan".equals(name) || "batchScan".equals(name)) {
+                        scanCalls.incrementAndGet();
+                    }
+                    try {
+                        return method.invoke(delegate, args);
+                    } catch (final java.lang.reflect.InvocationTargetException e) {
+                        throw e.getTargetException();
+                    }
+                });
     }
 
     private static org.tripatha.store.spi.Store withoutSnapshots(final org.tripatha.store.spi.Store delegate) {

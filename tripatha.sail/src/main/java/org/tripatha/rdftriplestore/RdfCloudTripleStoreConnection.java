@@ -268,6 +268,21 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
     // ------------------------------------------------------------------ reads
 
     @Override
+    protected boolean hasStatementInternal(final Resource subject, final IRI predicate, final Value object,
+            final boolean includeInferred, final Resource... contexts) throws SailException {
+        if (useConsistentReads()) {
+            final Set<String> scopes = collectScopesForRead(subject, includeInferred, contexts);
+            return executeConsistentRead(scopes, () -> {
+                try (CloseableIteration<? extends Statement> it =
+                        getStatementsDirect(subject, predicate, object, includeInferred, contexts)) {
+                    return it.hasNext();
+                }
+            });
+        }
+        return super.hasStatementInternal(subject, predicate, object, includeInferred, contexts);
+    }
+
+    @Override
     protected CloseableIteration<? extends Statement> getStatementsInternal(final Resource subject, final IRI predicate,
             final Value object, final boolean includeInferred, final Resource... contexts) throws SailException {
         if (useConsistentReads()) {
@@ -717,9 +732,10 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
         final List<T> out = new ArrayList<>();
         while (iter.hasNext()) {
             if (maxRows > 0 && out.size() >= maxRows) {
-                throw new SailException("Consistent read exceeded tx.consistentreadmaxrows (" + maxRows
+                final String msg = "Consistent read exceeded tx.consistentreadmaxrows (" + maxRows
                         + " rows); raise tripatha.tx.consistent-read-max-rows, add a LIMIT, or disable "
-                        + "tripatha.tx.consistent-reads for large streaming exports");
+                        + "tripatha.tx.consistent-reads for large streaming exports";
+                throw new SailException(msg, new org.tripatha.store.tx.TxConsistentReadLimitException(msg));
             }
             out.add(iter.next());
         }
@@ -1092,12 +1108,22 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
         // Release the read snapshot before resolving concrete deletes under Level 3 commit locks.
         closeTxSnapshot();
         if (buffer != null) {
-            if (buffer.isEmpty()) {
-                return;
-            }
             final RyaStoreDAO dao = (RyaStoreDAO) ryaDAO;
             final StoreRdfConfiguration storeConf = (StoreRdfConfiguration) conf;
             final TxLockMode mode = txLockMode();
+            if (buffer.isEmpty()) {
+                if (conf.isTxConsistentReads() && mode != TxLockMode.NONE
+                        && !dao.getStore().supportsSnapshots() && versions != null && !versions.isEmpty()) {
+                    try {
+                        dao.txCoordinator().verifyReadOnlyTransaction(storeConf, versions, dao::replayTxBatch);
+                    } catch (final TxConflictException conflict) {
+                        throw new SailConflictException(conflict.getMessage(), conflict);
+                    } catch (final RyaDAOException e) {
+                        throw new SailException(e);
+                    }
+                }
+                return;
+            }
             final TransactionBuffer.LockPlan plan = buffer.planLocks(
                     mode, txLockLabels(), txWriteLabels(), txReadLabels(), conf.getTxMaxSubjectLocks());
             final String txId = TxCoordinator.newTxId();

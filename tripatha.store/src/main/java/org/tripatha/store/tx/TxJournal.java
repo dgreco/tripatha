@@ -60,7 +60,7 @@ public final class TxJournal {
 
     private static final byte STATUS_COMMITTED = 1;
     private static final int HEADER_BYTES = 1 + Long.BYTES + Long.BYTES;
-    private static final byte[] TX_PREFIX = "tx:".getBytes(StandardCharsets.UTF_8);
+    static final byte[] TX_PREFIX = "tx:".getBytes(StandardCharsets.UTF_8);
     private static final byte[] TX_SLOT_PREFIX = "tx:s:".getBytes(StandardCharsets.UTF_8);
     private static final int JOURNAL_SLOT_COUNT = 32;
     private static final byte[][] JOURNAL_SLOT_ROWS = new byte[JOURNAL_SLOT_COUNT][];
@@ -70,9 +70,9 @@ public final class TxJournal {
         }
     }
     private static final byte[] EMPTY = new byte[0];
-    private static final byte[] CF = "j".getBytes(StandardCharsets.UTF_8);
-    private static final byte[] CQ_ENTRY = "entry".getBytes(StandardCharsets.UTF_8);
-    private static final byte[] CQ_LEASE = "lease".getBytes(StandardCharsets.UTF_8);
+    static final byte[] CF = "j".getBytes(StandardCharsets.UTF_8);
+    static final byte[] CQ_ENTRY = "entry".getBytes(StandardCharsets.UTF_8);
+    static final byte[] CQ_LEASE = "lease".getBytes(StandardCharsets.UTF_8);
     private static final byte[] FAILED_CF = "f".getBytes(StandardCharsets.UTF_8);
     private static final byte[] FAILED_CQ_ENTRY = "entry".getBytes(StandardCharsets.UTF_8);
     private static final byte[] FAILED_CQ_ERROR = "error".getBytes(StandardCharsets.UTF_8);
@@ -563,7 +563,7 @@ public final class TxJournal {
      * entries in an unknown/newer format version (rolling upgrades) or unexpired entries are left
      * completely untouched.
      */
-    private static void emitIfValid(final byte[] row, final byte[] val, final byte[] leaseVal,
+    static void emitIfValid(final byte[] row, final byte[] val, final byte[] leaseVal,
             final boolean onlyExpired, final long nowMs, final List<PendingEntry> out) {
         if (val == null || val.length <= HEADER_BYTES || val[0] != STATUS_COMMITTED) {
             return;
