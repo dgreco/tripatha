@@ -67,6 +67,7 @@ Tripatha is derived from [Apache Rya](https://github.com/apache/rya). It keeps R
   - [Tripatha's own benchmark](#tripathas-own-benchmark)
 - [Storage backends](#storage-backends)
   - [Standalone: one program, no cluster, no JVM](#standalone-one-program-no-cluster-no-jvm)
+- [Transactions and ACIDity](#transactions-and-acidity)
 - [Running the SPARQL endpoint](#running-the-sparql-endpoint)
   - [Query page](#query-page)
   - [Using it](#using-it)
@@ -346,6 +347,15 @@ tripatha.standalone/target/tripatha --tripatha.backend=rocksdb --tripatha.rocksd
   - It trains an instrumented build on the join benchmark's queries over a small generated store, then builds from that profile. That takes about 5 minutes after the modules are built.
 - `tripatha.standalone/smoke-test.sh http://localhost:8080` runs a started endpoint through its result formats, updates, searches, triple terms, tracing and the query page's files. It empties the store first.
 - The loader is not part of it: load through SPARQL updates, or with the loader jar while the endpoint is stopped.
+
+## Transactions and ACIDity
+
+By default (`tripatha.tx.enabled=false`), writes stream directly to storage for maximum bulk ingest speed. Enabling `tripatha.tx.enabled=true` activates an opt-in, backend-agnostic ACID layer across **RocksDB**, **Accumulo**, and **HBase** built on connection-scoped write buffering (real `rollback()` and read-your-own-writes), a crash-safe `<prefix>txlog` write-ahead journal with serialized pre-takeover recovery, and visibility-scoped graph/subject Optimistic Concurrency Control backed by native single-row compare-and-set (`ConditionalWriter`, `Table.checkAndMutate`, and RocksDB CAS) with background lease renewal and mid-apply lease fencing.
+
+- **RocksDB (single-node)** adds native **Snapshot Isolation** (`org.rocksdb.Snapshot` + atomic multi-table `WriteBatch`) so readers never block writers and never see uncommitted or half-applied commits, with zero metadata-scan overhead.
+- **Accumulo & HBase (clusters)** add ordered seqlock consistent reads (`tripatha.tx.consistent-reads=true`, default) over bounded O(1) active-lock and journal slots so single queries and multi-graph read-only transactions never observe half-applied commits, while keeping unrelated named-graph reads non-blocking and preserving the zero-iterator storage layout.
+
+See **[docs/ARCH.md §23 — Transactions and ACIDity across backends](docs/ARCH.md#23-transactions-and-acidity-across-backends)** for the full architecture, `<prefix>txlog` schema, fencing/recovery protocol, backend specifics, and operational boundaries, and **[docs/USER_MANUAL.md §7.5](docs/USER_MANUAL.md#75-transactions-crash-recovery--optimistic-concurrency-tripathatx)** for configuration and HTTP status semantics.
 
 ## Running the SPARQL endpoint
 
