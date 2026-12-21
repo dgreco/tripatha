@@ -102,6 +102,7 @@ rm -rf "$work/queries"
 
 # 2. The instrumented executable, trained on them.
 native_build instrumented "--pgo-instrument" "sampling+instrument"
+rm -f "$work/tripatha-instrumented"
 cp "$exe" "$work/tripatha-instrumented"
 rm -f "$exe"
 rm -f "$work/default.iprof"

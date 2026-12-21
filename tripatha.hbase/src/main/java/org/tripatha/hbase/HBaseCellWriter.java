@@ -53,9 +53,19 @@ import org.tripatha.store.trace.Trace;
  * {@link Put}, {@link Delete} or {@link Increment} per operation and label.
  */
 final class HBaseCellWriter implements CellWriter {
+    private static final int FENCED_FLUSH_CHUNK = 10_000;
+
+    private record StagedBatch(Writer writer, List<Mutation> mutations) {
+    }
+
     private final HBaseStore store;
     private final WriterOptions options;
     private final Map<String, Writer> tables = new HashMap<>();
+    /**
+     * Staged mutations held locally while a transactional {@code TxLeaseFence} is active so
+     * {@link #discard()} drops them cleanly without touching any {@link BufferedMutator}.
+     */
+    private final List<StagedBatch> staged = new ArrayList<>();
 
     HBaseCellWriter(final HBaseStore store, final WriterOptions options) {
         this.store = store;
@@ -114,34 +124,24 @@ final class HBaseCellWriter implements CellWriter {
     }
 
     @Override
+    public void discard() {
+        staged.clear();
+    }
+
+    @Override
     public void flush() {
-        org.tripatha.store.tx.TxLeaseFence.checkBeforeWrite();
         final Trace trace = StoreTrace.current();
         final long t0 = System.nanoTime();
         try {
-            final List<Writer> writers = new ArrayList<>(tables.values());
-            if (writers.size() == 1) {
-                writers.get(0).flushAndCheck();
-            } else if (!writers.isEmpty()) {
-                final List<Future<?>> flushes = new ArrayList<>(writers.size());
-                for (final Writer w : writers) {
-                    flushes.add(HBaseStore.POOL.submit(() -> {
-                        w.flushAndCheck();
-                        return null;
-                    }));
-                }
-                Throwable failure = null;
-                for (final Future<?> f : flushes) {
-                    try {
-                        f.get();
-                    } catch (final ExecutionException e) {
-                        failure = failure == null ? e.getCause() : failure;
-                    }
-                }
-                if (failure != null) {
-                    throw failure instanceof RyaDAOException r ? r : new RyaDAOException(failure);
-                }
+            if (!staged.isEmpty()) {
+                flushStaged();
+                return;
             }
+            org.tripatha.store.tx.TxLeaseFence.checkBeforeWrite();
+            flushMutators();
+        } catch (final org.tripatha.store.tx.TxConflictException e) {
+            discard();
+            throw e;
         } catch (final InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new RyaDAOException(e);
@@ -150,6 +150,48 @@ final class HBaseCellWriter implements CellWriter {
         } finally {
             if (trace != null) {
                 trace.flushed(System.nanoTime() - t0);
+            }
+        }
+    }
+
+    private void flushStaged() throws IOException, InterruptedException {
+        final int total = staged.size();
+        int idx = 0;
+        while (idx < total) {
+            org.tripatha.store.tx.TxLeaseFence.checkBeforeWrite();
+            int count = 0;
+            while (idx < total && count < FENCED_FLUSH_CHUNK) {
+                final StagedBatch sb = staged.get(idx++);
+                sb.writer().mutator.mutate(sb.mutations());
+                count += sb.mutations().size();
+            }
+            flushMutators();
+        }
+        staged.clear();
+    }
+
+    private void flushMutators() throws IOException, InterruptedException {
+        final List<Writer> writers = new ArrayList<>(tables.values());
+        if (writers.size() == 1) {
+            writers.get(0).flushAndCheck();
+        } else if (!writers.isEmpty()) {
+            final List<Future<?>> flushes = new ArrayList<>(writers.size());
+            for (final Writer w : writers) {
+                flushes.add(HBaseStore.POOL.submit(() -> {
+                    w.flushAndCheck();
+                    return null;
+                }));
+            }
+            Throwable failure = null;
+            for (final Future<?> f : flushes) {
+                try {
+                    f.get();
+                } catch (final ExecutionException e) {
+                    failure = failure == null ? e.getCause() : failure;
+                }
+            }
+            if (failure != null) {
+                throw failure instanceof RyaDAOException r ? r : new RyaDAOException(failure);
             }
         }
     }
@@ -233,6 +275,11 @@ final class HBaseCellWriter implements CellWriter {
                     bytes += x.heapSize();
                 }
                 trace.wrote(table, m.updates().size(), deletes, bytes);
+            }
+            org.tripatha.store.tx.TxLeaseFence.checkFast();
+            if (org.tripatha.store.tx.TxLeaseFence.current() != null) {
+                staged.add(new StagedBatch(this, out));
+                return;
             }
             try {
                 mutator.mutate(out);
