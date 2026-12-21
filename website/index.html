@@ -663,14 +663,14 @@ footer a:hover { color: var(--fg); }
           <p class="sub">Staged adds, deletes, and clears stay in memory until <code>commit()</code>. Open transactions see exact read-your-own-writes; malformed Graph Store <code>PUT</code>s return <code>400</code> without wiping the graph.</p>
         </article>
         <article class="race-card">
-          <div><h3>L2 · Crash-Safe Commit Journal</h3><p class="sub"><code>&lt;prefix&gt;txlog</code> WAL · startup + periodic + <code>/admin/tx/recover</code></p></div>
-          <p class="verdict"><em>100%</em> index convergence</p>
-          <p class="sub">Concrete RDF 1.2 batches are durably written as <code>COMMITTED</code> before mutating <code>spo</code>/<code>po</code>/<code>osp</code>/indexes. Crashed commits replay idempotently without double-counting <code>eval</code> stats.</p>
+          <div><h3>L2 · Serialized Commit Journal</h3><p class="sub"><code>&lt;prefix&gt;txlog</code> WAL · pre-takeover + startup + periodic + <code>/admin/tx/recover</code></p></div>
+          <p class="verdict"><em>100%</em> ordered recovery</p>
+          <p class="sub">Concrete RDF 1.2 batches are durably written as <code>COMMITTED</code> before mutating <code>spo</code>/<code>po</code>/<code>osp</code>/indexes. Expired commits recover oldest-first under exclusive locks and advance versions before any new writer can take over a graph.</p>
         </article>
         <article class="race-card">
-          <div><h3>L3 + L4a · OCC &amp; Native Snapshots</h3><p class="sub"><code>graph</code> / <code>subject</code> CAS locks · RocksDB <code>IsolationLevels.SNAPSHOT</code></p></div>
+          <div><h3>L3 + L4a · OCC &amp; RocksDB Snapshots</h3><p class="sub"><code>graph</code> / <code>subject</code> CAS locks · RocksDB <code>IsolationLevels.SNAPSHOT</code></p></div>
           <p class="verdict"><em>409</em> Conflict + auto-retry</p>
-          <p class="sub">Visibility-scoped version checks prevent lost updates across concurrent writers (with stale-lease takeover and automatic retries), while RocksDB pins a native point-in-time <code>Snapshot</code> per transaction.</p>
+          <p class="sub">Visibility-scoped version checks prevent lost updates across concurrent writers (with lock-safe recovery takeover and retries). RocksDB pins a native <code>Snapshot</code> per transaction; Accumulo and HBase keep zero read-path overhead (no multi-table reader MVCC).</p>
         </article>
       </div>
       <p class="score-note" style="margin-top: 18px; max-width: 82ch">Verified end-to-end across <strong>RocksDB</strong>, <strong>Apache Accumulo 2.1</strong> (<code>ConditionalWriter</code>), and <strong>Apache HBase 3.0</strong> (<code>checkAndMutate</code>) in <a href="https://github.com/dgreco/tripatha/blob/main/tripatha.sail/src/test/java/org/tripatha/rdftriplestore/TransactionIT.java"><code>TransactionIT</code></a>, <a href="https://github.com/dgreco/tripatha/blob/main/tripatha.test/src/test/java/org/tripatha/store/StoreCompareAndSetIT.java"><code>StoreCompareAndSetIT</code></a>, and <a href="https://github.com/dgreco/tripatha/blob/main/tripatha.sparql/src/test/java/org/tripatha/sparql/TransactionEndpointIT.java"><code>TransactionEndpointIT</code></a>. Inspect or repair journals via <code>GET /admin/tx/status</code> and <code>POST /admin/tx/recover</code>. See <a href="https://github.com/dgreco/tripatha/blob/main/docs/USER_MANUAL.md#75-transactions-crash-recovery--optimistic-concurrency-tripathatx">User Manual §7.5</a> and <a href="https://github.com/dgreco/tripatha/blob/main/docs/ARCH.md#94-flushing-threads-and-transactions">ARCH.md §9.4</a>.</p>

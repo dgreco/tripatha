@@ -15,8 +15,16 @@
  */
 package org.tripatha.store.tx;
 
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 import org.tripatha.api.domain.RyaIRI;
 import org.tripatha.api.domain.RyaStatement;
@@ -27,17 +35,108 @@ import org.tripatha.api.domain.RyaStatement;
  * exact stored statement (timestamp and visibility included), so replaying a batch after a crash
  * is deterministic and idempotent across {@code spo}, {@code po}, {@code osp}, {@code graphs}, and
  * secondary indexes.
+ *
+ * <p>Journal format v2 also records the {@code lockScopes}, {@code bumpScopes}, and
+ * {@code preCommitVersions} observed under the commit locks so crash recovery acquires the same
+ * locks, advances the same optimistic versions, and refuses to replay superseded transactions.
  */
-public record TxBatch(String txId, String auths, List<Entry> entries) {
+public record TxBatch(
+        String txId,
+        String auths,
+        List<Entry> entries,
+        List<String> lockScopes,
+        List<String> bumpScopes,
+        Map<String, Long> preCommitVersions) {
 
     public TxBatch {
         Objects.requireNonNull(txId, "txId");
         auths = auths == null ? "" : auths;
         entries = List.copyOf(entries);
+        lockScopes = lockScopes == null ? List.of() : List.copyOf(lockScopes);
+        bumpScopes = bumpScopes == null ? List.of() : List.copyOf(bumpScopes);
+        preCommitVersions = preCommitVersions == null || preCommitVersions.isEmpty()
+                ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(preCommitVersions));
+    }
+
+    /** Convenience constructor for batches without explicit coordination scopes (e.g. v1 records or tests). */
+    public TxBatch(final String txId, final String auths, final List<Entry> entries) {
+        this(txId, auths, entries, List.of(), List.of(), Map.of());
+    }
+
+    /** Returns a copy of this batch enriched with the commit's lock scopes, bump scopes, and pre-commit versions. */
+    public TxBatch withCoordination(final Collection<String> locks, final Collection<String> bumps,
+            final Map<String, Long> versions) {
+        return new TxBatch(txId, auths, entries,
+                locks == null ? List.of() : List.copyOf(locks),
+                bumps == null ? List.of() : List.copyOf(bumps),
+                versions == null ? Map.of() : versions);
     }
 
     public boolean isEmpty() {
         return entries.isEmpty();
+    }
+
+    /**
+     * Returns the lock scopes governing this batch: the explicitly recorded {@link #lockScopes()}
+     * when present, or graph/wildcard scopes inferred from {@link #entries()} for legacy v1 or
+     * synthetic journal records.
+     */
+    public Set<String> effectiveLockScopes() {
+        if (!lockScopes.isEmpty()) {
+            return new LinkedHashSet<>(lockScopes);
+        }
+        return inferGraphScopes();
+    }
+
+    /**
+     * Returns the version scopes that must advance when this batch completes: the explicitly
+     * recorded {@link #bumpScopes()} when present, or {@link #effectiveLockScopes()} otherwise.
+     */
+    public Set<String> effectiveBumpScopes() {
+        if (!bumpScopes.isEmpty()) {
+            return new LinkedHashSet<>(bumpScopes);
+        }
+        return effectiveLockScopes();
+    }
+
+    private Set<String> inferGraphScopes() {
+        final LinkedHashSet<String> scopes = new LinkedHashSet<>();
+        final LinkedHashSet<String> visibilities = new LinkedHashSet<>();
+        for (final Entry entry : entries) {
+            if (entry instanceof Add add) {
+                final String vis = visibilityOf(add.statement());
+                visibilities.add(vis);
+                scopes.add(TxLockManager.graphScope(add.statement().getContext(), vis));
+            } else if (entry instanceof Delete del) {
+                final String vis = visibilityOf(del.statement());
+                visibilities.add(vis);
+                scopes.add(TxLockManager.graphScope(del.statement().getContext(), vis));
+            }
+        }
+        if (visibilities.isEmpty()) {
+            visibilities.add("");
+        }
+        for (final Entry entry : entries) {
+            if (entry instanceof Clear clear) {
+                if (clear.graphs().isEmpty()) {
+                    for (final String vis : visibilities) {
+                        scopes.add(TxLockManager.allGraphsScope(vis));
+                    }
+                } else {
+                    for (final RyaIRI graph : clear.graphs()) {
+                        for (final String vis : visibilities) {
+                            scopes.add(TxLockManager.graphScope(graph, vis));
+                        }
+                    }
+                }
+            }
+        }
+        return scopes;
+    }
+
+    private static String visibilityOf(final RyaStatement stmt) {
+        final byte[] cv = stmt.getColumnVisibility();
+        return cv == null || cv.length == 0 ? "" : new String(cv, StandardCharsets.UTF_8);
     }
 
     /** One ordered mutation inside a committed batch. */
@@ -65,7 +164,7 @@ public record TxBatch(String txId, String auths, List<Entry> entries) {
     public record Clear(List<RyaIRI> graphs) implements Entry {
         public Clear {
             // Preserve null elements (default graph) by copying into an unmodifiable ArrayList.
-            graphs = java.util.Collections.unmodifiableList(new java.util.ArrayList<>(graphs));
+            graphs = Collections.unmodifiableList(new ArrayList<>(graphs));
         }
     }
 }

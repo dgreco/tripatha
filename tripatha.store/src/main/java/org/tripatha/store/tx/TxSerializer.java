@@ -22,7 +22,9 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 import org.tripatha.api.domain.RyaIRI;
 import org.tripatha.api.domain.RyaStatement;
@@ -36,9 +38,14 @@ import org.tripatha.api.resolver.RyaTypeResolverException;
  * length-prefixed UTF-8 strings (no 64 KB {@code writeUTF} limit) and delegates object encoding to
  * {@link RyaContext} so RDF 1.2 triple terms, directional language strings, custom datatypes, and
  * escaped control bytes round-trip losslessly.
+ *
+ * <p>Format v2 appends {@code lockScopes}, {@code bumpScopes}, and {@code preCommitVersions} so
+ * crash recovery enforces the exact lock and version invariants of the original commit; v1 records
+ * remain readable for rolling upgrades.
  */
 public final class TxSerializer {
-    private static final byte FORMAT_VERSION = 1;
+    private static final byte FORMAT_VERSION_V1 = 1;
+    private static final byte FORMAT_VERSION_V2 = 2;
     private static final byte TAG_ADD = 1;
     private static final byte TAG_DELETE = 2;
     private static final byte TAG_CLEAR = 3;
@@ -50,7 +57,7 @@ public final class TxSerializer {
         try {
             final ByteArrayOutputStream baos = new ByteArrayOutputStream(256);
             final DataOutputStream out = new DataOutputStream(baos);
-            out.writeByte(FORMAT_VERSION);
+            out.writeByte(FORMAT_VERSION_V2);
             writeString(out, batch.txId());
             writeString(out, batch.auths());
             out.writeInt(batch.entries().size());
@@ -73,6 +80,19 @@ public final class TxSerializer {
                     }
                 }
             }
+            out.writeInt(batch.lockScopes().size());
+            for (final String scope : batch.lockScopes()) {
+                writeString(out, scope);
+            }
+            out.writeInt(batch.bumpScopes().size());
+            for (final String scope : batch.bumpScopes()) {
+                writeString(out, scope);
+            }
+            out.writeInt(batch.preCommitVersions().size());
+            for (final Map.Entry<String, Long> e : batch.preCommitVersions().entrySet()) {
+                writeString(out, e.getKey());
+                out.writeLong(e.getValue());
+            }
             out.flush();
             return baos.toByteArray();
         } catch (final IOException | RyaTypeResolverException e) {
@@ -84,7 +104,7 @@ public final class TxSerializer {
         try {
             final DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes));
             final byte version = in.readByte();
-            if (version != FORMAT_VERSION) {
+            if (version != FORMAT_VERSION_V1 && version != FORMAT_VERSION_V2) {
                 throw new RyaDAOException("Unsupported txlog format version: " + version);
             }
             final String txId = readString(in);
@@ -108,7 +128,25 @@ public final class TxSerializer {
                     default -> throw new RyaDAOException("Unknown txlog entry tag: " + tag);
                 }
             }
-            return new TxBatch(txId, auths, entries);
+            if (version == FORMAT_VERSION_V1) {
+                return new TxBatch(txId, auths, entries);
+            }
+            final int lockCount = in.readInt();
+            final List<String> lockScopes = new ArrayList<>(lockCount);
+            for (int i = 0; i < lockCount; i++) {
+                lockScopes.add(readString(in));
+            }
+            final int bumpCount = in.readInt();
+            final List<String> bumpScopes = new ArrayList<>(bumpCount);
+            for (int i = 0; i < bumpCount; i++) {
+                bumpScopes.add(readString(in));
+            }
+            final int verCount = in.readInt();
+            final Map<String, Long> preCommitVersions = new LinkedHashMap<>(verCount);
+            for (int i = 0; i < verCount; i++) {
+                preCommitVersions.put(readString(in), in.readLong());
+            }
+            return new TxBatch(txId, auths, entries, lockScopes, bumpScopes, preCommitVersions);
         } catch (final IOException | RyaTypeResolverException e) {
             throw new RyaDAOException("Failed to deserialize transaction batch", e);
         }

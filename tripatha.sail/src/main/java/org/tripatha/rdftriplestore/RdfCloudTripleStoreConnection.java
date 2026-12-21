@@ -784,7 +784,8 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
                         versions == null ? Map.of() : versions,
                         plan.bumpScopes(),
                         () -> buffer.resolveConcreteBatch(txId, dao, storeConf),
-                        batch -> dao.applyTxBatch(batch, storeConf, true));
+                        batch -> dao.applyTxBatch(batch, storeConf, true),
+                        dao::replayTxBatch);
                 return;
             } catch (final TxConflictException conflict) {
                 throw new SailConflictException(conflict.getMessage(), conflict);
