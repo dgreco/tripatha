@@ -15,16 +15,19 @@
  */
 package org.tripatha.sparql;
 
+import org.springframework.http.CacheControl;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
- * Lightweight Kubernetes liveness &amp; readiness endpoints ({@code GET /health}, {@code GET /ready}).
+ * Lightweight Kubernetes liveness &amp; readiness endpoints ({@code GET /health}, {@code GET /ready})
+ * and browser UI feature flags ({@code GET /ui/config}).
  *
- * <p>Left open without API-key authentication (like {@code /metrics}) so orchestration probes work
- * reliably when {@code tripatha.sparql.api-key} is enabled, without executing any store scans.
+ * <p>Left open without API-key authentication (like {@code /metrics}) so orchestration probes and
+ * the query page work reliably when {@code tripatha.sparql.api-key} is enabled, without executing
+ * any store scans.
  */
 @RestController
 public class HealthController {
@@ -48,6 +51,19 @@ public class HealthController {
                 + ",\"entity\":" + props.entityIndex()
                 + "}}\n";
         return ResponseEntity.ok().contentType(MediaType.APPLICATION_JSON).body(body);
+    }
+
+    @GetMapping(path = "/ui/config", produces = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<String> uiConfig() {
+        final RyaProperties.Sparql sparql = props.sparql();
+        final String body = "{\"examples\":" + sparql.uiExamples()
+                + ",\"allowTrace\":" + sparql.allowTrace()
+                + ",\"readOnly\":" + sparql.readOnly()
+                + "}\n";
+        return ResponseEntity.ok()
+                .cacheControl(CacheControl.noStore())
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(body);
     }
 
     private static String jsonEscape(final String s) {

@@ -72,7 +72,7 @@ public class CustomDatatypeResolver extends RyaTypeResolverImpl {
         final RyaType rt = newInstance();
         final int length = bytes.length;
         final int indexOfType = Bytes.indexOf(bytes, TYPE_DELIM_BYTE);
-        if (indexOfType < 1) {
+        if (indexOfType < 0 || (length - indexOfType) < 4) {
             throw new RyaTypeResolverException("Not a datatype literal");
         }
         String data = deserializeData(new String(bytes, 0, indexOfType, StandardCharsets.UTF_8));

@@ -99,9 +99,18 @@
                 + "    <urn:ex:pantheon> <urn:ex:builtBy> <urn:ex:agrippa>\n"
                 + "      {| <urn:ex:source> <urn:ex:inscription> ; <urn:ex:certainty> 0.4 |} .\n"
                 + "    <urn:ex:pantheon> <urn:ex:builtBy> <urn:ex:hadrian> {| <urn:ex:certainty> 0.8 |} .\n"
+                + "    # Nested RDF 1.2 triple term (unasserted claim about a claim).\n"
+                + "    <urn:ex:claim2> rdf:reifies <<( <urn:ex:tacitus> <urn:ex:reported> <<( <urn:ex:colosseum> <urn:ex:builtBy> <urn:ex:vespasian> )>> )>> ;\n"
+                + "      <urn:ex:certainty> 0.95 .\n"
                 + "    # A language tag can carry a text direction.\n"
                 + "    <urn:ex:colosseum> rdfs:label \"\u0627\u0644\u0643\u0648\u0644\u0648\u0633\u064a\u0648\u0645\"@ar--rtl, \"\u05e7\u05d5\u05dc\u05d5\u05e1\u05d0\u05d5\u05dd\"@he--rtl, \"Colosseum\"@en--ltr .\n"
                 + "  }\n}\n",
+        },
+        {
+            name: "RDF 1.2: explore full graph (try the Graph tab)",
+            query: "# Switch to the Graph tab, then right-click any node or edge to expand connected nodes.\n"
+                + "SELECT ?s ?p ?o WHERE {\n"
+                + "  GRAPH <" + SAMPLE_GRAPH + "> { ?s ?p ?o }\n}\nLIMIT 100\n",
         },
         {
             name: "RDF 1.2: statements with their annotations",
@@ -210,7 +219,7 @@
 
     // ---- YASGUI ----
 
-    Yasgui.Yasr.defaults.pluginOrder = ["table", "Map", "Chart", "response"];
+    Yasgui.Yasr.defaults.pluginOrder = ["table", "Graph", "Map", "Chart", "response"];
     Yasgui.Yasr.defaults.prefixes = {
         rdf: "http://www.w3.org/1999/02/22-rdf-syntax-ns#",
         rdfs: "http://www.w3.org/2000/01/rdf-schema#",
@@ -321,22 +330,35 @@
     });
     showSelectedTrace();
 
-    // ---- examples ----
+    // ---- examples (opt-in via tripatha.sparql.ui-examples=true) ----
 
+    const examplesField = document.getElementById("tripatha-examples-field");
     const examples = document.getElementById("tripatha-examples");
-    EXAMPLES.forEach((example, i) => {
-        const option = document.createElement("option");
-        option.value = String(i);
-        option.textContent = example.name;
-        examples.appendChild(option);
-    });
-    examples.addEventListener("change", () => {
-        const example = EXAMPLES[Number(examples.value)];
-        examples.value = "";
-        if (example) {
-            yasgui.addTab(true, { name: example.name, yasqe: { value: PREFIXES + example.query } });
-        }
-    });
+    if (examples && examplesField) {
+        examples.addEventListener("change", () => {
+            const example = EXAMPLES[Number(examples.value)];
+            examples.value = "";
+            if (example) {
+                yasgui.addTab(true, { name: example.name, yasqe: { value: PREFIXES + example.query } });
+            }
+        });
+        window.fetch(new URL("ui/config", window.location.href).href, { cache: "no-store" })
+            .then((resp) => (resp.ok ? resp.json() : null))
+            .then((cfg) => {
+                if (cfg && cfg.examples === true) {
+                    EXAMPLES.forEach((example, i) => {
+                        const option = document.createElement("option");
+                        option.value = String(i);
+                        option.textContent = example.name;
+                        examples.appendChild(option);
+                    });
+                    examplesField.hidden = false;
+                }
+            })
+            .catch(() => {
+                // Keep examples hidden if config cannot be fetched.
+            });
+    }
 
     // ---- Load RDF dialog ----
 

@@ -39,6 +39,7 @@ tripatha:
       defaultReadOnly: false
       jwksCacheTtl: "10m"
     auditLog: false
+    uiExamples: false
     corsAllowedOrigins: []
     backupDir: ""
     backupRetain: 7

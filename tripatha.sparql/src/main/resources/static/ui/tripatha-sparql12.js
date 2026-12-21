@@ -498,8 +498,10 @@
     window.RyaSparql12 = {
         scan: scan,
         parseNTriples: parseNTriples,
+        normalise: normalise,
         normaliseResults: normaliseResults,
         termText: termText,
+        direction: direction,
         languageTag: languageTag,
         isModernTurtle: isModernTurtle,
         /** The content type graph results with RDF 1.2 values must be asked in, for the reader above. */
