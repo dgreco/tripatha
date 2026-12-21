@@ -139,13 +139,15 @@ final class HBaseCellWriter implements CellWriter {
             }
             org.tripatha.store.tx.TxLeaseFence.checkBeforeWrite();
             flushMutators();
-        } catch (final org.tripatha.store.tx.TxConflictException e) {
+        } catch (final RuntimeException | Error e) {
             discard();
             throw e;
         } catch (final InterruptedException e) {
+            discard();
             Thread.currentThread().interrupt();
             throw new RyaDAOException(e);
         } catch (final IOException e) {
+            discard();
             throw new RyaDAOException(e);
         } finally {
             if (trace != null) {

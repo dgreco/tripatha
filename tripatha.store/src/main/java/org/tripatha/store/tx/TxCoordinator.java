@@ -129,8 +129,15 @@ public final class TxCoordinator {
         }
 
         final Set<String> overlapScopes = new LinkedHashSet<>(lockScopes);
-        overlapScopes.addAll(expectedVersions.keySet());
         overlapScopes.addAll(bumpScopes);
+        // Exclude observed wildcard all:<vis> scopes unless this transaction actually locks/bumps
+        // all:<vis>: a pending CLEAR ALL already overlaps every graph/subject scope in lockScopes,
+        // whereas including observed all:<vis> here would make unrelated graphs block each other.
+        for (final String observed : expectedVersions.keySet()) {
+            if (!TxLockManager.isWildcardScope(observed)) {
+                overlapScopes.add(observed);
+            }
+        }
 
         for (int attempt = 0; attempt < MAX_RECOVERY_RETRIES; attempt++) {
             TxLockManager.HeldLeases held = null;

@@ -139,10 +139,11 @@ final class AccumuloCellWriter implements CellWriter {
             }
             org.tripatha.store.tx.TxLeaseFence.checkBeforeWrite();
             writer.flush();
-        } catch (final org.tripatha.store.tx.TxConflictException e) {
+        } catch (final RuntimeException | Error e) {
             discard();
             throw e;
         } catch (final MutationsRejectedException e) {
+            discard();
             throw new RyaDAOException(e);
         } finally {
             if (trace != null) {
