@@ -47,4 +47,13 @@ public interface TableLayoutStrategy {
         return getText() + "count";
     }
 
+    /** The transaction commit journal and optimistic lock table. */
+    public default String getTxLog() {
+        final String spo = getSpo();
+        if (spo != null && spo.endsWith("spo")) {
+            return spo.substring(0, spo.length() - 3) + "txlog";
+        }
+        return (spo == null ? "" : spo + "_") + "txlog";
+    }
+
 }

@@ -15,6 +15,15 @@ tripatha:
   entityIndex: true
   textIndex: false
   geoIndex: false
+  tx:
+    enabled: false
+    journal: true
+    locking: "graph"
+    maxBuffer: 100000
+    lockLease: "30s"
+    maxSubjectLocks: 1000
+    conflictRetries: 3
+    recoveryInterval: "60s"
   sparql:
     authorizations: ""
     allowRequestVisibility: false

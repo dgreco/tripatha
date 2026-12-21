@@ -1,0 +1,459 @@
+/*
+ * Copyright 2026 David Greco
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.tripatha.rdftriplestore;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Iterator;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Objects;
+import java.util.Set;
+import java.util.function.Predicate;
+
+import org.eclipse.rdf4j.common.iteration.CloseableIteration;
+import org.eclipse.rdf4j.common.iteration.LookAheadIteration;
+import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Resource;
+import org.eclipse.rdf4j.model.Statement;
+import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
+import org.eclipse.rdf4j.sail.SailException;
+import org.tripatha.api.domain.RyaIRI;
+import org.tripatha.api.domain.RyaStatement;
+import org.tripatha.api.resolver.RdfToRyaConversions;
+import org.tripatha.api.resolver.RyaToRdfConversions;
+import org.tripatha.store.RyaStoreDAO;
+import org.tripatha.store.StoreRdfConfiguration;
+import org.tripatha.store.tx.TxBatch;
+import org.tripatha.store.tx.TxLockManager;
+import org.tripatha.store.tx.TxLockMode;
+
+/**
+ * Connection-scoped in-memory write buffer for Sail transactions (Level 1): provides real
+ * {@code rollback()}, read-your-own-writes over {@link TripleSource}, and deterministic resolution
+ * into a concrete {@link TxBatch} for Level 2 journaling and Level 3 optimistic locking.
+ */
+final class TransactionBuffer {
+    private static final ValueFactory VF = SimpleValueFactory.getInstance();
+
+    sealed interface StagedOp permits StagedAdd, StagedDelete, StagedClear {
+    }
+
+    record StagedAdd(Statement rdfStatement, RyaStatement ryaStatement) implements StagedOp {
+    }
+
+    /** {@code contexts} is empty for "any graph", or contains normalized contexts ({@code null} = default graph). */
+    record StagedDelete(Resource subject, IRI predicate, Value object, Resource[] contexts) implements StagedOp {
+    }
+
+    /** {@code contexts} is empty for "all graphs", or contains normalized contexts ({@code null} = default graph). */
+    record StagedClear(Resource[] contexts) implements StagedOp {
+    }
+
+    private final int maxOperations;
+    private final List<StagedOp> ops = new ArrayList<>();
+    /** Net statements added in this transaction that have not been cancelled by a later delete/clear. */
+    private final LinkedHashSet<Statement> survivingAdds = new LinkedHashSet<>();
+    /** Matchers for staged deletes/clears that hide matching statements from the underlying store. */
+    private final List<Predicate<Statement>> baseRemovals = new ArrayList<>();
+
+    TransactionBuffer(final int maxOperations) {
+        this.maxOperations = maxOperations;
+    }
+
+    boolean isEmpty() {
+        return ops.isEmpty();
+    }
+
+    int size() {
+        return ops.size();
+    }
+
+    void clear() {
+        ops.clear();
+        survivingAdds.clear();
+        baseRemovals.clear();
+    }
+
+    private void checkCapacity() {
+        if (ops.size() >= maxOperations) {
+            throw new SailException("Transaction buffer exceeded tx.maxbuffer (" + maxOperations
+                    + " operations); commit in smaller batches or use the bulk loader with tx.enabled=false");
+        }
+    }
+
+    void stageAdd(final RyaStatement ryaStmt) {
+        checkCapacity();
+        final Statement rdfStmt = toRdfStatement(ryaStmt);
+        ops.add(new StagedAdd(rdfStmt, ryaStmt));
+        survivingAdds.add(rdfStmt);
+    }
+
+    void stageDelete(final Resource subject, final IRI predicate, final Value object, final Resource[] contexts) {
+        checkCapacity();
+        final Resource[] copy = contexts == null ? new Resource[0] : Arrays.copyOf(contexts, contexts.length);
+        final Resource normalizedSubj = subject == null ? null : normalizeResource(subject);
+        final Value normalizedObj = object == null ? null : normalizeValue(object);
+        final Resource[] normalizedCtx = normalizeContexts(copy);
+        ops.add(new StagedDelete(normalizedSubj, predicate, normalizedObj, normalizedCtx));
+        final Predicate<Statement> matcher = st -> matches(st, normalizedSubj, predicate, normalizedObj, normalizedCtx);
+        survivingAdds.removeIf(matcher);
+        baseRemovals.add(matcher);
+    }
+
+    void stageClear(final Resource[] contexts) {
+        checkCapacity();
+        final Resource[] copy = contexts == null ? new Resource[0] : Arrays.copyOf(contexts, contexts.length);
+        final Resource[] normalizedCtx = normalizeContexts(copy);
+        ops.add(new StagedClear(normalizedCtx));
+        final Predicate<Statement> matcher = st -> matchesContext(st.getContext(), normalizedCtx);
+        survivingAdds.removeIf(matcher);
+        baseRemovals.add(matcher);
+    }
+
+    /** Wraps an underlying statement iteration with read-your-own-writes from this buffer. */
+    CloseableIteration<? extends Statement> overlay(final CloseableIteration<? extends Statement> base,
+            final Resource subject, final IRI predicate, final Value object, final Resource... contexts) {
+        final Resource normSubj = subject == null ? null : normalizeResource(subject);
+        final Value normObj = object == null ? null : normalizeValue(object);
+        final Resource[] normCtx = contexts == null ? new Resource[0] : normalizeContexts(contexts);
+        final LinkedHashSet<Statement> pendingAdds = new LinkedHashSet<>();
+        for (final Statement st : survivingAdds) {
+            if (matches(st, normSubj, predicate, normObj, normCtx)) {
+                pendingAdds.add(st);
+            }
+        }
+        return new LookAheadIteration<>() {
+            private Iterator<Statement> addsIter;
+
+            @Override
+            protected Statement getNextElement() {
+                while (addsIter == null && base.hasNext()) {
+                    final Statement st = base.next();
+                    if (isRemovedFromBase(st)) {
+                        continue;
+                    }
+                    pendingAdds.remove(st);
+                    return st;
+                }
+                if (addsIter == null) {
+                    addsIter = pendingAdds.iterator();
+                }
+                return addsIter.hasNext() ? addsIter.next() : null;
+            }
+
+            @Override
+            protected void handleClose() {
+                base.close();
+            }
+        };
+    }
+
+    /** Applies buffered clears and adds to the store's existing named-graph list. */
+    Set<Resource> overlayContextIDs(final Iterable<Resource> baseGraphs) {
+        final LinkedHashSet<Resource> out = new LinkedHashSet<>();
+        for (final Resource g : baseGraphs) {
+            if (!isGraphCleared(g)) {
+                out.add(g);
+            }
+        }
+        for (final Statement st : survivingAdds) {
+            if (st.getContext() != null) {
+                out.add(st.getContext());
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Collects the Level 3 lock scopes required for all staged operations, and the scopes whose
+     * optimistic versions should be bumped upon commit.
+     */
+    record LockPlan(Set<String> lockScopes, Set<String> bumpScopes) {
+    }
+
+    LockPlan planLocks(final TxLockMode mode, final String visibility, final int maxSubjectLocks) {
+        if (mode == TxLockMode.NONE) {
+            return new LockPlan(Set.of(), Set.of());
+        }
+        final LinkedHashSet<String> locks = new LinkedHashSet<>();
+        final LinkedHashSet<String> bumps = new LinkedHashSet<>();
+        final String allScope = TxLockManager.allGraphsScope(visibility);
+        int subjectCount = 0;
+        for (final StagedOp op : ops) {
+            switch (op) {
+                case StagedAdd add -> {
+                    if (mode == TxLockMode.GRAPH) {
+                        final String g = TxLockManager.graphScope(add.ryaStatement().getContext(), visibility);
+                        locks.add(g);
+                        bumps.add(g);
+                    } else {
+                        final String s = TxLockManager.subjectScope(add.ryaStatement().getSubject(), visibility);
+                        if (locks.add(s) && ++subjectCount > maxSubjectLocks) {
+                            throw new SailException("Transaction touched more than tx.maxsubjectlocks ("
+                                    + maxSubjectLocks + ") subjects in subject locking mode");
+                        }
+                        bumps.add(s);
+                    }
+                }
+                case StagedDelete del -> {
+                    if (mode == TxLockMode.SUBJECT && del.subject() != null) {
+                        final String s = TxLockManager.subjectScope(
+                                RdfToRyaConversions.convertResource(del.subject()), visibility);
+                        if (locks.add(s) && ++subjectCount > maxSubjectLocks) {
+                            throw new SailException("Transaction touched more than tx.maxsubjectlocks ("
+                                    + maxSubjectLocks + ") subjects in subject locking mode");
+                        }
+                        bumps.add(s);
+                    } else if (del.contexts().length == 0) {
+                        locks.add(allScope);
+                        bumps.add(allScope);
+                    } else {
+                        for (final Resource ctx : del.contexts()) {
+                            final String g = TxLockManager.graphScope(
+                                    ctx == null ? null : RdfToRyaConversions.convertResource(ctx), visibility);
+                            locks.add(g);
+                            bumps.add(g);
+                        }
+                    }
+                }
+                case StagedClear clear -> {
+                    if (clear.contexts().length == 0) {
+                        locks.add(allScope);
+                        bumps.add(allScope);
+                    } else {
+                        for (final Resource ctx : clear.contexts()) {
+                            final String g = TxLockManager.graphScope(
+                                    ctx == null ? null : RdfToRyaConversions.convertResource(ctx), visibility);
+                            locks.add(g);
+                            bumps.add(g);
+                        }
+                    }
+                }
+            }
+        }
+        return new LockPlan(locks, bumps);
+    }
+
+    /**
+     * Resolves staged operations into a concrete {@link TxBatch} while commit locks are held:
+     * pattern deletes are evaluated against the current store to capture exact cell timestamps,
+     * cancelled intra-transaction adds are omitted, and surviving adds receive deterministic
+     * timestamps strictly greater than any deleted statement in the same transaction.
+     */
+    TxBatch resolveConcreteBatch(final String txId, final RyaStoreDAO dao, final StoreRdfConfiguration conf) {
+        final List<TxBatch.Entry> entries = new ArrayList<>(ops.size());
+        long maxDeletedTs = 0L;
+        final List<Integer> addEntryIndices = new ArrayList<>();
+        for (int i = 0; i < ops.size(); i++) {
+            final StagedOp op = ops.get(i);
+            switch (op) {
+                case StagedAdd add -> {
+                    if (isCancelledAfter(add.rdfStatement(), i)) {
+                        continue;
+                    }
+                    addEntryIndices.add(entries.size());
+                    entries.add(new TxBatch.Add(add.ryaStatement()));
+                }
+                case StagedDelete del -> {
+                    final List<RyaStatement> matches = resolveDeletes(dao, conf, del);
+                    for (final RyaStatement match : matches) {
+                        if (match.getTimestamp() != null && match.getTimestamp() > maxDeletedTs) {
+                            maxDeletedTs = match.getTimestamp();
+                        }
+                        entries.add(new TxBatch.Delete(match));
+                    }
+                }
+                case StagedClear clear -> {
+                    final List<RyaIRI> graphs = new ArrayList<>(clear.contexts().length);
+                    for (final Resource ctx : clear.contexts()) {
+                        graphs.add(ctx == null ? null : RdfToRyaConversions.convertResource(ctx));
+                    }
+                    entries.add(new TxBatch.Clear(graphs));
+                }
+            }
+        }
+        final long commitTs = Math.max(System.currentTimeMillis(), maxDeletedTs + 1L);
+        for (final int idx : addEntryIndices) {
+            final TxBatch.Add add = (TxBatch.Add) entries.get(idx);
+            add.statement().setTimestamp(commitTs);
+        }
+        final String[] authsArr = conf.getAuths();
+        final String auths = authsArr == null ? "" : String.join(",", authsArr);
+        return new TxBatch(txId, auths, entries);
+    }
+
+    private boolean isCancelledAfter(final Statement stmt, final int addIndex) {
+        for (int j = addIndex + 1; j < ops.size(); j++) {
+            final StagedOp later = ops.get(j);
+            if (later instanceof StagedDelete del
+                    && matches(stmt, del.subject(), del.predicate(), del.object(), del.contexts())) {
+                return true;
+            }
+            if (later instanceof StagedClear clear && matchesContext(stmt.getContext(), clear.contexts())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static List<RyaStatement> resolveDeletes(final RyaStoreDAO dao, final StoreRdfConfiguration conf,
+            final StagedDelete del) {
+        final List<RyaStatement> out = new ArrayList<>();
+        if (del.contexts().length == 0) {
+            collectMatches(dao, conf, pattern(del.subject(), del.predicate(), del.object(), null), st -> true, out);
+            return out;
+        }
+        for (final Resource ctx : del.contexts()) {
+            if (ctx == null) {
+                collectMatches(dao, conf, pattern(del.subject(), del.predicate(), del.object(), null),
+                        st -> st.getContext() == null, out);
+            } else {
+                collectMatches(dao, conf, pattern(del.subject(), del.predicate(), del.object(), ctx),
+                        st -> true, out);
+            }
+        }
+        return out;
+    }
+
+    private static void collectMatches(final RyaStoreDAO dao, final StoreRdfConfiguration conf,
+            final RyaStatement pattern, final Predicate<RyaStatement> filter, final List<RyaStatement> out) {
+        try (CloseableIteration<RyaStatement> found = dao.getQueryEngine().query(pattern, conf)) {
+            while (found.hasNext()) {
+                final RyaStatement st = found.next();
+                if (filter.test(st)) {
+                    out.add(st);
+                }
+            }
+        }
+    }
+
+    private static RyaStatement pattern(final Resource s, final IRI p, final Value o, final Resource c) {
+        return new RyaStatement(
+                s == null ? null : RdfToRyaConversions.convertResource(s),
+                p == null ? null : RdfToRyaConversions.convertIRI(p),
+                o == null ? null : RdfToRyaConversions.convertValue(o),
+                c == null ? null : RdfToRyaConversions.convertResource(c));
+    }
+
+    private boolean isRemovedFromBase(final Statement st) {
+        for (final Predicate<Statement> p : baseRemovals) {
+            if (p.test(st)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isGraphCleared(final Resource graph) {
+        for (final StagedOp op : ops) {
+            if (op instanceof StagedClear clear && matchesContext(graph, clear.contexts())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Statement toRdfStatement(final RyaStatement rs) {
+        final Resource s = RyaToRdfConversions.convertResource(rs.getSubject());
+        final IRI p = RyaToRdfConversions.convertIRI(rs.getPredicate());
+        final Value o = RyaToRdfConversions.convertValue(rs.getObject());
+        final Resource c = rs.getContext() == null ? null : RyaToRdfConversions.convertResource(rs.getContext());
+        return c == null ? VF.createStatement(s, p, o) : VF.createStatement(s, p, o, c);
+    }
+
+    private static Resource normalizeResource(final Resource r) {
+        return RyaToRdfConversions.convertResource(RdfToRyaConversions.convertResource(r));
+    }
+
+    private static Value normalizeValue(final Value v) {
+        return RyaToRdfConversions.convertValue(RdfToRyaConversions.convertValue(v));
+    }
+
+    private static Resource[] normalizeContexts(final Resource[] contexts) {
+        if (contexts == null || contexts.length == 0) {
+            return new Resource[0];
+        }
+        final Resource[] out = new Resource[contexts.length];
+        for (int i = 0; i < contexts.length; i++) {
+            final Resource c = contexts[i];
+            if (c == null || org.eclipse.rdf4j.model.vocabulary.RDF4J.NIL.equals(c)
+                    || org.eclipse.rdf4j.model.vocabulary.SESAME.NIL.equals(c)) {
+                out[i] = null;
+            } else {
+                out[i] = normalizeResource(c);
+            }
+        }
+        return out;
+    }
+
+    private static boolean matches(final Statement st, final Resource s, final IRI p, final Value o,
+            final Resource[] contexts) {
+        if (s != null && !Objects.equals(st.getSubject(), s)) {
+            return false;
+        }
+        if (p != null && !Objects.equals(st.getPredicate(), p)) {
+            return false;
+        }
+        if (o != null && !Objects.equals(st.getObject(), o)) {
+            return false;
+        }
+        return matchesContext(st.getContext(), contexts);
+    }
+
+    private static boolean matchesContext(final Resource stmtCtx, final Resource[] contexts) {
+        if (contexts == null || contexts.length == 0) {
+            return true;
+        }
+        for (final Resource c : contexts) {
+            if (Objects.equals(stmtCtx, c)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * {@link TripleSource} overlay used only while a transaction has staged writes: merges
+     * uncommitted adds and filters uncommitted deletes/clears so SPARQL queries and
+     * {@code DELETE/INSERT WHERE} inside an open transaction see exact read-your-own-writes.
+     * Deliberately does not extend {@code StoreTripleSource} so storage-bypass optimizations fall
+     * back cleanly to {@link #getStatements}.
+     */
+    static final class BufferedTripleSource implements TripleSource {
+        private final TripleSource delegate;
+        private final TransactionBuffer buffer;
+
+        BufferedTripleSource(final TripleSource delegate, final TransactionBuffer buffer) {
+            this.delegate = delegate;
+            this.buffer = buffer;
+        }
+
+        @Override
+        public CloseableIteration<? extends Statement> getStatements(final Resource subj, final IRI pred,
+                final Value obj, final Resource... contexts) {
+            return buffer.overlay(delegate.getStatements(subj, pred, obj, contexts), subj, pred, obj, contexts);
+        }
+
+        @Override
+        public ValueFactory getValueFactory() {
+            return delegate.getValueFactory();
+        }
+    }
+}

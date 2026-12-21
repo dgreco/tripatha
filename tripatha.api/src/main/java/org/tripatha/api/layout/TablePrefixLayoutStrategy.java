@@ -84,6 +84,11 @@ public class TablePrefixLayoutStrategy implements TableLayoutStrategy{
         return tablePrefix + RdfCloudTripleStoreConstants.TBL_ENTITY_SUFFIX;
     }
 
+    @Override
+    public String getTxLog() {
+        return tablePrefix + RdfCloudTripleStoreConstants.TBL_TXLOG_SUFFIX;
+    }
+
     public String getTablePrefix() {
         return tablePrefix;
     }

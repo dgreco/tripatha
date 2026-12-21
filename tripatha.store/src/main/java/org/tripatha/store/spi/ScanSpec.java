@@ -41,6 +41,7 @@ public final class ScanSpec {
     private final Integer batchSize;
     private final int threads;
     private final List<ServerIterator> iterators;
+    private final StoreSnapshot snapshot;
 
     private ScanSpec(final Builder b) {
         this.auths = b.auths;
@@ -54,6 +55,7 @@ public final class ScanSpec {
         this.batchSize = b.batchSize;
         this.threads = b.threads;
         this.iterators = List.copyOf(b.iterators);
+        this.snapshot = b.snapshot;
     }
 
     /** A spec with these labels and nothing else. */
@@ -137,6 +139,11 @@ public final class ScanSpec {
         return iterators;
     }
 
+    /** Optional point-in-time read snapshot (Level 4a Snapshot Isolation), or {@code null} for latest committed view. */
+    public StoreSnapshot snapshot() {
+        return snapshot;
+    }
+
     public Builder toBuilder() {
         final Builder b = new Builder(auths);
         b.families.addAll(families);
@@ -149,6 +156,7 @@ public final class ScanSpec {
         b.batchSize = batchSize;
         b.threads = threads;
         b.iterators.addAll(iterators);
+        b.snapshot = snapshot;
         return b;
     }
 
@@ -165,6 +173,7 @@ public final class ScanSpec {
         private Integer batchSize;
         private int threads = 4;
         private final List<ServerIterator> iterators = new ArrayList<>();
+        private StoreSnapshot snapshot;
 
         private Builder(final Auths auths) {
             this.auths = auths == null ? Auths.NONE : auths;
@@ -213,6 +222,11 @@ public final class ScanSpec {
 
         public Builder iterator(final ServerIterator it) {
             iterators.add(it);
+            return this;
+        }
+
+        public Builder snapshot(final StoreSnapshot snapshot) {
+            this.snapshot = snapshot;
             return this;
         }
 
