@@ -28,12 +28,13 @@ import org.apache.spark.sql.types.StructType;
 import org.apache.spark.sql.util.CaseInsensitiveStringMap;
 
 /**
- * Spark DataSource V2 read-only provider for Tripatha RDF stores (ARCH.md §20.8, O12).
+ * Spark DataSource V2 read/write provider for Tripatha RDF stores (ARCH.md §20.8, O12).
  *
  * <p>Reads directly from HBase, Accumulo, or RocksDB {@code spo}/{@code po}/{@code osp} tables
  * with region/tablet split-aligned partitions, predicate pushdown ({@code subject},
  * {@code predicate}, {@code object}+{@code datatype}, {@code graph}), column projection pruning,
- * and native cell-level visibility {@code auths} enforcement:
+ * and native cell-level visibility {@code auths} enforcement, and writes (or deletes) RDF 1.1/1.2
+ * quads + visibility labels directly back via {@code df.write().format("tripatha").mode("append").save()}:
  *
  * <pre>{@code
  * Dataset<Row> df = spark.read().format("tripatha")
