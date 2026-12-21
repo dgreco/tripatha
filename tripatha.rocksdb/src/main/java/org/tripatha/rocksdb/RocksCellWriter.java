@@ -48,6 +48,7 @@ final class RocksCellWriter implements CellWriter {
     private final WriteBatch batch = new WriteBatch();
     private final Map<String, TableWriter> tables = new HashMap<>();
     private long approxBytes;
+    private boolean hasBufferedPuts;
     private byte[] lastValidVisibility = new byte[0];
     private boolean closed;
 
@@ -85,6 +86,7 @@ final class RocksCellWriter implements CellWriter {
             database.db().write(options, batch);
             batch.clear();
             approxBytes = 0;
+            hasBufferedPuts = false;
         } catch (final RocksDBException e) {
             throw new RyaDAOException(e);
         }
@@ -161,6 +163,7 @@ final class RocksCellWriter implements CellWriter {
                             final byte[] val = RocksCodec.value(timestamp, u.value());
                             batch.put(cf, key, val);
                             approxBytes += key.length + val.length + 16L;
+                            hasBufferedPuts = true;
                         }
                         case DELETE -> {
                             if (counters || u.timestamp() == RowMutation.SERVER_TIME || atOrBefore(cf, key, u.timestamp())) {
@@ -192,11 +195,14 @@ final class RocksCellWriter implements CellWriter {
 
         /**
          * Whether the stored cell is at or before a timestamp, which is what a timestamped delete
-         * removes. The buffered writes are stored first, so the cell read is the latest one.
+         * removes. Only flushes first when earlier buffered puts exist in this batch (deletes
+         * alone across spo/po/osp/indexes stay inside one atomic {@link WriteBatch}).
          */
         private boolean atOrBefore(final org.rocksdb.ColumnFamilyHandle cf, final byte[] key, final long timestamp)
                 throws RocksDBException {
-            RocksCellWriter.this.write();
+            if (hasBufferedPuts) {
+                RocksCellWriter.this.write();
+            }
             final byte[] stored = database.db().get(cf, key);
             return stored != null && RocksCodec.timestamp(stored) <= timestamp;
         }

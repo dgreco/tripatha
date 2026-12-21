@@ -780,23 +780,30 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
     }
 
     /**
-     * Replays any surviving {@code COMMITTED} journal records in {@code <prefix>txlog}.
+     * Replays a committed {@link TxBatch} idempotently during crash recovery (without re-counting
+     * {@code eval} counters), restoring the transaction's recorded {@code auths}.
+     */
+    public void replayTxBatch(final TxBatch batch) {
+        final StoreRdfConfiguration replayConf = (StoreRdfConfiguration) conf.clone();
+        if (!batch.auths().isEmpty()) {
+            replayConf.setAuths(batch.auths().split(","));
+        }
+        applyTxBatch(batch, replayConf, false);
+    }
+
+    /**
+     * Replays any surviving {@code COMMITTED} journal records in {@code <prefix>txlog} oldest-first
+     * under exclusive recovery locks, advancing optimistic version counters before releasing locks.
      *
      * @param onlyExpired {@code true} to recover only entries past their lease expiry (safe while
      *        other writers may be running); {@code false} to recover all pending entries
      * @return number of recovered transactions
      */
-    public synchronized int recoverTransactions(final boolean onlyExpired) {
+    public int recoverTransactions(final boolean onlyExpired) {
         if (!isInitialized.get() || tables == null || !store.tables().exists(tables.getTxLog())) {
             return 0;
         }
-        return txCoordinator().journal().recover(batch -> {
-            final StoreRdfConfiguration replayConf = (StoreRdfConfiguration) conf.clone();
-            if (!batch.auths().isEmpty()) {
-                replayConf.setAuths(batch.auths().split(","));
-            }
-            applyTxBatch(batch, replayConf, false);
-        }, onlyExpired);
+        return txCoordinator().recover(this::replayTxBatch, onlyExpired, conf.getTxLockLeaseMs());
     }
 
     /** Lists surviving {@code COMMITTED} journal entries in {@code <prefix>txlog}. */
