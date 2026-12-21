@@ -400,7 +400,7 @@ Instead of the connection arguments, `--tripatha.accumulo.client-properties` can
 | Setting | Default | Meaning |
 |---|---|---|
 | `tripatha.backend` | `accumulo` | The store: `accumulo`, `hbase` or `rocksdb` |
-| `tripatha.accumulo.scan-consistency` | `immediate` | Accumulo read scan consistency: `immediate` (tablet servers, read-your-writes) or `eventual` (Accumulo 2.1 ScanServers for stateless horizontal read scaling; deletes always stay `immediate`) |
+| `tripatha.accumulo.scan-consistency` | `immediate` | Accumulo read scan consistency: `immediate` (tablet servers, read-your-writes) or `eventual` (Accumulo 2.1 ScanServers for stateless horizontal read scaling; deletes always stay `immediate`; cannot be combined with `tripatha.tx.enabled=true`) |
 | `tripatha.rocksdb.path` | | With `rocksdb`: the directory of the store, created if missing |
 | `tripatha.hbase.site` | `[]` | `hbase-site.xml` files (and `core-site.xml` for Kerberos) |
 | `tripatha.hbase.conf[KEY]` | | Any HBase client setting, for example `tripatha.hbase.conf[hbase.zookeeper.quorum]=zk1,zk2` |
