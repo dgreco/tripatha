@@ -58,7 +58,7 @@ printf '<http://example.org/bob> <http://www.w3.org/1999/02/22-rdf-syntax-ns#typ
   curl -sf "${AUTH_ARGS[@]}" -X POST "$BASE/sparql/data" \
     -H 'Content-Type: application/n-triples' --data-binary @-
 
-echo "== 5. W3C Graph Store Protocol (PUT + GET) =="
+echo "== 5. W3C Graph Store Protocol (PUT + GET; atomic when --tripatha.tx.enabled=true) =="
 curl -sf "${AUTH_ARGS[@]}" -X PUT "$BASE/sparql/graph-store?graph=urn:demo:g1" \
   -H 'Content-Type: text/turtle' \
   --data-binary '@prefix ex: <http://example.org/> . ex:g1node ex:tag "hello" .'
@@ -82,3 +82,7 @@ curl -sf "${AUTH_ARGS[@]}" -X POST "$BASE/sparql/explain" \
 
 echo "== 8. On-Demand Table Compaction (admin key required if multi-tenant) =="
 curl -sf "${AUTH_ARGS[@]}" -X POST "$BASE/admin/compact?wait=true" || echo "(skipped: requires allow-admin)"
+
+echo "== 9. Transaction Journal Status & Crash Recovery (v1.2+) =="
+curl -sf "${AUTH_ARGS[@]}" "$BASE/admin/tx/status" || echo "(skipped: requires allow-admin)"
+curl -sf "${AUTH_ARGS[@]}" -X POST "$BASE/admin/tx/recover?expiredOnly=true" || echo "(skipped: requires allow-admin)"

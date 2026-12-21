@@ -88,8 +88,18 @@ public final class TxLockManager {
 
     /** Reads the current optimistic version for {@code scopeKey} ({@code 0} when never bumped). */
     public long readVersion(final String scopeKey) {
+        return readVersion(scopeKey, null);
+    }
+
+    /**
+     * Reads the optimistic version for {@code scopeKey} as of {@code snapshot} (or the latest
+     * committed value when {@code snapshot == null}), ensuring snapshot-isolated transactions
+     * observe versions from their snapshot start point for First-Committer-Wins conflict detection.
+     */
+    public long readVersion(final String scopeKey, final org.tripatha.store.spi.StoreSnapshot snapshot) {
         final byte[] row = verRow(scopeKey);
-        final byte[] val = readCell(row, VER_SCAN);
+        final ScanSpec spec = snapshot == null ? VER_SCAN : VER_SCAN.toBuilder().snapshot(snapshot).build();
+        final byte[] val = readCell(row, spec);
         return val == null || val.length != Long.BYTES ? 0L : ByteBuffer.wrap(val).getLong();
     }
 

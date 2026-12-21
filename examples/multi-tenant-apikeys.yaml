@@ -18,6 +18,17 @@ tripatha:
   entity-index: true
   text-index: true
   geo-index: true
+  # Transactional ACIDity (v1.2+): buffered rollback, crash-safe <prefix>txlog journal,
+  # visibility-scoped graph OCC locks (ACME and GLOBEX never conflict on the same graph),
+  # automatic retries before HTTP 409 Conflict, and native RocksDB Snapshot Isolation.
+  tx:
+    enabled: true
+    journal: true
+    locking: graph
+    max-buffer: 100000
+    lock-lease: 30s
+    conflict-retries: 3
+    recovery-interval: 60s
   sparql:
     # Ceiling of all visibility labels the endpoint may read. Every tenant's
     # authorizations list MUST be a subset of this list (validated at startup).
