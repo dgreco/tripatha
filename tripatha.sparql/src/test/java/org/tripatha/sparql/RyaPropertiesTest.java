@@ -101,6 +101,35 @@ class RyaPropertiesTest {
     }
 
     @Test
+    void transactionPropertiesBindAndConflictMapsToHttp409() {
+        final RyaProperties defaults = bind(Map.of("tripatha.backend", "rocksdb", "tripatha.rocksdb.path", "example"));
+        assertFalse(defaults.tx().enabled());
+        assertTrue(defaults.tx().journal());
+        assertEquals("graph", defaults.tx().locking());
+        assertEquals(100_000, defaults.tx().maxBuffer());
+        assertEquals(Duration.ofSeconds(30), defaults.tx().lockLease());
+        assertEquals(1_000, defaults.tx().maxSubjectLocks());
+
+        final RyaProperties enabled = bind(Map.of(
+                "tripatha.backend", "rocksdb",
+                "tripatha.rocksdb.path", "example",
+                "tripatha.tx.enabled", "true",
+                "tripatha.tx.journal", "true",
+                "tripatha.tx.locking", "subject",
+                "tripatha.tx.max-buffer", "5000",
+                "tripatha.tx.lock-lease", "10s",
+                "tripatha.tx.max-subject-locks", "250"));
+        assertTrue(enabled.tx().enabled());
+        assertEquals("subject", enabled.tx().locking());
+        assertEquals(5_000, enabled.tx().maxBuffer());
+        assertEquals(Duration.ofSeconds(10), enabled.tx().lockLease());
+        assertEquals(250, enabled.tx().maxSubjectLocks());
+
+        assertEquals(409, SparqlFailure.classify(new org.eclipse.rdf4j.sail.SailConflictException("graph changed")).status().value());
+        assertEquals(409, SparqlFailure.classify(new org.tripatha.store.tx.TxConflictException("locked")).status().value());
+    }
+
+    @Test
     void onlyTheSelectedBackendRequiresItsOwnSettings() {
         for (final String backend : new String[] {"other", "rocksdb", "accumulo"}) {
             assertThrows(BindException.class, () -> bind(Map.of("tripatha.backend", backend)));

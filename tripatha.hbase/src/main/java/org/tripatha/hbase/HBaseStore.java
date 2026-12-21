@@ -501,6 +501,28 @@ public final class HBaseStore implements Store {
     }
 
     @Override
+    public boolean compareAndSet(final String table, final byte[] row, final byte[] family, final byte[] qualifier,
+            final byte[] expectedValue, final byte[] newValue) {
+        final byte[] hRow = HBaseCodec.row(row);
+        final byte[] hQual = HBaseCodec.qualifier(family, qualifier, new byte[0]);
+        final org.apache.hadoop.hbase.client.CheckAndMutate.Builder builder =
+                org.apache.hadoop.hbase.client.CheckAndMutate.newBuilder(hRow);
+        if (expectedValue == null) {
+            builder.ifNotExists(HBaseCodec.FAMILY, hQual);
+        } else {
+            builder.ifEquals(HBaseCodec.FAMILY, hQual, expectedValue);
+        }
+        final org.apache.hadoop.hbase.client.CheckAndMutate cas = newValue != null
+                ? builder.build(new org.apache.hadoop.hbase.client.Put(hRow).addColumn(HBaseCodec.FAMILY, hQual, newValue))
+                : builder.build(new Delete(hRow).addColumns(HBaseCodec.FAMILY, hQual));
+        try (Table t = connection.getTable(name(table))) {
+            return t.checkAndMutate(cas).isSuccess();
+        } catch (final IOException e) {
+            throw new RyaDAOException(e);
+        }
+    }
+
+    @Override
     public long counterValue(final byte[] value) {
         if (value.length != Bytes.SIZEOF_LONG) {
             throw new RyaDAOException("Not an HBase counter value: " + value.length + " bytes");

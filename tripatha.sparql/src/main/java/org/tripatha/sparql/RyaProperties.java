@@ -104,6 +104,7 @@ public record RyaProperties(
         Integer entityIndexShards,
         @DefaultValue("true") boolean entityIndexServers,
         @DefaultValue("false") boolean rebuildIndexes,
+        @DefaultValue Tx tx,
         @DefaultValue Sparql sparql) {
 
     public RyaProperties {
@@ -367,6 +368,33 @@ public record RyaProperties(
         static Jwt disabled() {
             return new Jwt(false, "", "", "", "sub", "tripatha_auths", "tripatha_visibility", "roles",
                     List.of(), List.of("tripatha-admin"), List.of(), false, Duration.ofMinutes(10), Duration.ofSeconds(30));
+        }
+    }
+
+    /**
+     * Transaction settings under {@code tripatha.tx.*} (Level 1 write buffering, Level 2 commit
+     * journal in {@code <prefix>txlog}, and Level 3 optimistic concurrency locking).
+     */
+    public record Tx(
+            @DefaultValue("false") boolean enabled,
+            @DefaultValue("true") boolean journal,
+            @DefaultValue("graph") String locking,
+            @DefaultValue("100000") int maxBuffer,
+            @DefaultValue("30s") Duration lockLease,
+            @DefaultValue("1000") int maxSubjectLocks) {
+
+        public Tx {
+            locking = locking == null || locking.isBlank() ? "graph" : locking.trim().toLowerCase(Locale.ROOT);
+            Assert.isTrue("none".equals(locking) || "graph".equals(locking) || "subject".equals(locking),
+                    "tripatha.tx.locking must be none, graph, or subject");
+            Assert.isTrue(maxBuffer > 0, "tripatha.tx.max-buffer must be positive");
+            lockLease = lockLease == null ? Duration.ofSeconds(30) : lockLease;
+            Assert.isTrue(lockLease.toMillis() >= 1_000L, "tripatha.tx.lock-lease must be at least 1s");
+            Assert.isTrue(maxSubjectLocks > 0, "tripatha.tx.max-subject-locks must be positive");
+        }
+
+        static Tx defaults() {
+            return new Tx(false, true, "graph", 100_000, Duration.ofSeconds(30), 1_000);
         }
     }
 }

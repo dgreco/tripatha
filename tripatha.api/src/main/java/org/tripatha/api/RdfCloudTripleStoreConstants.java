@@ -67,6 +67,8 @@ public class RdfCloudTripleStoreConstants {
     /** Geospatial index (only when the geo index is enabled). */
     public static final String TBL_GEO_SUFFIX = "geo";
     public static final String TBL_ENTITY_SUFFIX = "entity";
+    /** Transaction commit journal and optimistic lock table (v1.2). */
+    public static final String TBL_TXLOG_SUFFIX = "txlog";
 
 
     public static final String INFO_NAMESPACE = "namespace";

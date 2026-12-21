@@ -114,6 +114,18 @@ public abstract class RdfCloudTripleStoreConfiguration extends Configuration {
      * (family {@code h}) above the counting cap (ARCH.md 20.3.10, O36). On by default.
      */
     public static final String CONF_QUERY_VALUE_RANGE_HISTOGRAMS = "query.valueranges.histograms";
+    /** Enable buffered Sail transactions with rollback, journal, and optimistic concurrency control (default false). */
+    public static final String CONF_TX_ENABLED = "tx.enabled";
+    /** Persist commits through the {@code <prefix>txlog} crash-recovery journal when transactions are enabled (default true). */
+    public static final String CONF_TX_JOURNAL = "tx.journal";
+    /** Optimistic concurrency lock granularity when transactions are enabled: {@code none}, {@code graph} (default), or {@code subject}. */
+    public static final String CONF_TX_LOCKING = "tx.locking";
+    /** Maximum buffered operations per transaction before failing fast (default 100,000). */
+    public static final String CONF_TX_MAX_BUFFER = "tx.maxbuffer";
+    /** Lease duration in milliseconds for transaction locks and uncommitted journal recovery (default 30,000). */
+    public static final String CONF_TX_LOCK_LEASE_MS = "tx.lockleasems";
+    /** Maximum distinct subject locks in {@code subject} locking mode before failing fast (default 1,000). */
+    public static final String CONF_TX_MAX_SUBJECT_LOCKS = "tx.maxsubjectlocks";
     /**
      * Merge joins of a star's constant patterns (ARCH.md 20.4.1, O22): a pattern {@code ?x p o}
      * whose list of subjects is at most this many times the shortest such list of the star is
@@ -1020,5 +1032,59 @@ public abstract class RdfCloudTripleStoreConfiguration extends Configuration {
 
     public void setValueRangeHistograms(final boolean enabled) {
         setBoolean(CONF_QUERY_VALUE_RANGE_HISTOGRAMS, enabled);
+    }
+
+    /** Whether buffered Sail transactions (L1/L2/L3) are enabled on connections. */
+    public boolean isTxEnabled() {
+        return getBoolean(CONF_TX_ENABLED, false);
+    }
+
+    public void setTxEnabled(final boolean enabled) {
+        setBoolean(CONF_TX_ENABLED, enabled);
+    }
+
+    /** Whether commits are journaled to {@code <prefix>txlog} for crash recovery (Level 2). */
+    public boolean isTxJournal() {
+        return getBoolean(CONF_TX_JOURNAL, true);
+    }
+
+    public void setTxJournal(final boolean enabled) {
+        setBoolean(CONF_TX_JOURNAL, enabled);
+    }
+
+    /** Optimistic locking granularity ({@code none}, {@code graph}, or {@code subject}; Level 3). */
+    public String getTxLocking() {
+        return get(CONF_TX_LOCKING, "graph");
+    }
+
+    public void setTxLocking(final String mode) {
+        set(CONF_TX_LOCKING, mode);
+    }
+
+    /** Maximum buffered operations allowed in one transaction before failing fast. */
+    public int getTxMaxBuffer() {
+        return Math.max(1, getInt(CONF_TX_MAX_BUFFER, 100_000));
+    }
+
+    public void setTxMaxBuffer(final int maxBuffer) {
+        setInt(CONF_TX_MAX_BUFFER, maxBuffer);
+    }
+
+    /** Lease duration in milliseconds for optimistic locks and journal crash recovery. */
+    public long getTxLockLeaseMs() {
+        return Math.max(1_000L, getLong(CONF_TX_LOCK_LEASE_MS, 30_000L));
+    }
+
+    public void setTxLockLeaseMs(final long leaseMs) {
+        setLong(CONF_TX_LOCK_LEASE_MS, leaseMs);
+    }
+
+    /** Maximum distinct subject locks allowed in {@code subject} locking mode. */
+    public int getTxMaxSubjectLocks() {
+        return Math.max(1, getInt(CONF_TX_MAX_SUBJECT_LOCKS, 1_000));
+    }
+
+    public void setTxMaxSubjectLocks(final int maxLocks) {
+        setInt(CONF_TX_MAX_SUBJECT_LOCKS, maxLocks);
     }
 }

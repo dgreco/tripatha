@@ -111,6 +111,8 @@ public final class AccumuloStore implements Store {
     private final ScannerBase.ConsistencyLevel consistencyLevel;
     private final TableAdmin tables = new Admin();
     private final StoreAccess access = new Access();
+    private final java.util.Map<String, org.apache.accumulo.core.client.ConditionalWriter> conditionalWriters =
+            new java.util.concurrent.ConcurrentHashMap<>();
 
     private AccumuloStore(final AccumuloClient client, final boolean ownsClient,
             final ScannerBase.ConsistencyLevel consistencyLevel) {
@@ -407,12 +409,55 @@ public final class AccumuloStore implements Store {
     }
 
     @Override
+    public boolean compareAndSet(final String table, final byte[] row, final byte[] family, final byte[] qualifier,
+            final byte[] expectedValue, final byte[] newValue) {
+        final org.apache.accumulo.core.data.Condition condition =
+                new org.apache.accumulo.core.data.Condition(family, qualifier);
+        if (expectedValue != null) {
+            condition.setValue(expectedValue);
+        }
+        final org.apache.accumulo.core.data.ConditionalMutation mutation =
+                new org.apache.accumulo.core.data.ConditionalMutation(row, condition);
+        if (newValue != null) {
+            mutation.put(family, qualifier, newValue);
+        } else {
+            mutation.putDelete(family, qualifier);
+        }
+        final org.apache.accumulo.core.client.ConditionalWriter writer = conditionalWriter(table);
+        final org.apache.accumulo.core.client.ConditionalWriter.Result result = writer.write(mutation);
+        try {
+            return switch (result.getStatus()) {
+                case ACCEPTED -> true;
+                case REJECTED -> false;
+                default -> throw new RyaDAOException("Conditional write on " + table + " ended with " + result.getStatus());
+            };
+        } catch (final AccumuloException | AccumuloSecurityException e) {
+            throw new RyaDAOException(e);
+        }
+    }
+
+    private org.apache.accumulo.core.client.ConditionalWriter conditionalWriter(final String table) {
+        return conditionalWriters.computeIfAbsent(table, t -> {
+            try {
+                return client.createConditionalWriter(t,
+                        new org.apache.accumulo.core.client.ConditionalWriterConfig().setMaxWriteThreads(1));
+            } catch (final TableNotFoundException e) {
+                throw new RyaDAOException(e);
+            }
+        });
+    }
+
+    @Override
     public long counterValue(final byte[] value) {
         return Long.parseLong(new String(value, StandardCharsets.UTF_8));
     }
 
     @Override
     public void close() {
+        for (final org.apache.accumulo.core.client.ConditionalWriter cw : conditionalWriters.values()) {
+            cw.close();
+        }
+        conditionalWriters.clear();
         if (ownsClient) {
             client.close();
         }
@@ -701,6 +746,10 @@ public final class AccumuloStore implements Store {
 
         @Override
         public void delete(final String table) {
+            final org.apache.accumulo.core.client.ConditionalWriter stale = conditionalWriters.remove(table);
+            if (stale != null) {
+                stale.close();
+            }
             try {
                 if (client.tableOperations().exists(table)) {
                     client.tableOperations().delete(table);
