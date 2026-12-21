@@ -32,6 +32,33 @@ Side-by-side comparison of `W3cManifestRunner` on Tripatha vs RDF4J 6.1's built-
 - **W3C `SimpleDataset` query scoping in `W3cManifestRunner`:** → **`sparql11-query/exists`: `6 / 6 (100.0%)`**.
 - **Result:** **`713 / 761` (`93.7%`)** — **23 of 36** official W3C manifests at **`100.0%`** (including **8 of 10 SPARQL 1.2 manifests**), within 5 canonical-encoding tests of RDF4J 6.1's own `MemoryStore` (`001`→`1`, `0E1`→`0.0`, UTC `xsd:dateTime`).
 
+### 4. W3C RDF 1.1 & RDF 1.2 Serialization & Storage Round-Trip Compliance (`W3cRdfComplianceRunner`)
+
+Executed against all **14** official upstream `w3c/rdf-tests` RDF 1.1 & RDF 1.2 serialization/syntax/eval/C14N manifests (`1,344` tests, `0` skipped), testing both RDF4J 6.1 Rio parsing and full **Tripatha Sail + RocksDB round-trip** (parse → write → read back → `Models.isomorphic`, after fixing empty-lexical-form custom-datatyped literals `""^^<dt>` in `CustomDatatypeResolver`):
+
+| W3C RDF Manifest | Tests | RDF4J 6.1 Rio Parser | Tripatha Store Round-Trip |
+|---|---:|---:|---:|
+| `rdf11/rdf-n-triples` | 70 | **70 (100.0%)** | 68 (97.1%) |
+| `rdf11/rdf-n-quads` | 87 | **87 (100.0%)** | 85 (97.7%) |
+| `rdf11/rdf-turtle` | 313 | 297 (94.9%) | 280 (89.5%) |
+| `rdf11/rdf-trig` | 357 | 340 (95.2%) | 323 (90.5%) |
+| `rdf11/rdf-xml` | 166 | 164 (98.8%) | 163 (98.2%) |
+| **Subtotal RDF 1.1** | **993** | **958 (96.5%)** | **919 (92.5%)** |
+| `rdf12/rdf-n-triples/syntax` | 34 | 31 (91.2%) | 31 (91.2%) |
+| `rdf12/rdf-n-triples/c14n` | 41 | **41 (100.0%)** | 37 (90.2%) |
+| `rdf12/rdf-n-quads/syntax` | 31 | 28 (90.3%) | 28 (90.3%) |
+| `rdf12/rdf-n-quads/c14n` | 41 | **41 (100.0%)** | 37 (90.2%) |
+| `rdf12/rdf-turtle/syntax` | 77 | 67 (87.0%) | 67 (87.0%) |
+| `rdf12/rdf-turtle/eval` | 32 | **32 (100.0%)** | 30 (93.8%) |
+| `rdf12/rdf-trig/syntax` | 38 | 35 (92.1%) | 35 (92.1%) |
+| `rdf12/rdf-trig/eval` | 26 | **26 (100.0%)** | **26 (100.0%)** |
+| `rdf12/rdf-xml/eval` | 31 | 29 (93.5%) | 29 (93.5%) |
+| **Subtotal RDF 1.2** | **351** | **330 (94.0%)** | **320 (91.2%)** |
+| **Total RDF 1.1 + RDF 1.2** | **1,344** | **1,288 (95.8%)** | **1,239 (92.2%)** |
+
+- **Exact Tripatha vs Rio delta (49 tests out of 1,288 Rio-passing = `96.2%` exact round-trip fidelity):** `22` tests with raw `U+0000`/`U+0001` control bytes (reserved key delimiters), `26` tests with non-canonical numeric lexical forms (`+1`, `01`, `1e0`) canonicalized on write by order-preserving lexicoders, and `1` intentionally ill-typed literal (`"flargh"^^xsd:integer`).
+- **Combined W3C `w3c/rdf-tests` total (50 manifests, RDF 1.1/1.2 + SPARQL 1.1/1.2):** **`1,952 / 2,105` (`92.7%`)** end-to-end on Tripatha Sail + RocksDB (`97.3%` parity with RDF4J 6.1's `2,006 / 2,105 = 95.3%`).
+
 ## Phase 8.35 O55 cost-based text cardinality & small-PO semi-joins (`3.8 ms / 32.9×` Search/Geo, `52.8 ms` all-40 BSBM BI), `O12` Spark DataSource V2 live on HBase & Accumulo, and W3C SPARQL 1.1/1.2 compliance
 
 **20 December 2026 · Client `1.1.16` (Oracle GraalVM 25 PGO native executable on RocksDB + live 8-RS Apache HBase 2.6.6 & 8-TS Apache Accumulo 2.1.6 clusters on 4-node ARM64 k3s)**

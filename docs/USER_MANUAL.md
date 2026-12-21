@@ -62,7 +62,7 @@ Always pass `-Xms` equal to `-Xmx` on the GraalVM Native Image executable so Ser
 ```
 
 Then open:
-- **YASGUI Query Workbench:** `http://localhost:8080/`
+- **YASGUI Query Workbench:** `http://localhost:8080/` (includes **Table**, interactive **RDF 1.2 Graph** explorer with right-click node/edge expansion, **Map**, **Chart**, and live **Trace**; pass `--tripatha.sparql.ui-examples=true` to enable the built-in Examples / sample-data menu)
 - **Interactive OpenAPI 3.1 Docs:** `http://localhost:8080/docs`
 - **Health / Readiness / Metrics:** `http://localhost:8080/health`, `/ready`, `/metrics`
 

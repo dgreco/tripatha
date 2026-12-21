@@ -158,6 +158,20 @@ class RyaPropertiesTest {
     }
 
     @Test
+    void uiExamplesIsOffByDefaultAndCanBeEnabled() {
+        final RyaProperties defProps = bind(Map.of("tripatha.backend", "rocksdb", "tripatha.rocksdb.path", "example"));
+        assertFalse(defProps.sparql().uiExamples());
+        final HealthController defCtrl = new HealthController(defProps, null);
+        assertTrue(defCtrl.uiConfig().getBody().contains("\"examples\":false"));
+
+        final RyaProperties enabledProps = bind(Map.of("tripatha.backend", "rocksdb", "tripatha.rocksdb.path", "example",
+                "tripatha.sparql.ui-examples", "true"));
+        assertTrue(enabledProps.sparql().uiExamples());
+        final HealthController enabledCtrl = new HealthController(enabledProps, null);
+        assertTrue(enabledCtrl.uiConfig().getBody().contains("\"examples\":true"));
+    }
+
+    @Test
     void auditLoggerFormatsSingleLineJsonWithPrincipalAndEscapesControlChars() {
         final org.springframework.mock.web.MockHttpServletRequest req =
                 new org.springframework.mock.web.MockHttpServletRequest("POST", "/sparql");

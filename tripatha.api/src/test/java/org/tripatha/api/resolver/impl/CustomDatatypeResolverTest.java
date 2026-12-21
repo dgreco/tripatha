@@ -41,4 +41,12 @@ public class CustomDatatypeResolverTest {
         RyaType deserialize = new CustomDatatypeResolver().deserialize(serialize);
         assertEquals(ryaType, deserialize);
     }
+
+    @Test
+    public void testEmptyCustomDataTypeSerialization() throws Exception {
+        RyaType ryaType = new RyaType(SimpleValueFactory.getInstance().createIRI("http://www.w3.org/2000/01/rdf-schema#XMLLiteral"), "");
+        byte[] serialize = new CustomDatatypeResolver().serialize(ryaType);
+        RyaType deserialize = new CustomDatatypeResolver().deserialize(serialize);
+        assertEquals(ryaType, deserialize);
+    }
 }

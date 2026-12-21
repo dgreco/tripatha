@@ -237,6 +237,17 @@ pre .c { color: var(--faint); }
 pre .k { color: var(--ember); }
 pre .v { color: var(--indigo); }
 
+/* ---- compliance table ---- */
+.compliance-wrap { margin-top: 24px; background: var(--deck); border: 1px solid var(--line); border-radius: var(--radius); overflow-x: auto; }
+.compliance-table { width: 100%; border-collapse: collapse; font-size: var(--step--1); }
+.compliance-table th, .compliance-table td { padding: 11px 16px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
+.compliance-table th { font-family: var(--mono); font-size: 0.78rem; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); background: var(--deck-2); }
+.compliance-table td.num, .compliance-table th.num { text-align: right; font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.compliance-table td code { font-family: var(--mono); font-size: 0.85em; }
+.compliance-table tr.sub-row td { background: color-mix(in srgb, var(--deck-2) 65%, transparent); font-weight: 600; }
+.compliance-table tr.tot-row td { background: var(--deck-2); font-weight: 700; color: var(--ember); border-bottom: 0; }
+.compliance-table .perfect { color: var(--teal); font-weight: 600; }
+
 /* ---- closing ---- */
 .closing { text-align: left; }
 .closing .wrap { display: grid; gap: 22px; padding-block: 0 8px; }
@@ -270,6 +281,7 @@ footer a:hover { color: var(--fg); }
     <nav class="nav-links" aria-label="Sections">
       <a class="hide-sm" href="#benchmark">Benchmark</a>
       <a class="hide-sm" href="#cluster">At 1B</a>
+      <a class="hide-sm" href="#compliance">Compliance</a>
       <a class="hide-sm" href="#inside">Inside</a>
       <a class="hide-sm" href="#start">Get started</a>
       <a class="hide-sm" href="https://github.com/dgreco/tripatha/blob/main/docs/USER_MANUAL.md">Docs</a>
@@ -521,6 +533,78 @@ footer a:hover { color: var(--fg); }
     </div>
   </section>
 
+  <section id="compliance" aria-labelledby="compliance-title">
+    <div class="wrap">
+      <div class="section-head">
+        <p class="eyebrow">W3C w3c/rdf-tests · 50 official manifests · 2,105 runnable tests</p>
+        <h2 id="compliance-title">Verified end-to-end against W3C RDF 1.1, RDF 1.2, SPARQL 1.1 &amp; SPARQL 1.2.</h2>
+        <p>Every positive and evaluation test is not only parsed with RDF4J 6.1 Rio — it is written into Tripatha's RocksDB Sail store, read back out, and checked for exact graph/dataset isomorphism or query-result equivalence against the W3C reference output.</p>
+      </div>
+
+      <div class="race">
+        <article class="race-card">
+          <div><h3>RDF 1.1 (5 manifests)</h3><p class="sub">N-Triples, N-Quads, Turtle, TriG, RDF/XML · 993 tests</p></div>
+          <div class="bars">
+            <div class="bar"><span class="who">Rio parser</span><div class="track"><div class="fill f" style="--w: 96.5%"></div></div><span class="val">96.5%</span></div>
+            <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 92.5%"></div></div><span class="val">92.5%</span></div>
+          </div>
+          <p class="verdict"><em>919 / 993</em> store round-trip · <em>958 / 993</em> parser</p>
+        </article>
+        <article class="race-card">
+          <div><h3>RDF 1.2 (9 manifests)</h3><p class="sub">N-Triples/N-Quads/Turtle/TriG/XML 1.2 + C14N · 351 tests</p></div>
+          <div class="bars">
+            <div class="bar"><span class="who">Rio parser</span><div class="track"><div class="fill f" style="--w: 94.0%"></div></div><span class="val">94.0%</span></div>
+            <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 91.2%"></div></div><span class="val">91.2%</span></div>
+          </div>
+          <p class="verdict"><em>320 / 351</em> store · TriG 1.2 eval <em>26/26 (100%)</em></p>
+        </article>
+        <article class="race-card">
+          <div><h3>SPARQL 1.1 &amp; 1.2 (36 manifests)</h3><p class="sub">Query, Update, Triple Terms, Base Direction · 761 tests</p></div>
+          <div class="bars">
+            <div class="bar"><span class="who">MemoryStore</span><div class="track"><div class="fill o" style="--w: 94.3%"></div></div><span class="val">94.3%</span></div>
+            <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 93.7%"></div></div><span class="val">93.7%</span></div>
+          </div>
+          <p class="verdict"><em>713 / 761</em> · <em>23 / 36</em> manifests at 100%</p>
+        </article>
+      </div>
+
+      <div class="compliance-wrap">
+        <table class="compliance-table" aria-label="W3C RDF 1.1, RDF 1.2, SPARQL 1.1 and SPARQL 1.2 compliance scores">
+          <thead>
+            <tr>
+              <th>W3C Manifest / Suite</th>
+              <th class="num">Tests</th>
+              <th class="num">RDF4J 6.1 Baseline</th>
+              <th class="num">Tripatha (Sail + RocksDB)</th>
+              <th>Highlights &amp; delta notes</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td><code>rdf11/rdf-n-triples</code></td><td class="num">70</td><td class="num perfect">70 (100.0%)</td><td class="num">68 (97.1%)</td><td>2 misses: raw <code>U+0000</code>/<code>U+0001</code> control bytes</td></tr>
+            <tr><td><code>rdf11/rdf-n-quads</code></td><td class="num">87</td><td class="num perfect">87 (100.0%)</td><td class="num">85 (97.7%)</td><td>2 misses: raw <code>U+0000</code>/<code>U+0001</code> control bytes</td></tr>
+            <tr><td><code>rdf11/rdf-turtle</code></td><td class="num">313</td><td class="num">297 (94.9%)</td><td class="num">280 (89.5%)</td><td>5 control-byte + 12 canonical numeric diffs</td></tr>
+            <tr><td><code>rdf11/rdf-trig</code></td><td class="num">357</td><td class="num">340 (95.2%)</td><td class="num">323 (90.5%)</td><td>5 control-byte + 12 canonical numeric diffs</td></tr>
+            <tr><td><code>rdf11/rdf-xml</code></td><td class="num">166</td><td class="num">164 (98.8%)</td><td class="num">163 (98.2%)</td><td>1 miss: ill-typed <code>"flargh"^^xsd:integer</code></td></tr>
+            <tr class="sub-row"><td>Subtotal — RDF 1.1 (5 manifests)</td><td class="num">993</td><td class="num">958 (96.5%)</td><td class="num">919 (92.5%)</td><td>95.9% exact round-trip of Rio-passing tests</td></tr>
+            <tr><td><code>rdf12/rdf-n-triples/syntax</code></td><td class="num">34</td><td class="num">31 (91.2%)</td><td class="num">31 (91.2%)</td><td>100% parity with RDF4J 6.1 Rio</td></tr>
+            <tr><td><code>rdf12/rdf-n-triples/c14n</code></td><td class="num">41</td><td class="num perfect">41 (100.0%)</td><td class="num">37 (90.2%)</td><td>4 misses: raw <code>U+0000</code>/<code>U+0001</code> control bytes</td></tr>
+            <tr><td><code>rdf12/rdf-n-quads/syntax</code></td><td class="num">31</td><td class="num">28 (90.3%)</td><td class="num">28 (90.3%)</td><td>100% parity with RDF4J 6.1 Rio</td></tr>
+            <tr><td><code>rdf12/rdf-n-quads/c14n</code></td><td class="num">41</td><td class="num perfect">41 (100.0%)</td><td class="num">37 (90.2%)</td><td>4 misses: raw <code>U+0000</code>/<code>U+0001</code> control bytes</td></tr>
+            <tr><td><code>rdf12/rdf-turtle/syntax</code></td><td class="num">77</td><td class="num">67 (87.0%)</td><td class="num">67 (87.0%)</td><td>100% parity with RDF4J 6.1 Rio</td></tr>
+            <tr><td><code>rdf12/rdf-turtle/eval</code></td><td class="num">32</td><td class="num perfect">32 (100.0%)</td><td class="num">30 (93.8%)</td><td>2 misses: canonical numeric lexical form</td></tr>
+            <tr><td><code>rdf12/rdf-trig/syntax</code></td><td class="num">38</td><td class="num">35 (92.1%)</td><td class="num">35 (92.1%)</td><td>100% parity with RDF4J 6.1 Rio</td></tr>
+            <tr><td><code>rdf12/rdf-trig/eval</code></td><td class="num">26</td><td class="num perfect">26 (100.0%)</td><td class="num perfect">26 (100.0%)</td><td>Triple terms, annotations, named graphs &amp; <code>@dir</code></td></tr>
+            <tr><td><code>rdf12/rdf-xml/eval</code></td><td class="num">31</td><td class="num">29 (93.5%)</td><td class="num">29 (93.5%)</td><td>100% parity with RDF4J 6.1 Rio</td></tr>
+            <tr class="sub-row"><td>Subtotal — RDF 1.2 (9 manifests)</td><td class="num">351</td><td class="num">330 (94.0%)</td><td class="num">320 (91.2%)</td><td>97.0% exact round-trip of Rio-passing tests</td></tr>
+            <tr class="sub-row"><td>SPARQL 1.1 &amp; 1.2 (36 manifests)</td><td class="num">761</td><td class="num">718 (94.3%)</td><td class="num">713 (93.7%)</td><td>23/36 at 100% · <code>eval-triple-terms</code> 41/41 · <code>lang-basedir</code> 13/13</td></tr>
+            <tr class="tot-row"><td>Combined W3C Total (50 manifests)</td><td class="num">2,105</td><td class="num">2,006 (95.3%)</td><td class="num">1,952 (92.7%)</td><td>97.3% parity with RDF4J 6.1 across RDF &amp; SPARQL 1.1/1.2</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="score-note" style="margin-top: 16px; max-width: 84ch">Measured on 2026-12-21 against upstream <code>w3c/rdf-tests</code> via <a href="https://github.com/dgreco/tripatha/blob/main/tripatha.loader/src/test/java/org/tripatha/loader/bench/W3cRdfComplianceRunner.java"><code>W3cRdfComplianceRunner</code></a> and <a href="https://github.com/dgreco/tripatha/blob/main/tripatha.loader/src/test/java/org/tripatha/loader/bench/W3cManifestRunner.java"><code>W3cManifestRunner</code></a> (0 skipped in RDF 1.1/1.2; 20 service/entailment skipped in SPARQL). Every delta between Tripatha and RDF4J 6.1 comes from three documented storage invariants: reserved <code>U+0000</code>/<code>U+0001</code> key delimiters (22 RDF tests), order-preserving canonical numeric &amp; UTC <code>xsd:dateTime</code> encoding (26 RDF + 5 SPARQL tests), and strict integer encoding rejecting ill-typed <code>"flargh"^^xsd:integer</code> (1 RDF test).</p>
+    </div>
+  </section>
+
   <section id="carries" aria-labelledby="carries-title">
     <div class="wrap">
       <div class="section-head">
@@ -612,7 +696,7 @@ footer a:hover { color: var(--fg); }
         <h2 id="features-title">A complete SPARQL store, not a prototype.</h2>
       </div>
       <div class="features">
-        <div class="feature"><h3>SPARQL 1.2 and RDF 1.2</h3><p>Triple terms, reified and annotated statements, and literals with a text direction on every backend — verified against official W3C <code>w3c/rdf-tests</code> SPARQL 1.1 &amp; 1.2 manifests (<strong>713/761, 93.7%</strong>; 100% on 23 manifests including <code>eval-triple-terms</code> 41/41 &amp; <code>lang-basedir</code> 13/13).</p></div>
+        <div class="feature"><h3>SPARQL 1.2 and RDF 1.2 + Graph UI</h3><p>Triple terms, reified and annotated statements, and directional language literals on every backend — verified across <strong>2,105 official W3C tests</strong> (<strong>1,952/2,105, 92.7%</strong> end-to-end; <code>rdf12/rdf-trig/eval</code> 26/26, <code>eval-triple-terms</code> 41/41, <code>lang-basedir</code> 13/13) — plus an interactive <strong>RDF 1.2 Graph</strong> tab in the web UI with right-click node/edge expansion.</p></div>
         <div class="feature"><h3>Text and GeoSPARQL</h3><p><code>text:matches</code> (phrases, boolean, prefix) and <code>geof:</code> filters, sped up <strong>32.9×</strong> overall (3.8 vs 123.9 ms under O55a cost-based text cardinality: up to 169× on GeoSPARQL, 88× on hybrid text+geo, and 103× on full-text) with cell-level visibility labels.</p></div>
         <div class="feature"><h3>Inference at query time</h3><p>OWL and RDFS rewrites over an ontology loaded in memory, with nothing materialized — on a 2.91M LUBM benchmark, all 40 queries average 2.0 ms geo-mean (0.46–5.6 ms on 7 of 8 reasoning shapes, 139.5 ms for 300k inferred <code>COUNT</code>).</p></div>
         <div class="feature"><h3>Spark 4.2 DataSource V2 (O12)</h3><p>Read and write RDF 1.1/1.2 quads directly from Spark SQL &amp; DataFrames via <code>format("tripatha")</code> over HBase, Accumulo, or RocksDB with split-aligned parallel partitions, <code>po</code>/<code>osp</code> predicate pushdown, and server-side visibility <code>auths</code> (validated live at 134k rows/s on 8-RS HBase and 96k rows/s on 8-TS Accumulo).</p></div>
