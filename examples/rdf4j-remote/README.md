@@ -7,16 +7,18 @@ This standalone Maven project connects remotely over HTTP to a running single-in
 Using the native executable (or Docker image `ghcr.io/dgreco/tripatha:latest`):
 
 ```bash
-# Native executable (RocksDB, with full-text & GeoSPARQL indexes enabled)
+# Native executable (RocksDB, with full-text, GeoSPARQL, and v1.2 ACID transactions enabled)
 ./tripatha -Xms1g -Xmx1g \
   --tripatha.backend=rocksdb \
   --tripatha.rocksdb.path=/tmp/tripatha-demo \
   --tripatha.text-index=true \
-  --tripatha.geo-index=true
+  --tripatha.geo-index=true \
+  --tripatha.tx.enabled=true \
+  --tripatha.tx.locking=graph
 
 # Or with Docker:
 docker run --rm -p 8080:8080 -v tripatha-demo:/data ghcr.io/dgreco/tripatha:latest \
-  --tripatha.text-index=true --tripatha.geo-index=true
+  --tripatha.text-index=true --tripatha.geo-index=true --tripatha.tx.enabled=true
 ```
 
 ## 2. Run the remote RDF4J client

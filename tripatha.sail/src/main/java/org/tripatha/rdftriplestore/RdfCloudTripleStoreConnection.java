@@ -636,7 +636,7 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
             final TxCoordinator coord = dao.txCoordinator();
             final String txLog = conf.getTableLayoutStrategy().getTxLog();
             final long version = dao.getStore().tables().exists(txLog)
-                    ? coord.locks().readVersion(scopeKey) : 0L;
+                    ? coord.locks().readVersion(scopeKey, txSnapshot) : 0L;
             observedVersions.put(scopeKey, version);
         }
     }
