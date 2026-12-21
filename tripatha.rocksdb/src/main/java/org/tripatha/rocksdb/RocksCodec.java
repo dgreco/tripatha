@@ -203,7 +203,12 @@ final class RocksCodec {
 
     /** The value of a statement, index or metadata cell. */
     static byte[] value(final long timestamp, final byte[] value) {
-        return ByteBuffer.allocate(TIMESTAMP_BYTES + value.length).putLong(timestamp).put(value).array();
+        final byte[] out = new byte[TIMESTAMP_BYTES + value.length];
+        LONG_BE.set(out, 0, timestamp);
+        if (value.length > 0) {
+            System.arraycopy(value, 0, out, TIMESTAMP_BYTES, value.length);
+        }
+        return out;
     }
 
     /** The timestamp in a stored value. */

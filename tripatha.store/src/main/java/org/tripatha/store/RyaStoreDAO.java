@@ -564,6 +564,26 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
         }
     }
 
+    /**
+     * Streams N-Triples or N-Quads directly through the backend's fast live streaming path when
+     * supported (O56, e.g. RocksDB parallel WAL-backed {@code WriteBatch}es), returning the number
+     * of ingested statements or {@code -1} if the caller should fall back to {@link #add(Iterator)}.
+     */
+    public long ingestLines(final java.io.InputStream input, final RyaIRI defaultGraph, final boolean forceGraph,
+            final byte[] visibility, final java.util.function.Function<String, RyaStatement> fallback)
+            throws java.io.IOException {
+        checkWritable();
+        if (!(store instanceof org.tripatha.store.bulk.FastStreamIngester fast)) {
+            return -1L;
+        }
+        indexes.checkCurrent();
+        if (indexes.isActive(IndexType.TEXT) || indexes.isActive(IndexType.GEO) || indexes.isBuilding()
+                || Boolean.TRUE.equals(conf.isPrefixRowsWithHash())) {
+            return -1L;
+        }
+        return fast.ingestLines(conf, input, defaultGraph, forceGraph, visibility, fallback);
+    }
+
     private EvalStatsMutations.CounterBatch counterBatch() {
         if (counterBatch == null) {
             counterBatch = new EvalStatsMutations.CounterBatch();

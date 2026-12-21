@@ -213,9 +213,9 @@ Geometric means, in ms:
   - QLever stays ahead on C2 (35.7 against 47.8 ms), and on L2 and S4.
   - C3, the largest answer (444,070 rows), takes 290 ms against QLever's 355. Its patterns whose values the query never returns are counted, not read (O26).
 - **Since the comparison of 2026-11-20** (commit `70ca405`), the geometric mean of all 100 went from 2.6 to 2.3 ms. QLever and Oxigraph also measured 5 to 6 % faster on this run, so part of it is the machine. The changes in between are O5, O6, O8, O9 and O27, which reads planning's counters together and matters most on Accumulo and HBase.
-- **The cost is on the write side.**
-  - Loading took 99 s, against 11 s for each of the others. Tripatha loads through the write path of online updates: labelled cells, three orders, statistics and its entity index.
-  - Its store is 0.99 GB, against 0.28 GB for QLever's index and 1.22 GB for Oxigraph.
+- **Write performance (`O56`, [ARCH §20.6.12](docs/ARCH.md#20612-single-instance-rocksdb-parallel-sst-bulk-loader--live-parallel-wal-ingestion-o56)):**
+  - **Offline bulk load** (`RocksBulkFileLoader`, matching the offline bulk loaders used by QLever, Oxigraph, and Fuseki in `compare.sh`): loads WatDiv SF100 (`10.97M` triples) in **`12.4 s`** (`886k triples/s`, **`0.75 GB`** on disk) — down from `82–86 s` (`1.00 GB`), ahead of Fuseki (`19 s`, `1.38 GB`) and right beside Oxigraph (`11 s`, `1.22 GB`) and QLever (`9 s`, `0.28 GB`), while maintaining labelled cells, three orders, cardinality/histogram stats, and the 16-shard entity index.
+  - **Live HTTP `POST` ingestion** (`tripatha.loader/live-ingest-bench.sh`, `1M` WatDiv N-Triples, full WAL durability): **`5.42 s`** (`184k triples/s`, `entity=true`; **`4.21 s` / `238k triples/s`** with `entity=false`) on `1×1M` POST and **`6.01 s`** (`167k triples/s`) on `10×100k` batched POSTs, ahead of Oxigraph (`6.11 s` / `6.00 s`) and Apache Jena Fuseki (`6.82 s` / `7.95 s`).
 - **What it doesn't measure:** concurrent queries, writes while querying, a cold cache, or data larger than memory. Like any one benchmark on one machine, it is a guide, not a ranking.
 
 ### BSBM v0.2, HTTP concurrency & RDF 1.2 (single-node RocksDB)

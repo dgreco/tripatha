@@ -663,9 +663,9 @@ footer a:hover { color: var(--fg); }
         </div>
       </div>
       <div class="tradeoff">
-        <span>The cost sits on the write side:</span>
-        <span>loading WatDiv took <b class="num">86 s</b> against 9–11 s, through the same write path as online updates</span>
-        <span>a <b class="num">1.00 GB</b> store, between QLever's 0.28 and Oxigraph's 1.22</span>
+        <span>Fast writes too (O56):</span>
+        <span>offline bulk load of WatDiv 10.97M takes <b class="num">12.4 s</b> (886k/s) vs QLever 9 s, Oxigraph 11 s, Fuseki 19 s; live HTTP POST of 1M triples takes <b class="num">5.4 s</b> (184k/s, 4.2 s / 238k/s without entity index) vs Oxigraph 6.1 s &amp; Fuseki 6.8 s</span>
+        <span>a <b class="num">0.75 GB</b> store, 37% smaller than Oxigraph's 1.22 GB and 46% smaller than Fuseki's 1.38 GB</span>
       </div>
     </div>
   </section>
