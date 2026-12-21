@@ -36,6 +36,7 @@ import org.apache.accumulo.core.client.AccumuloException;
 import org.apache.accumulo.core.client.AccumuloSecurityException;
 import org.apache.accumulo.core.client.BatchDeleter;
 import org.apache.accumulo.core.client.BatchScanner;
+import org.apache.accumulo.core.client.BatchWriter;
 import org.apache.accumulo.core.client.BatchWriterConfig;
 import org.apache.accumulo.core.client.IteratorSetting;
 import org.apache.accumulo.core.client.MutationsRejectedException;
@@ -55,6 +56,7 @@ import org.apache.accumulo.core.iterators.user.RegExFilter;
 import org.apache.accumulo.core.iterators.user.SummingCombiner;
 import org.apache.accumulo.core.iterators.user.TimestampFilter;
 import org.apache.accumulo.core.security.Authorizations;
+import org.apache.accumulo.core.security.ColumnVisibility;
 import org.apache.accumulo.core.security.SystemPermission;
 import org.apache.hadoop.io.Text;
 import org.slf4j.Logger;
@@ -388,6 +390,9 @@ public final class AccumuloStore implements Store {
         }
     }
 
+    private static final int FENCED_DELETE_BATCH = 1000;
+    private static final ColumnVisibility EMPTY_CV = new ColumnVisibility(new byte[0]);
+
     @Override
     public void deleteVisible(final String table, final Collection<KeyRange> ranges, final ScanSpec spec,
             final WriterOptions options) {
@@ -396,16 +401,57 @@ public final class AccumuloStore implements Store {
         }
         final List<IteratorSetting> iterators = iterators(spec);
         final Runnable done = TracedScans.started("BatchDeleter", table, ranges, spec, describe(iterators));
-        try (BatchDeleter deleter = client.createBatchDeleter(table, authorizations(spec.auths()), spec.threads(),
-                batchWriterConfig(options))) {
-            deleter.setRanges(toRanges(ranges));
-            configure(deleter, spec, iterators);
-            org.tripatha.store.tx.TxLeaseFence.checkBeforeWrite();
-            deleter.delete();
+        try {
+            if (org.tripatha.store.tx.TxLeaseFence.current() != null) {
+                deleteVisibleFenced(table, ranges, spec, iterators, options);
+                return;
+            }
+            try (BatchDeleter deleter = client.createBatchDeleter(table, authorizations(spec.auths()), spec.threads(),
+                    batchWriterConfig(options))) {
+                deleter.setRanges(toRanges(ranges));
+                configure(deleter, spec, iterators);
+                deleter.delete();
+            }
         } catch (final TableNotFoundException | MutationsRejectedException e) {
             throw new RyaDAOException(e);
         } finally {
             done.run();
+        }
+    }
+
+    /**
+     * Chunked, timestamp-exact deletion used while a transactional {@code TxLeaseFence} is active:
+     * re-checks lease ownership before every 1,000-cell flush so a stalled writer stops partway
+     * through a large graph drop instead of deleting newer committed cells.
+     */
+    private void deleteVisibleFenced(final String table, final Collection<KeyRange> ranges, final ScanSpec spec,
+            final List<IteratorSetting> iterators, final WriterOptions options)
+            throws TableNotFoundException, MutationsRejectedException {
+        try (BatchScanner scanner = client.createBatchScanner(table, authorizations(spec.auths()), spec.threads());
+                BatchWriter writer = client.createBatchWriter(table, batchWriterConfig(options))) {
+            scanner.setRanges(toRanges(ranges));
+            configure(scanner, spec, iterators);
+            final List<Mutation> pending = new ArrayList<>(FENCED_DELETE_BATCH);
+            for (final Entry<Key, Value> entry : scanner) {
+                final Key k = entry.getKey();
+                final Mutation m = new Mutation(k.getRowData().toArray());
+                final byte[] cv = k.getColumnVisibilityData().toArray();
+                final ColumnVisibility vis = cv.length == 0 ? EMPTY_CV : new ColumnVisibility(cv);
+                m.putDelete(k.getColumnFamilyData().toArray(), k.getColumnQualifierData().toArray(),
+                        vis, k.getTimestamp());
+                pending.add(m);
+                if (pending.size() >= FENCED_DELETE_BATCH) {
+                    org.tripatha.store.tx.TxLeaseFence.checkBeforeWrite();
+                    writer.addMutations(pending);
+                    writer.flush();
+                    pending.clear();
+                }
+            }
+            if (!pending.isEmpty()) {
+                org.tripatha.store.tx.TxLeaseFence.checkBeforeWrite();
+                writer.addMutations(pending);
+                writer.flush();
+            }
         }
     }
 

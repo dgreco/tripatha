@@ -550,8 +550,11 @@ final class SparqlOperations {
         }
     }
 
-    private static boolean isConflict(final Throwable t) {
+    static boolean isConflict(final Throwable t) {
         for (Throwable cur = t; cur != null; cur = cur.getCause()) {
+            if (cur instanceof org.tripatha.store.tx.TxOutcomeUnknownException) {
+                return false;
+            }
             if (cur instanceof org.eclipse.rdf4j.sail.SailConflictException
                     || cur instanceof org.tripatha.store.tx.TxConflictException) {
                 return true;
