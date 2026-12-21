@@ -22,7 +22,7 @@ under the License.
 
     <groupId>org.tripatha</groupId>
     <artifactId>tripatha</artifactId>
-    <version>1.2.1</version>
+    <version>1.2.2-SNAPSHOT</version>
     <packaging>pom</packaging>
 
     <name>Tripatha</name>
@@ -69,7 +69,7 @@ under the License.
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
         <!-- Fixed entry timestamps make the jars reproducible. -->
-        <project.build.outputTimestamp>2026-12-21T13:14:42Z</project.build.outputTimestamp>
+        <project.build.outputTimestamp>2026-12-21T13:14:44Z</project.build.outputTimestamp>
 
         <!-- Maven plugins: the versions the Apache parent POM 40 used. -->
         <version.maven-clean-plugin>3.5.0</version.maven-clean-plugin>
