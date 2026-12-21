@@ -491,6 +491,49 @@ footer a:hover { color: var(--fg); }
     </div>
   </section>
 
+  <section id="ingest" aria-labelledby="ingest-title">
+    <div class="wrap">
+      <div class="section-head">
+        <p class="eyebrow">Single-node insertion · offline bulk &amp; live HTTP POST (O56)</p>
+        <h2 id="ingest-title">886k triples/s offline bulk load. #1 on live HTTP POST.</h2>
+        <p>Every engine compared with the exact same ingestion mechanism: offline parallel bulk loaders on WatDiv 10.97M, and WAL-durable HTTP <code>POST</code> (<code>application/n-triples</code>) on 1M WatDiv triples — while Tripatha maintains labelled cells, three orders, cardinality/histogram stats, and its 16-shard entity index.</p>
+      </div>
+
+      <div class="race" id="race-ingest">
+        <article class="race-card">
+          <div><h3>Offline bulk load · 10.97M triples</h3><p class="sub">WatDiv SF100 <code>data.nt.gz</code>, parallel bulk loaders</p></div>
+          <div class="bars">
+            <div class="bar"><span class="who">QLever</span><div class="track"><div class="fill q" style="--w: 47.4%"></div></div><span class="val">9.0 s</span></div>
+            <div class="bar"><span class="who">Oxigraph</span><div class="track"><div class="fill o" style="--w: 57.9%"></div></div><span class="val">11.0 s</span></div>
+            <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 65.2%"></div></div><span class="val">12.4 s</span></div>
+            <div class="bar"><span class="who">Fuseki</span><div class="track"><div class="fill f" style="--w: 100%"></div></div><span class="val">19.0 s</span></div>
+          </div>
+          <p class="verdict"><em>886k triples/s</em> (<em>7×</em> faster than v1.2.1's 86 s), <em>0.75 GB</em> on disk (37% smaller than Oxigraph, <em>1.5×</em> faster than Fuseki)</p>
+        </article>
+        <article class="race-card">
+          <div><h3>Live HTTP POST · 1×1M triples</h3><p class="sub">single WAL-durable HTTP <code>POST</code> (QLever is offline-only)</p></div>
+          <div class="bars">
+            <div class="bar us"><span class="who">Tripatha*</span><div class="track"><div class="fill t" style="--w: 61.7%"></div></div><span class="val">4.21 s</span></div>
+            <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 79.5%"></div></div><span class="val">5.42 s</span></div>
+            <div class="bar"><span class="who">Oxigraph</span><div class="track"><div class="fill o" style="--w: 89.6%"></div></div><span class="val">6.11 s</span></div>
+            <div class="bar"><span class="who">Fuseki</span><div class="track"><div class="fill f" style="--w: 100%"></div></div><span class="val">6.82 s</span></div>
+          </div>
+          <p class="verdict"><em>184k/s</em> with 16-shard entity index (*<em>238k/s</em> with 3 indexes) — ahead of Oxigraph (164k/s) and Fuseki (147k/s)</p>
+        </article>
+        <article class="race-card">
+          <div><h3>Live HTTP POST · 10×100k batched</h3><p class="sub">10 sequential 100k-triple HTTP <code>POST</code>s with full WAL</p></div>
+          <div class="bars">
+            <div class="bar"><span class="who">Oxigraph</span><div class="track"><div class="fill o" style="--w: 75.5%"></div></div><span class="val">6.00 s</span></div>
+            <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 75.6%"></div></div><span class="val">6.01 s</span></div>
+            <div class="bar"><span class="who">Fuseki</span><div class="track"><div class="fill f" style="--w: 100%"></div></div><span class="val">7.95 s</span></div>
+          </div>
+          <p class="verdict"><em>167k triples/s</em> — ties Oxigraph and beats Fuseki by <em>1.32×</em> (1.84× faster than v1.2.1's 11.08 s)</p>
+        </article>
+      </div>
+      <p class="score-note" style="margin-top: 22px; max-width: 78ch">Offline bulk load (<span style="font-family: var(--mono)">tripatha.loader/compare.sh</span>, WatDiv SF100 <code>10,974,325</code> triples, same 12-core Apple Silicon NVMe machine): QLever <code>qlever-index</code> <strong>9 s</strong> (0.28 GB), Oxigraph <code>oxigraph load + optimize</code> <strong>11 s</strong> (1.22 GB), Tripatha <code>RocksBulkFileLoader</code> (<code>O56a</code>, parallel N-Triples parse + SIMD LCP radix sort + LZ4 <code>SstFileWriter</code> + <code>ingestExternalFile</code>) <strong>12.38 s</strong> (<code>886k triples/s</code>, <strong>0.75 GB</strong>), Fuseki <code>tdb2.tdbloader --loader=parallel + tdb2.tdbstats</code> <strong>19 s</strong> (1.38 GB). Live HTTP <code>POST</code> (<span style="font-family: var(--mono)">tripatha.loader/live-ingest-bench.sh</span>, <code>1,000,000</code> WatDiv N-Triples, 122 MB, exact post-ingest <code>COUNT(*)</code> verified): Tripatha <code>RocksLiveIngest</code> (<code>O56b</code>, parallel chunk parsing + direct off-heap <code>WriteBatch</code>es with WAL) hits <strong>5.42 s</strong> (<code>184k/s</code> on both JVM and GraalVM PGO native binary; <strong>4.21 s</strong> / <code>238k/s</code> with <code>entity=false</code>) vs Oxigraph <strong>6.11 s</strong> and Fuseki <strong>6.82 s</strong>. <a href="https://github.com/dgreco/tripatha/blob/main/PERFORMANCE-REVIEW.md#phase-837-single-instance-rocksdb-insertion-acceleration-o56-parallel-sst-bulk-loader-124-s--886k-tripless-on-watdiv-1097m--live-parallel-http-wal-ingestion-184k238k-tripless">Full ingest details</a>.</p>
+    </div>
+  </section>
+
   <section id="cluster" aria-labelledby="cluster-title">
     <div class="wrap">
       <div class="section-head">
