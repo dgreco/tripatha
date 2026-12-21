@@ -69,6 +69,8 @@ final class RocksDatabase {
     private final UInt64AddOperator add;
     private final ColumnFamilyHandle metadata;
     private final Map<String, ColumnFamilyHandle> families = new ConcurrentHashMap<>();
+    /** Monotonic counter bumped whenever a column family is dropped/recreated so writers can cache handles safely. */
+    private volatile long familyGeneration;
     /** Split points given to tables in this process (a RocksDB table has none of its own). */
     private final Map<String, java.util.SortedSet<byte[]>> splitHints = new ConcurrentHashMap<>();
     private final Map<String, TableKind> kinds = new ConcurrentHashMap<>();
@@ -99,11 +101,19 @@ final class RocksDatabase {
     private RocksDatabase(final Path directory) {
         this.directory = directory;
         this.add = new UInt64AddOperator();
+        final int bgJobs = Math.max(4, Math.min(8, Runtime.getRuntime().availableProcessors()));
         // Every table has the add operator: it only acts on counter tables, the only ones written
         // with merges, and one set of options lets the database reopen without knowing each kind.
         this.familyOptions = new ColumnFamilyOptions().setMergeOperator(add)
-                .setCompressionType(CompressionType.LZ4_COMPRESSION);
-        this.dbOptions = new DBOptions().setCreateIfMissing(true).setCreateMissingColumnFamilies(true);
+                .setCompressionType(CompressionType.LZ4_COMPRESSION)
+                .setWriteBufferSize(64L * 1024 * 1024)
+                .setMaxWriteBufferNumber(4)
+                .setLevel0FileNumCompactionTrigger(4);
+        this.dbOptions = new DBOptions().setCreateIfMissing(true).setCreateMissingColumnFamilies(true)
+                .setMaxBackgroundJobs(bgJobs)
+                .setIncreaseParallelism(bgJobs)
+                .setAllowConcurrentMemtableWrite(true)
+                .setEnablePipelinedWrite(true);
         try {
             final List<byte[]> names;
             try (Options options = new Options()) {
@@ -197,6 +207,10 @@ final class RocksDatabase {
 
     // ------------------------------------------------------------------ tables
 
+    long familyGeneration() {
+        return familyGeneration;
+    }
+
     /** The column family of a table. */
     ColumnFamilyHandle family(final String table) {
         final ColumnFamilyHandle family = families.get(table);
@@ -233,6 +247,7 @@ final class RocksDatabase {
             db.put(metadata, kindKey(table), kind.name().getBytes(StandardCharsets.UTF_8));
             families.put(table, db.createColumnFamily(new ColumnFamilyDescriptor(name(table), familyOptions)));
             kinds.put(table, kind);
+            familyGeneration++;
             return true;
         } catch (final RocksDBException e) {
             throw new RyaDAOException(e);
@@ -249,6 +264,7 @@ final class RocksDatabase {
             db.delete(metadata, kindKey(table));
             kinds.remove(table);
             retired.add(family);
+            familyGeneration++;
         } catch (final RocksDBException e) {
             throw new RyaDAOException(e);
         }
@@ -261,6 +277,7 @@ final class RocksDatabase {
             db.dropColumnFamily(family);
             retired.add(family);
             families.put(table, db.createColumnFamily(new ColumnFamilyDescriptor(name(table), familyOptions)));
+            familyGeneration++;
         } catch (final RocksDBException e) {
             throw new RyaDAOException(e);
         }

@@ -219,6 +219,9 @@ final class SparqlOperations {
         final RyaDAO<?> dao = sail.getRyaDAO();
         final String cvString = visibility != null ? visibility : sail.getConf().getCv();
         final byte[] cv = cvString == null ? null : cvString.getBytes(StandardCharsets.UTF_8);
+        if (RDFFormat.NTRIPLES.equals(format) || RDFFormat.NQUADS.equals(format)) {
+            return ingestFastLines(dao, input, format, targetGraph, forceGraph, cv);
+        }
         final List<RyaStatement> batch = new ArrayList<>(Math.min(INGEST_BATCH_SIZE, 4096));
         final long[] count = { 0L };
         final RDFParser parser = Rio.createParser(format);
@@ -255,6 +258,60 @@ final class SparqlOperations {
         } catch (final RDFParseException e) {
             throw new SparqlRequestException(HttpStatus.BAD_REQUEST, "Malformed " + format.getName() + ": " + e.getMessage());
         }
+    }
+
+    /**
+     * Fast N-Triples / N-Quads streaming path for {@code POST /sparql/data} using
+     * {@link org.tripatha.store.bulk.FastNTriplesParser} (zero per-line RDF4J allocations,
+     * Rio fallback for RDF 1.2 triple terms or exotic syntax).
+     */
+    private long ingestFastLines(final RyaDAO<?> dao, final InputStream input, final RDFFormat format,
+            final IRI targetGraph, final boolean forceGraph, final byte[] cv) throws IOException {
+        final org.tripatha.api.domain.RyaIRI ryaGraph = RdfToRyaConversions.convertResource(targetGraph);
+        final RDFParser rioFallback = Rio.createParser(format);
+        final java.util.function.Function<String, RyaStatement> fallback = line -> {
+            final RyaStatement[] out = { null };
+            rioFallback.setRDFHandler(new AbstractRDFHandler() {
+                @Override
+                public void handleStatement(final Statement st) {
+                    out[0] = RdfToRyaConversions.convertStatement(st);
+                }
+            });
+            try {
+                rioFallback.parse(new java.io.StringReader(line), "");
+            } catch (final RDFParseException e) {
+                throw new SparqlRequestException(HttpStatus.BAD_REQUEST,
+                        "Malformed " + format.getName() + ": " + e.getMessage());
+            } catch (final IOException e) {
+                throw new java.io.UncheckedIOException(e);
+            }
+            return out[0];
+        };
+        if (dao instanceof org.tripatha.store.RyaStoreDAO storeDao) {
+            final long fastCount = storeDao.ingestLines(input, ryaGraph, forceGraph, cv, fallback);
+            if (fastCount >= 0L) {
+                resultCache.invalidate();
+                return fastCount;
+            }
+        }
+        final List<RyaStatement> batch = new ArrayList<>(Math.min(INGEST_BATCH_SIZE, 8192));
+        final long[] count = { 0L };
+        org.tripatha.store.bulk.FastNTriplesParser.readLineChunks(input, 2 << 20, chunk ->
+                org.tripatha.store.bulk.FastNTriplesParser.parseChunk(chunk, ryaGraph, forceGraph, cv, fallback, st -> {
+                    batch.add(st);
+                    count[0]++;
+                    if (batch.size() >= INGEST_BATCH_SIZE) {
+                        dao.add(batch.iterator());
+                        batch.clear();
+                    }
+                }));
+        if (!batch.isEmpty()) {
+            dao.add(batch.iterator());
+            batch.clear();
+        }
+        dao.flush();
+        resultCache.invalidate();
+        return count[0];
     }
 
     /**

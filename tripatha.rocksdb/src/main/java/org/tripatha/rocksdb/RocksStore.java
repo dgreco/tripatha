@@ -15,18 +15,25 @@
  */
 package org.tripatha.rocksdb;
 
+import java.io.IOException;
+import java.io.InputStream;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 import java.util.SortedSet;
+import java.util.function.Function;
 
 import org.rocksdb.RocksDBException;
 import org.rocksdb.WriteBatch;
 import org.rocksdb.WriteOptions;
 
+import org.tripatha.api.domain.RyaIRI;
+import org.tripatha.api.domain.RyaStatement;
 import org.tripatha.api.persist.RyaDAOException;
+import org.tripatha.store.StoreRdfConfiguration;
+import org.tripatha.store.bulk.FastStreamIngester;
 import org.tripatha.store.spi.BulkImport;
 import org.tripatha.store.spi.Capabilities;
 import org.tripatha.store.spi.Cell;
@@ -59,7 +66,7 @@ import org.tripatha.store.trace.TracedScans;
  *       JVM share the open database.</li>
  * </ul>
  */
-public final class RocksStore implements Store {
+public final class RocksStore implements Store, FastStreamIngester {
     /** The backend's id. */
     public static final String ID = "rocksdb";
 
@@ -84,6 +91,17 @@ public final class RocksStore implements Store {
     /** The directory the store is in. */
     public Path directory() {
         return database.directory();
+    }
+
+    RocksDatabase database() {
+        return database;
+    }
+
+    @Override
+    public long ingestLines(final StoreRdfConfiguration conf, final InputStream input, final RyaIRI defaultGraph,
+            final boolean forceGraph, final byte[] visibility, final Function<String, RyaStatement> fallback)
+            throws IOException {
+        return RocksLiveIngest.ingestLines(database, conf, input, defaultGraph, forceGraph, visibility, fallback);
     }
 
     /** Writes a table's memory to disk and fully compacts it. */
