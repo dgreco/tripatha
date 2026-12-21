@@ -4083,3 +4083,5 @@ To prevent lost updates across overlapping authorizations while keeping disjoint
 **Explicit operational boundaries:**
 - **`tx.journal=false`:** disables `<prefix>txlog` WAL durability; a writer crashing mid-apply cannot be recovered and may leave a half-applied commit visible to readers. Keep `journal=true` (default) whenever ACIDity is required.
 - **Bulk & large streaming writes:** `tripatha.loader`, `tripatha.spark`, streaming `POST /sparql/data`, and `PUT /sparql/data` payloads reaching `tx.max-buffer` (`100,000` triples by default) bypass the transaction buffer for bulk throughput, so concurrent readers can observe those bulk loads in progress.
+- **Accumulo scan consistency:** `tripatha.tx.enabled=true` cannot be combined with `tripatha.accumulo.scan-consistency=eventual` (rejected in both `RyaProperties` and `RyaStoreDAO.init()`, and `AccumuloStore` always forces `IMMEDIATE` on `<prefix>txlog` scans).
+- **Mixed-version upgrades:** servers running `<= 1.2.5` do not read `act:` slots or clear `tx:s:` journal slots, so `<= 1.2.5` and `1.2.6+` servers must not share a transactional store (stop all servers before upgrading).

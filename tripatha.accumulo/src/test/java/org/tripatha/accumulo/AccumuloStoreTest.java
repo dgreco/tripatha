@@ -104,16 +104,21 @@ public class AccumuloStoreTest {
 
         final AccumuloStore immediate = AccumuloStore.wrap(client);
         assertEquals(ScannerBase.ConsistencyLevel.IMMEDIATE, immediate.consistencyLevel());
+        assertEquals(false, immediate.eventualScans());
         immediate.scan("t", KeyRange.all(), ScanSpec.of(Auths.NONE)).close();
         immediate.batchScan("t", List.of(KeyRange.all()), ScanSpec.of(Auths.NONE)).close();
         assertEquals(List.of(), calls);
 
         final AccumuloStore eventual = AccumuloStore.wrap(client, ScannerBase.ConsistencyLevel.EVENTUAL);
         assertEquals(ScannerBase.ConsistencyLevel.EVENTUAL, eventual.consistencyLevel());
+        assertEquals(true, eventual.eventualScans());
         eventual.scan("t", KeyRange.all(), ScanSpec.of(Auths.NONE)).close();
         eventual.batchScan("t", List.of(KeyRange.all()), ScanSpec.of(Auths.NONE)).close();
         eventual.intersect("t", List.of(new byte[] {'0'}), List.of(new byte[] {'a'}), ScanSpec.of(Auths.NONE)).close();
         eventual.deleteVisible("t", List.of(KeyRange.all()), ScanSpec.of(Auths.NONE), WriterOptions.DEFAULT);
+        // Transaction log tables must always scan with IMMEDIATE consistency even on an EVENTUAL store.
+        eventual.scan("rya_txlog", KeyRange.all(), ScanSpec.of(Auths.NONE)).close();
+        eventual.batchScan("rya_txlog", List.of(KeyRange.all()), ScanSpec.of(Auths.NONE)).close();
         assertEquals(List.of("Scanner:EVENTUAL", "BatchScanner:EVENTUAL", "BatchScanner:EVENTUAL"), calls);
     }
 

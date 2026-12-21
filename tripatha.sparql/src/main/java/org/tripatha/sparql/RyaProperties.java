@@ -121,6 +121,9 @@ public record RyaProperties(
                 final String consistency = accumulo.scanConsistency() == null ? "immediate" : accumulo.scanConsistency().trim();
                 Assert.isTrue("immediate".equalsIgnoreCase(consistency) || "eventual".equalsIgnoreCase(consistency),
                         "tripatha.accumulo.scan-consistency must be immediate or eventual");
+                Assert.isTrue(tx == null || !tx.enabled() || !"eventual".equalsIgnoreCase(consistency),
+                        "tripatha.tx.enabled=true cannot be combined with tripatha.accumulo.scan-consistency=eventual; "
+                                + "use tripatha.accumulo.scan-consistency=immediate for transactional stores");
             }
             case "hbase" -> {
                 Assert.hasText(hbase.labelsTable(), "tripatha.hbase.labels-table must be set");
