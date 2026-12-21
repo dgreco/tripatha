@@ -64,8 +64,11 @@ public final class TxJournal {
     private static final byte[] CQ_ENTRY = "entry".getBytes(StandardCharsets.UTF_8);
     private static final byte[] CQ_LEASE = "lease".getBytes(StandardCharsets.UTF_8);
     private static final byte[] FAILED_CF = "f".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] FAILED_CQ_ENTRY = "entry".getBytes(StandardCharsets.UTF_8);
     private static final byte[] FAILED_CQ_ERROR = "error".getBytes(StandardCharsets.UTF_8);
     private static final ScanSpec JOURNAL_FAMILY_SCAN = ScanSpec.builder(Auths.NONE).family(CF).build();
+    private static final ScanSpec ENTRY_COL_SCAN = ScanSpec.builder(Auths.NONE).column(CF, CQ_ENTRY).build();
+    private static final ScanSpec FAILED_ENTRY_SCAN = ScanSpec.builder(Auths.NONE).column(FAILED_CF, FAILED_CQ_ENTRY).build();
     private static final ScanSpec LEASE_COL_SCAN = ScanSpec.builder(Auths.NONE).column(CF, CQ_LEASE).build();
     private static final WriterOptions JOURNAL_WRITER = new WriterOptions(
             WriterOptions.DEFAULT.maxMemoryBytes(), WriterOptions.DEFAULT.maxLatencyMs(),
@@ -213,8 +216,17 @@ public final class TxJournal {
         }
         final Set<String> lockScopes = candidate.batch().effectiveLockScopes();
         final Set<String> bumpScopes = candidate.batch().effectiveBumpScopes();
-        final Set<String> allScopes = new LinkedHashSet<>(lockScopes);
-        allScopes.addAll(bumpScopes);
+        final Set<String> allScopes = new LinkedHashSet<>();
+        for (final String s : lockScopes) {
+            if (!TxLockManager.isAnyWriteScope(s)) {
+                allScopes.add(s);
+            }
+        }
+        for (final String s : bumpScopes) {
+            if (!TxLockManager.isAnyWriteScope(s)) {
+                allScopes.add(s);
+            }
+        }
 
         final String recoveryTxId = "recover:" + candidate.txId() + ":" + UUID.randomUUID();
         final TxLockManager.HeldLeases held = allScopes.isEmpty() ? null
@@ -272,7 +284,7 @@ public final class TxJournal {
                     try (TxLeaseFence.Guard ignored = held == null ? () -> {} : TxLeaseFence.attach(held)) {
                         applier.accept(fresh.batch());
                     } catch (final RuntimeException err) {
-                        if (isPermanentFailure(err)) {
+                        if (isPermanentFailure(err) && fresh.leaseExpiresAtMs() < System.currentTimeMillis()) {
                             quarantine(fresh.txId(), err);
                             return false;
                         }
@@ -299,6 +311,17 @@ public final class TxJournal {
         }
     }
 
+    /** Reads the raw preserved journal payload of a quarantined entry ({@code failed:<txId>}), or {@code null}. */
+    public byte[] readQuarantinedEntry(final String txId) {
+        final byte[] failedRow = ("failed:" + txId).getBytes(StandardCharsets.UTF_8);
+        try (CellScanner cells = store.scan(txLogTable, KeyRange.row(failedRow), FAILED_ENTRY_SCAN)) {
+            if (cells.hasNext()) {
+                return cells.next().value();
+            }
+            return null;
+        }
+    }
+
     private enum VersionState {
         NEEDS_REPLAY,
         ALREADY_APPLIED,
@@ -311,6 +334,9 @@ public final class TxJournal {
         }
         boolean anyAlreadyBumped = false;
         for (final Map.Entry<String, Long> e : preCommitVersions.entrySet()) {
+            if (TxLockManager.isAnyWriteScope(e.getKey())) {
+                continue;
+            }
             final long current = locks.readVersion(e.getKey());
             final long expected = e.getValue();
             if (current > expected + 1L) {
@@ -325,8 +351,10 @@ public final class TxJournal {
     }
 
     /**
-     * Returns {@code true} for permanent validation/encoding errors that can never succeed on
-     * retry (so the entry must be quarantined instead of poisoning all future writes).
+     * Returns {@code true} only for strictly permanent value/encoding rejections
+     * ({@code UnsupportedValueException} / {@code RyaTypeResolverException}) that can never
+     * succeed on replay. Broad runtime exceptions such as {@code IllegalArgumentException} are
+     * deliberately excluded so a transient/one-off bug never discards a committed transaction.
      */
     private static boolean isPermanentFailure(final Throwable t) {
         for (Throwable cur = t; cur != null; cur = cur.getCause()) {
@@ -334,8 +362,7 @@ public final class TxJournal {
                 return false;
             }
             if (cur instanceof org.tripatha.api.resolver.UnsupportedValueException
-                    || cur instanceof org.tripatha.api.resolver.RyaTypeResolverException
-                    || cur instanceof IllegalArgumentException) {
+                    || cur instanceof org.tripatha.api.resolver.RyaTypeResolverException) {
                 return true;
             }
         }
@@ -343,19 +370,31 @@ public final class TxJournal {
     }
 
     /**
-     * Moves an unrecoverable poison-pill journal entry out of {@code tx:<txId>} into
-     * {@code failed:<txId>} and logs it so it can never block subsequent commits or recoveries.
+     * Copies the full raw {@code tx:<txId>} record and error reason to {@code failed:<txId>} before
+     * deleting {@code tx:<txId>}, so no committed payload is ever lost and unrecoverable entries
+     * never block subsequent commits. Only deletes {@code tx:<txId>} if the copy succeeds.
      */
     private void quarantine(final String txId, final Throwable error) {
         final String reason = error.getMessage() == null ? error.getClass().getName() : error.getMessage();
-        log.error("Quarantining unrecoverable journaled transaction {} to failed:{}: {}", txId, txId, reason, error);
-        try {
-            final byte[] failedRow = ("failed:" + txId).getBytes(StandardCharsets.UTF_8);
-            store.compareAndSet(txLogTable, failedRow, FAILED_CF, FAILED_CQ_ERROR, null,
-                    reason.getBytes(StandardCharsets.UTF_8));
-        } catch (final RuntimeException ignored) {
-            // Best-effort dead-letter record; removing tx:<txId> below is what unblocks writers.
+        log.error("Quarantining unrecoverable expired transaction {} to failed:{}: {}", txId, txId, reason, error);
+        byte[] rawEntry = null;
+        try (CellScanner cells = store.scan(txLogTable, KeyRange.row(txRow(txId)), ENTRY_COL_SCAN)) {
+            if (cells.hasNext()) {
+                rawEntry = cells.next().value();
+            }
         }
+        if (rawEntry == null) {
+            return;
+        }
+        final byte[] failedRow = ("failed:" + txId).getBytes(StandardCharsets.UTF_8);
+        final boolean savedEntry = store.compareAndSet(txLogTable, failedRow, FAILED_CF, FAILED_CQ_ENTRY,
+                null, rawEntry);
+        if (!savedEntry && readQuarantinedEntry(txId) == null) {
+            log.error("Failed to persist quarantined payload for {}; leaving tx:{} intact", txId, txId);
+            return;
+        }
+        store.compareAndSet(txLogTable, failedRow, FAILED_CF, FAILED_CQ_ERROR, null,
+                reason.getBytes(StandardCharsets.UTF_8));
         markComplete(txId);
     }
 
@@ -391,8 +430,13 @@ public final class TxJournal {
         return out;
     }
 
-    private void emitIfValid(final byte[] row, final byte[] val, final long renewedExpiry, final boolean onlyExpired,
-            final long nowMs, final List<PendingEntry> out) {
+    /**
+     * Decodes a pending entry during read-only scans. Never deletes or quarantines entries here:
+     * entries in an unknown/newer format version (rolling upgrades) or unexpired entries are left
+     * completely untouched.
+     */
+    private static void emitIfValid(final byte[] row, final byte[] val, final long renewedExpiry,
+            final boolean onlyExpired, final long nowMs, final List<PendingEntry> out) {
         if (val == null || val.length <= HEADER_BYTES || val[0] != STATUS_COMMITTED) {
             return;
         }
@@ -405,14 +449,22 @@ public final class TxJournal {
             return;
         }
         final byte[] payload = Arrays.copyOfRange(val, HEADER_BYTES, val.length);
+        if (!TxSerializer.isKnownFormatVersion(payload)) {
+            final String txId = row.length > TX_PREFIX.length
+                    ? new String(row, TX_PREFIX.length, row.length - TX_PREFIX.length, StandardCharsets.UTF_8)
+                    : "<unknown>";
+            log.warn("Skipping journal entry {} with unsupported/newer format version {}; leaving intact",
+                    txId, payload[0] & 0xFF);
+            return;
+        }
         try {
             final TxBatch batch = TxSerializer.deserialize(payload);
             out.add(new PendingEntry(batch.txId(), createdAt, effectiveExpiry, batch));
         } catch (final RuntimeException corrupt) {
             final String txId = row.length > TX_PREFIX.length
                     ? new String(row, TX_PREFIX.length, row.length - TX_PREFIX.length, StandardCharsets.UTF_8)
-                    : "corrupt";
-            quarantine(txId, corrupt);
+                    : "<unknown>";
+            log.error("Skipping unreadable journal entry {} during scan: {}", txId, corrupt.getMessage());
         }
     }
 

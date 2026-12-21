@@ -96,7 +96,24 @@ public record TxBatch(
         if (!bumpScopes.isEmpty()) {
             return new LinkedHashSet<>(bumpScopes);
         }
-        return effectiveLockScopes();
+        final Set<String> scopes = effectiveLockScopes();
+        if (!scopes.isEmpty()) {
+            final LinkedHashSet<String> visibilities = new LinkedHashSet<>();
+            for (final Entry entry : entries) {
+                if (entry instanceof Add add) {
+                    visibilities.add(visibilityOf(add.statement()));
+                } else if (entry instanceof Delete del) {
+                    visibilities.add(visibilityOf(del.statement()));
+                }
+            }
+            if (visibilities.isEmpty()) {
+                visibilities.add("");
+            }
+            for (final String vis : visibilities) {
+                scopes.add(TxLockManager.anyWriteScope(vis));
+            }
+        }
+        return scopes;
     }
 
     private Set<String> inferGraphScopes() {

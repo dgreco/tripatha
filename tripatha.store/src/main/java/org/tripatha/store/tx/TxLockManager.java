@@ -114,6 +114,17 @@ public final class TxLockManager {
         return "all\u0001" + vis;
     }
 
+    /**
+     * Version-only write-generation scope bumped on every commit for {@code visibility} (never
+     * locked), allowing queries that read across variable or unspecified graphs ({@code GRAPH ?g}
+     * or unscoped {@code SELECT}/{@code getStatements}) to detect concurrent commits to any graph
+     * without introducing lock contention between disjoint named graphs.
+     */
+    public static String anyWriteScope(final String visibility) {
+        final String vis = visibility == null ? "" : visibility;
+        return "any\u0001" + vis;
+    }
+
     /** Scope key for one subject IRI, scoped by visibility. */
     public static String subjectScope(final RyaIRI subject, final String visibility) {
         final String vis = visibility == null ? "" : visibility;
@@ -123,6 +134,11 @@ public final class TxLockManager {
     /** Returns whether {@code scopeKey} is a wildcard {@code all:<vis>} scope. */
     public static boolean isWildcardScope(final String scopeKey) {
         return scopeKind(scopeKey) == 'a';
+    }
+
+    /** Returns whether {@code scopeKey} is a version-only {@code any:<vis>} write-generation scope. */
+    public static boolean isAnyWriteScope(final String scopeKey) {
+        return scopeKey.startsWith("any\u0001");
     }
 
     /**
@@ -474,15 +490,15 @@ public final class TxLockManager {
 
     private void bumpSingleVersion(final String key) {
         final byte[] row = verRow(key);
-        final long current = readVersion(key);
-        final byte[] expected = current == 0L ? null : encodeLong(current);
-        final byte[] next = encodeLong(current + 1L);
-        if (!store.compareAndSet(txLogTable, row, VER_CF, VER_CQ, expected, next)) {
-            // Retry once in case a concurrent non-overlapping lease touched an auxiliary scope.
-            final long reread = readVersion(key);
-            store.compareAndSet(txLogTable, row, VER_CF, VER_CQ,
-                    reread == 0L ? null : encodeLong(reread), encodeLong(reread + 1L));
+        for (int attempt = 0; attempt < 32; attempt++) {
+            final long current = readVersion(key);
+            final byte[] expected = current == 0L ? null : encodeLong(current);
+            final byte[] next = encodeLong(current + 1L);
+            if (store.compareAndSet(txLogTable, row, VER_CF, VER_CQ, expected, next)) {
+                return;
+            }
         }
+        throw new TxConflictException("Failed to advance optimistic version for " + describe(key) + " after 32 attempts");
     }
 
     /**
