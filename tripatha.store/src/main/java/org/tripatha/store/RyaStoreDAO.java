@@ -247,6 +247,11 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
             }
             indexes = new IndexManager(store, conf, writer, storeCreated, initialSplits);
             txCoordinator = new TxCoordinator(store, tables.getTxLog());
+            if (conf.isTxEnabled() && store.eventualScans()) {
+                throw new RyaDAOException(
+                        "Transactions (tx.enabled=true) cannot be combined with eventual scan consistency "
+                                + "(accumulo.scan-consistency=eventual); use immediate scan consistency");
+            }
             if (conf.isTxEnabled() && writesRefused == null) {
                 txCoordinator.ensureTable();
                 if (conf.isTxJournal()) {

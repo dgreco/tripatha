@@ -473,6 +473,7 @@ tripatha:
   - `GET /admin/tx/status` — inspect active transaction settings, snapshot support, and any pending/expired journal entries.
   - `POST /admin/tx/recover?expiredOnly=true` — trigger immediate crash recovery of surviving `<prefix>txlog` entries.
 - **Bulk ingest:** `tripatha.loader`, `tripatha.spark`, streaming `POST /sparql/data`, and large `PUT /sparql/data` payloads reaching `tx.max-buffer` (`100,000` triples by default) bypass the transaction buffer for maximum throughput, so concurrent readers may observe those bulk writes while they are in progress.
+- **Accumulo scan consistency & upgrades:** `tripatha.tx.enabled=true` requires `tripatha.accumulo.scan-consistency=immediate` (combining transactions with `eventual` scan servers is rejected at startup). Do not run `<= 1.2.5` and `1.2.6+` servers simultaneously against the same transactional store (stop all servers before upgrading so the bounded `act:` and `tx:s:` slots are not mixed with older lock/journal formats).
 
 ---
 

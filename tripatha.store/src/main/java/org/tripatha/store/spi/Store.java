@@ -149,6 +149,15 @@ public interface Store extends AutoCloseable {
     }
 
     /**
+     * Whether scans on this store may serve eventually-consistent (stale) data, such as Accumulo
+     * {@code accumulo.scan-consistency=eventual} scan servers. Transactional mode
+     * ({@code tx.enabled=true}) requires immediate consistency and refuses to initialize when true.
+     */
+    default boolean eventualScans() {
+        return false;
+    }
+
+    /**
      * Whether this backend supports consistent point-in-time read snapshots via
      * {@link #openSnapshot()} (Level 4a Snapshot Isolation, e.g. native RocksDB {@code Snapshot}).
      */

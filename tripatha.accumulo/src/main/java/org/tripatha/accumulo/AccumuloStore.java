@@ -151,6 +151,11 @@ public final class AccumuloStore implements Store {
         return consistencyLevel;
     }
 
+    @Override
+    public boolean eventualScans() {
+        return consistencyLevel != ScannerBase.ConsistencyLevel.IMMEDIATE;
+    }
+
     /** Parses {@code immediate} (default when null or blank) or {@code eventual}. */
     public static ScannerBase.ConsistencyLevel parseConsistencyLevel(final String value) {
         if (value == null || value.isBlank()) {
@@ -212,7 +217,7 @@ public final class AccumuloStore implements Store {
         try {
             final Scanner scanner = client.createScanner(table, authorizations(spec.auths()));
             try {
-                if (consistencyLevel != ScannerBase.ConsistencyLevel.IMMEDIATE) {
+                if (consistencyLevel != ScannerBase.ConsistencyLevel.IMMEDIATE && !table.endsWith("txlog")) {
                     scanner.setConsistencyLevel(consistencyLevel);
                 }
                 scanner.setRange(toRange(range));
@@ -375,7 +380,7 @@ public final class AccumuloStore implements Store {
         try {
             final BatchScanner scanner = client.createBatchScanner(table, authorizations(spec.auths()), spec.threads());
             try {
-                if (consistencyLevel != ScannerBase.ConsistencyLevel.IMMEDIATE) {
+                if (consistencyLevel != ScannerBase.ConsistencyLevel.IMMEDIATE && !table.endsWith("txlog")) {
                     scanner.setConsistencyLevel(consistencyLevel);
                 }
                 scanner.setRanges(toRanges(ranges));
