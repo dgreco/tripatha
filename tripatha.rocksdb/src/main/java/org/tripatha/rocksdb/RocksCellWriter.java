@@ -95,10 +95,11 @@ final class RocksCellWriter implements CellWriter {
             batch.clear();
             approxBytes = 0;
             hasBufferedPuts = false;
-        } catch (final org.tripatha.store.tx.TxConflictException e) {
+        } catch (final RuntimeException | Error e) {
             discard();
             throw e;
         } catch (final RocksDBException e) {
+            discard();
             throw new RyaDAOException(e);
         }
     }
