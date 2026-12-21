@@ -394,7 +394,7 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
                 && statistics instanceof RdfCloudTripleStoreEvaluationStatistics<?> countedStats
                 ? countedStats::cachedPredicateObjectCount : null;
         final boolean bufferedReads = txBuffer != null && !txBuffer.isEmpty();
-        observeScopesForQuery(dataset);
+        observeScopesForQuery(tupleExpr, dataset, bindings);
         final TripleSource baseSource = new StoreTripleSource<>(queryConf, ryaDAO, hasMultiBlockReuse(tupleExpr), adaptiveStats);
         final TripleSource tripleSource = bufferedReads
                 ? new TransactionBuffer.BufferedTripleSource(baseSource, txBuffer) : baseSource;
@@ -697,11 +697,14 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
         if (txLockMode() == TxLockMode.SUBJECT) {
             if (subject != null) {
                 recordObservedVersion(TxLockManager.subjectScope(RdfToRyaConversions.convertResource(subject), vis));
+            } else {
+                recordObservedVersion(TxLockManager.anyWriteScope(vis));
             }
             return;
         }
         if (contexts == null || contexts.length == 0) {
-            recordObservedVersion(TxLockManager.graphScope(null, vis));
+            // Empty contexts in RDF4J reads across all graphs (default + every named graph).
+            recordObservedVersion(TxLockManager.anyWriteScope(vis));
         } else {
             for (final Resource ctx : distinct(contexts)) {
                 recordObservedVersion(TxLockManager.graphScope(
@@ -710,25 +713,118 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
         }
     }
 
-    private void observeScopesForQuery(final Dataset dataset) {
-        if (observedVersions == null || txLockMode() != TxLockMode.GRAPH) {
+    private void observeScopesForQuery(final TupleExpr tupleExpr, final Dataset dataset, final BindingSet bindings) {
+        if (observedVersions == null || txLockMode() == TxLockMode.NONE) {
             return;
         }
         final String vis = txVisibility();
-        if (dataset == null) {
-            recordObservedVersion(TxLockManager.graphScope(null, vis));
+        final TxLockMode mode = txLockMode();
+        if (mode == TxLockMode.SUBJECT) {
+            final boolean[] needsAny = {false};
+            tupleExpr.visit(new org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor<RuntimeException>() {
+                @Override
+                public void meet(final StatementPattern sp) {
+                    final Value subj = resolveVar(sp.getSubjectVar(), bindings);
+                    if (subj instanceof Resource res) {
+                        recordObservedVersion(TxLockManager.subjectScope(
+                                RdfToRyaConversions.convertResource(res), vis));
+                    } else {
+                        needsAny[0] = true;
+                    }
+                }
+
+                @Override
+                public void meet(final org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath path) {
+                    needsAny[0] = true;
+                    super.meet(path);
+                }
+
+                @Override
+                public void meet(final org.eclipse.rdf4j.query.algebra.ZeroLengthPath path) {
+                    needsAny[0] = true;
+                    super.meet(path);
+                }
+            });
+            if (needsAny[0]) {
+                recordObservedVersion(TxLockManager.anyWriteScope(vis));
+            }
             return;
         }
-        for (final IRI g : dataset.getDefaultGraphs()) {
-            final Resource norm = normalizeContext(g);
-            recordObservedVersion(TxLockManager.graphScope(
-                    norm == null ? null : RdfToRyaConversions.convertResource(norm), vis));
+
+        // GRAPH locking mode: inspect dataset AND every StatementPattern/path graph clause in the query AST.
+        final boolean hasDatasetDefault = dataset != null && !dataset.getDefaultGraphs().isEmpty();
+        final boolean hasDatasetNamed = dataset != null && !dataset.getNamedGraphs().isEmpty();
+        if (hasDatasetDefault) {
+            for (final IRI g : dataset.getDefaultGraphs()) {
+                final Resource norm = normalizeContext(g);
+                recordObservedVersion(TxLockManager.graphScope(
+                        norm == null ? null : RdfToRyaConversions.convertResource(norm), vis));
+            }
         }
-        for (final IRI g : dataset.getNamedGraphs()) {
-            final Resource norm = normalizeContext(g);
-            recordObservedVersion(TxLockManager.graphScope(
-                    norm == null ? null : RdfToRyaConversions.convertResource(norm), vis));
+        if (hasDatasetNamed) {
+            for (final IRI g : dataset.getNamedGraphs()) {
+                final Resource norm = normalizeContext(g);
+                recordObservedVersion(TxLockManager.graphScope(
+                        norm == null ? null : RdfToRyaConversions.convertResource(norm), vis));
+            }
         }
+
+        final boolean[] needsAnyGraph = {false};
+        final boolean[] sawPattern = {false};
+        tupleExpr.visit(new org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor<RuntimeException>() {
+            private void observePatternContext(final StatementPattern.Scope scope, final org.eclipse.rdf4j.query.algebra.Var ctxVar) {
+                sawPattern[0] = true;
+                if (scope == StatementPattern.Scope.NAMED_CONTEXTS) {
+                    final Value ctxVal = resolveVar(ctxVar, bindings);
+                    if (ctxVal instanceof Resource res) {
+                        final Resource norm = normalizeContext(res);
+                        recordObservedVersion(TxLockManager.graphScope(
+                                norm == null ? null : RdfToRyaConversions.convertResource(norm), vis));
+                    } else if (!hasDatasetNamed) {
+                        // Variable GRAPH ?g without an enumerated dataset named-graph list: any commit conflicts.
+                        needsAnyGraph[0] = true;
+                    }
+                } else if (!hasDatasetDefault) {
+                    // Unscoped default-context pattern with no FROM clause reads across all graphs in Tripatha.
+                    needsAnyGraph[0] = true;
+                }
+            }
+
+            @Override
+            public void meet(final StatementPattern sp) {
+                observePatternContext(sp.getScope(), sp.getContextVar());
+            }
+
+            @Override
+            public void meet(final org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath path) {
+                observePatternContext(path.getScope(), path.getContextVar());
+                super.meet(path);
+            }
+
+            @Override
+            public void meet(final org.eclipse.rdf4j.query.algebra.ZeroLengthPath path) {
+                observePatternContext(path.getScope(), path.getContextVar());
+                super.meet(path);
+            }
+        });
+        if (needsAnyGraph[0]) {
+            recordObservedVersion(TxLockManager.anyWriteScope(vis));
+        } else if (!sawPattern[0] && !hasDatasetDefault && !hasDatasetNamed) {
+            recordObservedVersion(TxLockManager.graphScope(null, vis));
+        }
+    }
+
+    private static Value resolveVar(final org.eclipse.rdf4j.query.algebra.Var var, final BindingSet bindings) {
+        if (var == null) {
+            return null;
+        }
+        if (var.hasValue()) {
+            return var.getValue();
+        }
+        if (bindings != null && var.getName() != null) {
+            return bindings.getValue(var.getName());
+        }
+        return null;
     }
 
     private void closeTxSnapshot() {
