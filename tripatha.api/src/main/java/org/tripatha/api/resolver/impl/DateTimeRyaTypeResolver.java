@@ -50,9 +50,14 @@ public class DateTimeRyaTypeResolver extends RyaTypeResolverImpl {
     }
 
     @Override
+    protected boolean preservesNonCanonicalLexicalForm() {
+        return true;
+    }
+
+    @Override
     protected String serializeData(String data) throws RyaTypeResolverException {
         try {
-            DateTime dateTime = DateTime.parse(data, XMLDATETIME_PARSER);
+            DateTime dateTime = XMLDATETIME_PARSER.withZoneUTC().parseDateTime(data.trim());
             Date value = dateTime.toDate();
             return DATE_STRING_TYPE_ENCODER.encode(value);
         } catch (TypeEncodingException e) {

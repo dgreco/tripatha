@@ -148,9 +148,12 @@ public class TripleTermResolverTest {
     }
 
     @Test
-    public void partsThatCannotBeEncodedAreRefused() {
+    public void partsThatCannotBeEncodedAreRefused() throws Exception {
         assertThrows(UnsupportedValueException.class, () -> new RyaTripleTerm(S, P, null));
-        assertThrows(UnsupportedValueException.class, () -> new RyaTripleTerm(S, P, new RyaType(XMLSchema.INTEGER, "not a number")));
+        assertThrows(UnsupportedValueException.class, () -> new RyaTripleTerm(S, P, new RyaIRI("urn:bad\u0000iri")));
+        // Ill-typed literals are valid RDF terms and round-trip via CustomDatatypeResolver inside triple terms.
+        final RyaTripleTerm illTyped = new RyaTripleTerm(S, P, new RyaType(XMLSchema.INTEGER, "not a number"));
+        assertEquals(illTyped, CONTEXT.deserialize(CONTEXT.serialize(illTyped)));
     }
 
     @Test

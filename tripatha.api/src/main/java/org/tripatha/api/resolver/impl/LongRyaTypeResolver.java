@@ -40,10 +40,15 @@ public class LongRyaTypeResolver extends RyaTypeResolverImpl {
     }
 
     @Override
+    protected boolean preservesNonCanonicalLexicalForm() {
+        return true;
+    }
+
+    @Override
     protected String serializeData(String data) throws
                                                 RyaTypeResolverException {
         try {
-            return LONG_STRING_TYPE_ENCODER.encode(Long.parseLong(data));
+            return LONG_STRING_TYPE_ENCODER.encode(Long.parseLong(data.trim()));
         } catch (NumberFormatException e) {
             throw new RyaTypeResolverException(
                     "Exception occurred serializing data[" + data + "]", e);

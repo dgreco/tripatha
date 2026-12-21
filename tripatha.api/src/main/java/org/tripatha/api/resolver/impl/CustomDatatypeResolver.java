@@ -38,6 +38,7 @@ import com.google.common.primitives.Bytes;
  */
 public class CustomDatatypeResolver extends RyaTypeResolverImpl {
     public static final int DT_LITERAL_MARKER = 8;
+    public static final int ESCAPED_DT_LITERAL_MARKER = 16;
 
     public CustomDatatypeResolver() {
         super((byte) DT_LITERAL_MARKER, null);
@@ -52,16 +53,28 @@ public class CustomDatatypeResolver extends RyaTypeResolverImpl {
             dataBuilder.append(LiteralLanguageUtils.LANGUAGE_DELIMITER);
             dataBuilder.append(validatedLanguage);
         }
-        // Combine data and language
-        final byte[] bytes = checkNoReservedBytes(serializeData(dataBuilder.toString()).getBytes(StandardCharsets.UTF_8));
+        final byte[] rawBytes = serializeData(dataBuilder.toString()).getBytes(StandardCharsets.UTF_8);
         final byte[] datatype = checkNoReservedBytes(ryaType.getDataType().stringValue().getBytes(StandardCharsets.UTF_8));
-        return new byte[][]{bytes, Bytes.concat(TYPE_DELIM_BYTES, datatype, TYPE_DELIM_BYTES, markerBytes)};
+        if (containsReservedBytes(rawBytes)) {
+            return new byte[][]{escapeReservedBytes(rawBytes),
+                    Bytes.concat(TYPE_DELIM_BYTES, datatype, TYPE_DELIM_BYTES, new byte[]{(byte) ESCAPED_DT_LITERAL_MARKER})};
+        }
+        return new byte[][]{rawBytes, Bytes.concat(TYPE_DELIM_BYTES, datatype, TYPE_DELIM_BYTES, markerBytes)};
     }
 
     @Override
     public byte[] serialize(final RyaType ryaType) throws RyaTypeResolverException {
         final byte[][] bytes = serializeType(ryaType);
         return Bytes.concat(bytes[0], bytes[1]);
+    }
+
+    @Override
+    public boolean deserializable(final byte[] bytes) {
+        if (bytes == null || bytes.length < 2 || bytes[bytes.length - 2] != TYPE_DELIM_BYTE) {
+            return false;
+        }
+        final byte m = bytes[bytes.length - 1];
+        return m == getMarkerByte() || m == (byte) ESCAPED_DT_LITERAL_MARKER;
     }
 
     @Override
@@ -75,7 +88,11 @@ public class CustomDatatypeResolver extends RyaTypeResolverImpl {
         if (indexOfType < 0 || (length - indexOfType) < 4) {
             throw new RyaTypeResolverException("Not a datatype literal");
         }
-        String data = deserializeData(new String(bytes, 0, indexOfType, StandardCharsets.UTF_8));
+        final boolean escaped = bytes[length - 1] == (byte) ESCAPED_DT_LITERAL_MARKER;
+        final String rawData = escaped
+                ? new String(unescapeReservedBytes(bytes, 0, indexOfType), StandardCharsets.UTF_8)
+                : new String(bytes, 0, indexOfType, StandardCharsets.UTF_8);
+        String data = deserializeData(rawData);
         rt.setDataType(SimpleValueFactory.getInstance().createIRI(new String(bytes, indexOfType + 1, (length - indexOfType) - 3, StandardCharsets.UTF_8)));
         if (RDF.LANGSTRING.equals(rt.getDataType())) {
             final int langDelimiterPos = data.lastIndexOf(LiteralLanguageUtils.LANGUAGE_DELIMITER);

@@ -470,6 +470,17 @@ final class SparqlOperations {
             final SimpleDataset dataset = new SimpleDataset();
             request.defaultGraphs().forEach(dataset::addDefaultGraph);
             request.namedGraphs().forEach(dataset::addNamedGraph);
+            if (operation instanceof Update) {
+                dataset.addDefaultRemoveGraph(org.eclipse.rdf4j.model.vocabulary.RDF4J.NIL);
+                dataset.setDefaultInsertGraph(org.eclipse.rdf4j.model.vocabulary.RDF4J.NIL);
+            }
+            operation.setDataset(dataset);
+        } else if (operation instanceof Update) {
+            // W3C SPARQL 1.1 Update: default-graph DELETE/INSERT targets only the default graph,
+            // not named graphs.
+            final SimpleDataset dataset = new SimpleDataset();
+            dataset.addDefaultRemoveGraph(org.eclipse.rdf4j.model.vocabulary.RDF4J.NIL);
+            dataset.setDefaultInsertGraph(org.eclipse.rdf4j.model.vocabulary.RDF4J.NIL);
             operation.setDataset(dataset);
         }
     }
