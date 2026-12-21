@@ -77,11 +77,29 @@ public final class TxLockManager {
     private static final byte[] LOCK_PREFIX = "lock:".getBytes(StandardCharsets.UTF_8);
     private static final byte[] LOCK_CF = "l".getBytes(StandardCharsets.UTF_8);
     private static final byte[] LOCK_CQ = "lease".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] ACT_PREFIX = "act:".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] ACT_OVERFLOW_PREFIX = "act:x:".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] ACT_CF = "a".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] ACT_CQ = "slot".getBytes(StandardCharsets.UTF_8);
+    private static final int ACTIVE_SLOT_COUNT = 32;
+    private static final byte[][] ACTIVE_SLOT_ROWS = new byte[ACTIVE_SLOT_COUNT][];
+    static {
+        for (int i = 0; i < ACTIVE_SLOT_COUNT; i++) {
+            ACTIVE_SLOT_ROWS[i] = String.format("act:%02d", i).getBytes(StandardCharsets.UTF_8);
+        }
+    }
     private static final byte[] EMPTY = new byte[0];
     private static final byte[] VER_CF = "v".getBytes(StandardCharsets.UTF_8);
     private static final byte[] VER_CQ = "ver".getBytes(StandardCharsets.UTF_8);
     private static final ScanSpec LOCK_SCAN = ScanSpec.builder(Auths.NONE).column(LOCK_CF, LOCK_CQ).build();
+    private static final ScanSpec ACT_SCAN = ScanSpec.builder(Auths.NONE).column(ACT_CF, ACT_CQ).build();
     private static final ScanSpec VER_SCAN = ScanSpec.builder(Auths.NONE).column(VER_CF, VER_CQ).build();
+
+    private record ActiveEntry(long expiresAtMs, String txId, Set<String> visibilities) {
+    }
+
+    private record ActiveSlot(byte[] row, byte[] value, boolean overflow, Set<String> visibilities) {
+    }
 
     private final Store store;
     private final String txLogTable;
@@ -257,16 +275,20 @@ public final class TxLockManager {
         final long now = System.currentTimeMillis();
         final long expiresAtMs = now + leaseMs;
         final byte[] mine = encodeLease(expiresAtMs, txId);
+        final Set<String> visibilities = new LinkedHashSet<>();
+        boolean acquiresAll = false;
+        for (final String key : sorted) {
+            visibilities.add(scopeVisibility(key));
+            if (scopeKind(key) == 'a') {
+                acquiresAll = true;
+            }
+        }
+        // Dekker ordering: publish active-lock slot BEFORE checking lock:all:<vis> so a concurrent
+        // wildcard CLEAR ALL or cross-graph commit scanning act: cannot miss this writer.
+        final ActiveSlot activeSlot = sorted.isEmpty()
+                ? null : claimActiveSlot(txId, visibilities, expiresAtMs, hasPendingJournal);
         try {
             // Check wildcard all-graphs lock for every visibility touched by non-wildcard scopes.
-            final Set<String> visibilities = new LinkedHashSet<>();
-            boolean acquiresAll = false;
-            for (final String key : sorted) {
-                visibilities.add(scopeVisibility(key));
-                if (scopeKind(key) == 'a') {
-                    acquiresAll = true;
-                }
-            }
             for (final String vis : visibilities) {
                 final String allKey = allGraphsScope(vis);
                 if (sorted.contains(allKey)) {
@@ -280,6 +302,7 @@ public final class TxLockManager {
                                 + " is currently locked by transaction " + holder);
                     }
                     if (hasPendingJournal.test(holder)) {
+                        releaseAll(held, activeSlot);
                         return new AcquireResult.NeedsRecovery(holder, allKey);
                     }
                 }
@@ -304,7 +327,7 @@ public final class TxLockManager {
                 final String existingTxId = decodeTxId(existing);
                 if (existingExpiry < System.currentTimeMillis()) {
                     if (hasPendingJournal.test(existingTxId)) {
-                        releaseAll(held);
+                        releaseAll(held, activeSlot);
                         return new AcquireResult.NeedsRecovery(existingTxId, key);
                     }
                     if (store.compareAndSet(txLogTable, row, LOCK_CF, LOCK_CQ, existing, mine)) {
@@ -318,16 +341,17 @@ public final class TxLockManager {
 
             // If acquiring an all-graphs lock, ensure no graph/subject lock of the same visibility is live or pending recovery.
             if (acquiresAll) {
-                final AcquireResult.NeedsRecovery conflictOrRecovery = checkExistingLocksForWildcard(sorted, hasPendingJournal);
+                final AcquireResult.NeedsRecovery conflictOrRecovery =
+                        checkExistingLocksForWildcard(sorted, txId, hasPendingJournal);
                 if (conflictOrRecovery != null) {
-                    releaseAll(held);
+                    releaseAll(held, activeSlot);
                     return conflictOrRecovery;
                 }
             }
 
-            return new AcquireResult.Acquired(new HeldLeases(txId, leaseMs, held, expiresAtMs));
+            return new AcquireResult.Acquired(new HeldLeases(txId, leaseMs, held, activeSlot, expiresAtMs));
         } catch (final RuntimeException e) {
-            releaseAll(held);
+            releaseAll(held, activeSlot);
             throw e;
         }
     }
@@ -344,16 +368,18 @@ public final class TxLockManager {
         final long now = System.currentTimeMillis();
         final long expiresAtMs = now + leaseMs;
         final byte[] mine = encodeLease(expiresAtMs, recoveryTxId);
+        final Set<String> visibilities = new LinkedHashSet<>();
+        boolean acquiresAll = false;
+        for (final String key : sorted) {
+            visibilities.add(scopeVisibility(key));
+            if (scopeKind(key) == 'a') {
+                acquiresAll = true;
+            }
+        }
+        final ActiveSlot activeSlot = sorted.isEmpty()
+                ? null : claimActiveSlot(recoveryTxId, visibilities, expiresAtMs, id -> false);
         try {
             // Do not recover a graph/subject transaction while a live wildcard all-graphs lock is held.
-            final Set<String> visibilities = new LinkedHashSet<>();
-            boolean acquiresAll = false;
-            for (final String key : sorted) {
-                visibilities.add(scopeVisibility(key));
-                if (scopeKind(key) == 'a') {
-                    acquiresAll = true;
-                }
-            }
             for (final String vis : visibilities) {
                 final String allKey = allGraphsScope(vis);
                 if (sorted.contains(allKey)) {
@@ -363,6 +389,7 @@ public final class TxLockManager {
                 if (existingAll != null && existingAll.length >= Long.BYTES
                         && decodeExpiry(existingAll) >= System.currentTimeMillis()
                         && (onlyExpired || !targetTxId.equals(decodeTxId(existingAll)))) {
+                    releaseAll(held, activeSlot);
                     return null;
                 }
             }
@@ -379,7 +406,7 @@ public final class TxLockManager {
                         held.put(row, mine);
                         continue;
                     }
-                    releaseAll(held);
+                    releaseAll(held, activeSlot);
                     return null;
                 }
                 final long existingExpiry = decodeExpiry(existing);
@@ -390,42 +417,38 @@ public final class TxLockManager {
                     held.put(row, mine);
                     continue;
                 }
-                releaseAll(held);
+                releaseAll(held, activeSlot);
                 return null;
             }
 
             // Do not recover a wildcard all-graphs transaction while any overlapping graph/subject lock is live.
-            if (acquiresAll && hasLiveOverlappingLock(sorted, targetTxId, onlyExpired)) {
-                releaseAll(held);
+            if (acquiresAll && hasLiveOverlappingLock(sorted, recoveryTxId, targetTxId, onlyExpired)) {
+                releaseAll(held, activeSlot);
                 return null;
             }
-            return new HeldLeases(recoveryTxId, leaseMs, held, expiresAtMs);
+            return new HeldLeases(recoveryTxId, leaseMs, held, activeSlot, expiresAtMs);
         } catch (final RuntimeException e) {
-            releaseAll(held);
+            releaseAll(held, activeSlot);
             throw e;
         }
     }
 
-    private boolean hasLiveOverlappingLock(final Set<String> acquiredScopes, final String targetTxId,
-            final boolean onlyExpired) {
-        try (CellScanner cells = store.scan(txLogTable, KeyRange.prefix(LOCK_PREFIX), LOCK_SCAN)) {
+    private boolean hasLiveOverlappingLock(final Set<String> acquiredScopes, final String selfTxId,
+            final String targetTxId, final boolean onlyExpired) {
+        final Set<String> wildcardVis = wildcardVisibilities(acquiredScopes);
+        if (wildcardVis.isEmpty()) {
+            return false;
+        }
+        final long now = System.currentTimeMillis();
+        try (CellScanner cells = store.scan(txLogTable, KeyRange.prefix(ACT_PREFIX), ACT_SCAN)) {
             while (cells.hasNext()) {
                 final Cell cell = cells.next();
-                final byte[] row = cell.row();
-                if (row.length <= LOCK_PREFIX.length) {
+                final ActiveEntry entry = decodeActiveEntry(cell.value());
+                if (entry == null || selfTxId.equals(entry.txId()) || !intersects(wildcardVis, entry.visibilities())) {
                     continue;
                 }
-                final String scope = new String(row, LOCK_PREFIX.length, row.length - LOCK_PREFIX.length,
-                        StandardCharsets.UTF_8);
-                if (acquiredScopes.contains(scope) || !scopesOverlap(acquiredScopes, List.of(scope))) {
-                    continue;
-                }
-                final byte[] val = cell.value();
-                if (val == null || val.length < Long.BYTES) {
-                    continue;
-                }
-                if (decodeExpiry(val) >= System.currentTimeMillis()
-                        && (onlyExpired || !targetTxId.equals(decodeTxId(val)))) {
+                if (entry.expiresAtMs() >= now
+                        && (onlyExpired || !targetTxId.equals(entry.txId()))) {
                     return true;
                 }
             }
@@ -434,31 +457,29 @@ public final class TxLockManager {
     }
 
     private AcquireResult.NeedsRecovery checkExistingLocksForWildcard(final Set<String> acquiredScopes,
-            final Predicate<String> hasPendingJournal) {
-        try (CellScanner cells = store.scan(txLogTable, KeyRange.prefix(LOCK_PREFIX), LOCK_SCAN)) {
+            final String selfTxId, final Predicate<String> hasPendingJournal) {
+        final Set<String> wildcardVis = wildcardVisibilities(acquiredScopes);
+        if (wildcardVis.isEmpty()) {
+            return null;
+        }
+        final long now = System.currentTimeMillis();
+        try (CellScanner cells = store.scan(txLogTable, KeyRange.prefix(ACT_PREFIX), ACT_SCAN)) {
             while (cells.hasNext()) {
                 final Cell cell = cells.next();
-                final byte[] row = cell.row();
-                if (row.length <= LOCK_PREFIX.length) {
-                    continue;
-                }
-                final String scope = new String(row, LOCK_PREFIX.length, row.length - LOCK_PREFIX.length,
-                        StandardCharsets.UTF_8);
-                if (acquiredScopes.contains(scope) || !scopesOverlap(acquiredScopes, List.of(scope))) {
-                    continue;
-                }
                 final byte[] val = cell.value();
-                if (val == null || val.length < Long.BYTES) {
+                final ActiveEntry entry = decodeActiveEntry(val);
+                if (entry == null || selfTxId.equals(entry.txId()) || !intersects(wildcardVis, entry.visibilities())) {
                     continue;
                 }
-                final String holder = decodeTxId(val);
-                if (decodeExpiry(val) >= System.currentTimeMillis()) {
-                    throw new TxConflictException("Transaction conflict: " + describe(scope)
-                            + " is currently locked by transaction " + holder);
+                if (entry.expiresAtMs() >= now) {
+                    throw new TxConflictException("Transaction conflict: concurrent commit "
+                            + entry.txId() + " holds an overlapping lock");
                 }
-                if (hasPendingJournal.test(holder)) {
-                    return new AcquireResult.NeedsRecovery(holder, scope);
+                if (hasPendingJournal.test(entry.txId())) {
+                    final String vis = firstIntersection(wildcardVis, entry.visibilities());
+                    return new AcquireResult.NeedsRecovery(entry.txId(), allGraphsScope(vis));
                 }
+                releaseActiveSlot(cell.row(), val, isOverflowRow(cell.row()));
             }
         }
         return null;
@@ -468,42 +489,31 @@ public final class TxLockManager {
      * Checks whether any other transaction currently holds a live lock (throws
      * {@link TxConflictException}) or an expired lock with a pending journal entry (returns its
      * {@code txId} for pre-commit recovery) on any scope whose visibility is in
-     * {@code visibilities}. Used when a committing transaction read across all graphs
-     * ({@code GRAPH ?g}, unscoped {@code SELECT}, {@code size()}, {@code getContextIDs()}) so it
-     * cannot commit a result computed from another transaction's half-applied write on a cluster.
+     * {@code visibilities}. Scans only the bounded {@code act:} active-lock registry (O(1) with
+     * respect to total historical graphs/subjects).
      */
     public String checkConcurrentLocksForVisibilities(final Set<String> visibilities, final String selfTxId,
             final Predicate<String> hasPendingJournal) {
         if (visibilities.isEmpty()) {
             return null;
         }
-        try (CellScanner cells = store.scan(txLogTable, KeyRange.prefix(LOCK_PREFIX), LOCK_SCAN)) {
+        final long now = System.currentTimeMillis();
+        try (CellScanner cells = store.scan(txLogTable, KeyRange.prefix(ACT_PREFIX), ACT_SCAN)) {
             while (cells.hasNext()) {
                 final Cell cell = cells.next();
-                final byte[] row = cell.row();
-                if (row.length <= LOCK_PREFIX.length) {
-                    continue;
-                }
                 final byte[] val = cell.value();
-                if (val == null || val.length < Long.BYTES) {
+                final ActiveEntry entry = decodeActiveEntry(val);
+                if (entry == null || selfTxId.equals(entry.txId()) || !intersects(visibilities, entry.visibilities())) {
                     continue;
                 }
-                final String holder = decodeTxId(val);
-                if (selfTxId.equals(holder)) {
-                    continue;
+                if (entry.expiresAtMs() >= now) {
+                    throw new TxConflictException("Transaction conflict: concurrent commit "
+                            + entry.txId() + " is in progress");
                 }
-                final String scope = new String(row, LOCK_PREFIX.length, row.length - LOCK_PREFIX.length,
-                        StandardCharsets.UTF_8);
-                if (!visibilities.contains(scopeVisibility(scope))) {
-                    continue;
+                if (hasPendingJournal.test(entry.txId())) {
+                    return entry.txId();
                 }
-                if (decodeExpiry(val) >= System.currentTimeMillis()) {
-                    throw new TxConflictException("Transaction conflict: concurrent commit " + holder
-                            + " is in progress on " + describe(scope));
-                }
-                if (hasPendingJournal.test(holder)) {
-                    return holder;
-                }
+                releaseActiveSlot(cell.row(), val, isOverflowRow(cell.row()));
             }
         }
         return null;
@@ -608,26 +618,181 @@ public final class TxLockManager {
     }
 
     /**
-     * Writes an already-expired lease directly for testing crash-abandoned lock takeover.
+     * Writes an already-expired (or test) lease directly for testing crash-abandoned lock takeover.
      */
     public void putLeaseForTest(final String scopeKey, final String txId, final long expiresAtMs) {
         final byte[] row = lockRow(scopeKey);
         final byte[] existing = readCell(row, LOCK_SCAN);
         store.compareAndSet(txLogTable, row, LOCK_CF, LOCK_CQ, existing, encodeLease(expiresAtMs, txId));
+        claimActiveSlot(txId, Set.of(scopeVisibility(scopeKey)), expiresAtMs, id -> false);
     }
 
-    private void releaseAll(final Map<byte[], byte[]> held) {
-        // Release in reverse order using CAS to EMPTY (not Delete) so rapid release->re-acquire
-        // within the same millisecond is never shadowed by an HBase DeleteColumn tombstone.
+    private ActiveSlot claimActiveSlot(final String txId, final Set<String> visibilities,
+            final long expiresAtMs, final Predicate<String> hasPendingJournal) {
+        final byte[] val = encodeActiveEntry(expiresAtMs, txId, visibilities);
+        final int start = Math.floorMod(txId.hashCode(), ACTIVE_SLOT_COUNT);
+        // Pass 1: fast path claiming a free (EMPTY or absent) fixed slot without touching expired ones.
+        for (int i = 0; i < ACTIVE_SLOT_COUNT; i++) {
+            final byte[] row = ACTIVE_SLOT_ROWS[(start + i) % ACTIVE_SLOT_COUNT];
+            if (store.compareAndSet(txLogTable, row, ACT_CF, ACT_CQ, EMPTY, val)) {
+                return new ActiveSlot(row, val, false, visibilities);
+            }
+            if (store.compareAndSet(txLogTable, row, ACT_CF, ACT_CQ, null, val)) {
+                return new ActiveSlot(row, val, false, visibilities);
+            }
+        }
+        // Pass 2: all fixed slots were occupied; reclaim any expired slot without a pending journal entry.
+        final long now = System.currentTimeMillis();
+        for (int i = 0; i < ACTIVE_SLOT_COUNT; i++) {
+            final byte[] row = ACTIVE_SLOT_ROWS[(start + i) % ACTIVE_SLOT_COUNT];
+            final byte[] existing = readCell(row, ACT_SCAN);
+            if (existing == null || existing.length == 0) {
+                if (store.compareAndSet(txLogTable, row, ACT_CF, ACT_CQ, existing, val)) {
+                    return new ActiveSlot(row, val, false, visibilities);
+                }
+                continue;
+            }
+            final ActiveEntry entry = decodeActiveEntry(existing);
+            if (entry != null && entry.expiresAtMs() < now && !hasPendingJournal.test(entry.txId())) {
+                if (store.compareAndSet(txLogTable, row, ACT_CF, ACT_CQ, existing, val)) {
+                    return new ActiveSlot(row, val, false, visibilities);
+                }
+            }
+        }
+        // Overflow (> ACTIVE_SLOT_COUNT simultaneous live commits): unique UUID row deleted on release.
+        final byte[] overflowRow = ("act:x:" + txId).getBytes(StandardCharsets.UTF_8);
+        store.compareAndSet(txLogTable, overflowRow, ACT_CF, ACT_CQ, null, val);
+        return new ActiveSlot(overflowRow, val, true, visibilities);
+    }
+
+    private void releaseActiveSlot(final byte[] row, final byte[] expectedVal, final boolean overflow) {
+        if (row == null) {
+            return;
+        }
+        try {
+            // Fixed slots reset to EMPTY (zero tombstones in RocksDB / zero HBase tombstone shadowing);
+            // overflow rows have unique UUID keys and are deleted outright.
+            store.compareAndSet(txLogTable, row, ACT_CF, ACT_CQ, expectedVal, overflow ? null : EMPTY);
+        } catch (final RuntimeException ignored) {
+            // Slot will expire naturally if the store is temporarily unreachable.
+        }
+    }
+
+    private void releaseAll(final Map<byte[], byte[]> held, final ActiveSlot activeSlot) {
+        // On RocksDB (sequence-numbered LSM, no same-ms Delete-masks-Put rule), delete lock:<scope>
+        // on release so dead lock rows never accumulate on disk and the next acquire succeeds in one CAS.
+        // On Accumulo and HBase (MVCC timestamp-ordered cells), reset to EMPTY so rapid
+        // release->re-acquire within the same millisecond is never shadowed by a Delete tombstone.
+        final byte[] releasedVal = "rocksdb".equals(store.backend()) ? null : EMPTY;
         final List<Map.Entry<byte[], byte[]>> entries = new ArrayList<>(held.entrySet());
         for (int i = entries.size() - 1; i >= 0; i--) {
             final Map.Entry<byte[], byte[]> e = entries.get(i);
             try {
-                store.compareAndSet(txLogTable, e.getKey(), LOCK_CF, LOCK_CQ, e.getValue(), EMPTY);
+                store.compareAndSet(txLogTable, e.getKey(), LOCK_CF, LOCK_CQ, e.getValue(), releasedVal);
             } catch (final RuntimeException ignored) {
                 // Lease will expire naturally if the store is temporarily unreachable.
             }
         }
+        if (activeSlot != null) {
+            releaseActiveSlot(activeSlot.row(), activeSlot.value(), activeSlot.overflow());
+        }
+    }
+
+    private static Set<String> wildcardVisibilities(final Set<String> scopes) {
+        final Set<String> vis = new LinkedHashSet<>();
+        for (final String s : scopes) {
+            if (scopeKind(s) == 'a') {
+                vis.add(scopeVisibility(s));
+            }
+        }
+        return vis;
+    }
+
+    private static boolean intersects(final Set<String> a, final Set<String> b) {
+        for (final String s : a) {
+            if (b.contains(s)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String firstIntersection(final Set<String> a, final Set<String> b) {
+        for (final String s : a) {
+            if (b.contains(s)) {
+                return s;
+            }
+        }
+        return "";
+    }
+
+    private static boolean isOverflowRow(final byte[] row) {
+        if (row == null || row.length <= ACT_OVERFLOW_PREFIX.length) {
+            return false;
+        }
+        for (int i = 0; i < ACT_OVERFLOW_PREFIX.length; i++) {
+            if (row[i] != ACT_OVERFLOW_PREFIX[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static byte[] encodeActiveEntry(final long expiresAtMs, final String txId,
+            final Set<String> visibilities) {
+        final byte[] idBytes = txId.getBytes(StandardCharsets.UTF_8);
+        final List<byte[]> visBytes = new ArrayList<>(visibilities.size());
+        int size = Long.BYTES + Integer.BYTES + idBytes.length + Integer.BYTES;
+        for (final String v : visibilities) {
+            final byte[] vb = (v == null ? "" : v).getBytes(StandardCharsets.UTF_8);
+            visBytes.add(vb);
+            size += Integer.BYTES + vb.length;
+        }
+        final ByteBuffer buf = ByteBuffer.allocate(size);
+        buf.putLong(expiresAtMs);
+        buf.putInt(idBytes.length);
+        buf.put(idBytes);
+        buf.putInt(visBytes.size());
+        for (final byte[] vb : visBytes) {
+            buf.putInt(vb.length);
+            buf.put(vb);
+        }
+        return buf.array();
+    }
+
+    private static ActiveEntry decodeActiveEntry(final byte[] raw) {
+        if (raw == null || raw.length < Long.BYTES + Integer.BYTES + Integer.BYTES) {
+            return null;
+        }
+        final ByteBuffer buf = ByteBuffer.wrap(raw);
+        final long expiresAtMs = buf.getLong();
+        final int idLen = buf.getInt();
+        if (idLen < 0 || idLen > buf.remaining()) {
+            return null;
+        }
+        final byte[] idBytes = new byte[idLen];
+        buf.get(idBytes);
+        if (buf.remaining() < Integer.BYTES) {
+            return null;
+        }
+        final int visCount = buf.getInt();
+        if (visCount < 0) {
+            return null;
+        }
+        final Set<String> vis = new LinkedHashSet<>(visCount);
+        for (int i = 0; i < visCount; i++) {
+            if (buf.remaining() < Integer.BYTES) {
+                return null;
+            }
+            final int vLen = buf.getInt();
+            if (vLen < 0 || vLen > buf.remaining()) {
+                return null;
+            }
+            final byte[] vb = new byte[vLen];
+            buf.get(vb);
+            vis.add(new String(vb, StandardCharsets.UTF_8));
+        }
+        return new ActiveEntry(expiresAtMs, new String(idBytes, StandardCharsets.UTF_8), vis);
     }
 
     private byte[] readCell(final byte[] row, final ScanSpec spec) {
@@ -709,6 +874,7 @@ public final class TxLockManager {
         private final String txId;
         private final long leaseMs;
         private final Map<byte[], byte[]> held;
+        private ActiveSlot activeSlot;
         private volatile long expiresAtMs;
         private volatile boolean released;
         private volatile boolean lost;
@@ -716,10 +882,11 @@ public final class TxLockManager {
         private LongConsumer onRenew;
 
         private HeldLeases(final String txId, final long leaseMs, final Map<byte[], byte[]> held,
-                final long expiresAtMs) {
+                final ActiveSlot activeSlot, final long expiresAtMs) {
             this.txId = txId;
             this.leaseMs = leaseMs;
             this.held = held;
+            this.activeSlot = activeSlot;
             this.expiresAtMs = expiresAtMs;
         }
 
@@ -805,6 +972,16 @@ public final class TxLockManager {
                     }
                     e.setValue(nextVal);
                 }
+                if (activeSlot != null) {
+                    final byte[] nextActive = encodeActiveEntry(newExpiry, txId, activeSlot.visibilities());
+                    if (!store.compareAndSet(txLogTable, activeSlot.row(), ACT_CF, ACT_CQ,
+                            activeSlot.value(), nextActive)) {
+                        lost = true;
+                        return false;
+                    }
+                    activeSlot = new ActiveSlot(activeSlot.row(), nextActive, activeSlot.overflow(),
+                            activeSlot.visibilities());
+                }
                 expiresAtMs = newExpiry;
                 final LongConsumer callback = onRenew;
                 if (callback != null) {
@@ -865,14 +1042,16 @@ public final class TxLockManager {
         public void close() {
             stopRenewal();
             final Map<byte[], byte[]> snapshot;
+            final ActiveSlot slotSnapshot;
             synchronized (stateLock) {
                 if (released) {
                     return;
                 }
                 released = true;
                 snapshot = new LinkedHashMap<>(held);
+                slotSnapshot = activeSlot;
             }
-            releaseAll(snapshot);
+            releaseAll(snapshot, slotSnapshot);
         }
     }
 }

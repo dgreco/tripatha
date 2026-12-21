@@ -934,7 +934,7 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
             final StoreRdfConfiguration storeConf = (StoreRdfConfiguration) conf;
             final TxLockMode mode = txLockMode();
             final TransactionBuffer.LockPlan plan = buffer.planLocks(
-                    mode, txLockLabels(), txWriteLabels(), conf.getTxMaxSubjectLocks());
+                    mode, txLockLabels(), txWriteLabels(), txReadLabels(), conf.getTxMaxSubjectLocks());
             final String txId = TxCoordinator.newTxId();
             try {
                 dao.txCoordinator().commit(txId, storeConf, plan.lockScopes(),

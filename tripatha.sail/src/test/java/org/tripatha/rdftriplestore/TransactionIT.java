@@ -1763,6 +1763,225 @@ public class TransactionIT extends RyaSailITBase {
         }
     }
 
+    /**
+     * Regression test for disjoint tenants replacing the same shared unlabelled triple at the same
+     * instant: tenant A (auths=[TENANT_A], cv=TENANT_A) and tenant B (auths=[TENANT_B], cv=TENANT_B)
+     * must serialize via lock escalation on the deleted unlabelled cell's visibility so both commits
+     * never succeed simultaneously (verified both with and without snapshots across 5 rounds).
+     */
+    @Test
+    public void tenantsReplacingSameUnlabelledTripleDetectConflict() throws Exception {
+        grantAuthorizations("TENANT_A", "TENANT_B");
+        for (final boolean useSnapshots : new boolean[] { true, false }) {
+            final org.tripatha.store.spi.Store store = useSnapshots ? getStore() : withoutSnapshots(getStore());
+            final StoreRdfConfiguration seedConf = txConf("graph");
+            final RdfCloudTripleStore<StoreRdfConfiguration> seedSail = RyaSailFactory.createSail(store, seedConf);
+            final SailRepository seedRepo = new SailRepository(seedSail);
+            seedRepo.init();
+
+            final StoreRdfConfiguration confA = txConf("graph");
+            confA.setAuths("TENANT_A");
+            confA.setCv("TENANT_A");
+            final RdfCloudTripleStore<StoreRdfConfiguration> sailA = RyaSailFactory.createSail(store, confA);
+            final SailRepository repoA = new SailRepository(sailA);
+            repoA.init();
+
+            final StoreRdfConfiguration confB = txConf("graph");
+            confB.setAuths("TENANT_B");
+            confB.setCv("TENANT_B");
+            final RdfCloudTripleStore<StoreRdfConfiguration> sailB = RyaSailFactory.createSail(store, confB);
+            final SailRepository repoB = new SailRepository(sailB);
+            repoB.init();
+
+            try {
+                for (int round = 0; round < 5; round++) {
+                    final int roundIdx = round;
+                    final IRI graph = VF.createIRI("urn:shared-unlabelled-" + useSnapshots + "-" + roundIdx);
+                    try (SailRepositoryConnection seed = seedRepo.getConnection()) {
+                        seed.begin();
+                        seed.clear(graph);
+                        seed.add(ALICE, STATE, VF.createLiteral("shared-initial"), graph);
+                        seed.commit();
+                    }
+
+                    final java.util.concurrent.CyclicBarrier barrier = new java.util.concurrent.CyclicBarrier(2);
+                    final java.util.concurrent.atomic.AtomicInteger successes =
+                            new java.util.concurrent.atomic.AtomicInteger();
+                    final java.util.concurrent.atomic.AtomicInteger conflicts =
+                            new java.util.concurrent.atomic.AtomicInteger();
+                    final java.util.concurrent.atomic.AtomicReference<Throwable> unexpected =
+                            new java.util.concurrent.atomic.AtomicReference<>();
+
+                    final Runnable replace = () -> {
+                        final boolean isA = Thread.currentThread().getName().endsWith("-A");
+                        final SailRepository repo = isA ? repoA : repoB;
+                        final String replacement = isA ? "from-A" : "from-B";
+                        try (SailRepositoryConnection c = repo.getConnection()) {
+                            c.begin();
+                            assertTrue(c.hasStatement(ALICE, STATE, VF.createLiteral("shared-initial"), false, graph));
+                            c.remove(ALICE, STATE, VF.createLiteral("shared-initial"), graph);
+                            c.add(ALICE, STATE, VF.createLiteral(replacement), graph);
+                            barrier.await(10, java.util.concurrent.TimeUnit.SECONDS);
+                            c.commit();
+                            successes.incrementAndGet();
+                        } catch (final RepositoryException err) {
+                            if (hasCause(err, SailConflictException.class)) {
+                                conflicts.incrementAndGet();
+                            } else {
+                                unexpected.compareAndSet(null, err);
+                            }
+                        } catch (final Throwable t) {
+                            unexpected.compareAndSet(null, t);
+                        }
+                    };
+
+                    final Thread tA = new Thread(replace, "tenant-race-A");
+                    final Thread tB = new Thread(replace, "tenant-race-B");
+                    tA.start();
+                    tB.start();
+                    tA.join(15_000L);
+                    tB.join(15_000L);
+
+                    assertEquals(null, unexpected.get(),
+                            () -> "Unexpected error (snapshots=" + useSnapshots + ", round=" + roundIdx + "): "
+                                    + unexpected.get());
+                    assertTrue(successes.get() == 1 && conflicts.get() == 1,
+                            () -> "Expected exactly 1 success and 1 conflict (snapshots=" + useSnapshots
+                                    + ", round=" + roundIdx + "), got successes=" + successes.get()
+                                    + ", conflicts=" + conflicts.get());
+                }
+            } finally {
+                repoB.shutDown();
+                repoA.shutDown();
+                seedRepo.shutDown();
+            }
+        }
+    }
+
+    /**
+     * Regression test for stale write after a labelled client clears a graph containing unlabelled
+     * data: an unlabelled client reads a triple in G1, a client with label TENANT_A clears G1
+     * (deleting visible unlabelled triples as well), and the unlabelled client's subsequent commit
+     * attempting to write its old value back must fail with {@link SailConflictException}.
+     */
+    @Test
+    public void unlabelledClientConflictsAfterLabelledClientClearsGraph() {
+        grantAuthorizations("TENANT_A");
+        final StoreRdfConfiguration unlabelledConf = txConf("graph");
+        final RdfCloudTripleStore<StoreRdfConfiguration> unlabelledSail =
+                RyaSailFactory.createSail(getStore(), unlabelledConf);
+        final SailRepository unlabelledRepo = new SailRepository(unlabelledSail);
+        unlabelledRepo.init();
+
+        final StoreRdfConfiguration tenantAConf = txConf("graph");
+        tenantAConf.setAuths("TENANT_A");
+        tenantAConf.setCv("TENANT_A");
+        final RdfCloudTripleStore<StoreRdfConfiguration> tenantASail =
+                RyaSailFactory.createSail(getStore(), tenantAConf);
+        final SailRepository tenantARepo = new SailRepository(tenantASail);
+        tenantARepo.init();
+
+        try {
+            try (SailRepositoryConnection seed = unlabelledRepo.getConnection()) {
+                seed.begin();
+                seed.add(ALICE, STATE, VF.createLiteral("unlabelled-v1"), G1);
+                seed.commit();
+            }
+
+            try (SailRepositoryConnection reader = unlabelledRepo.getConnection()) {
+                reader.begin();
+                assertTrue(reader.hasStatement(ALICE, STATE, VF.createLiteral("unlabelled-v1"), false, G1));
+
+                // Tenant A clears G1 -> removes unlabelled triples too and bumps unlabelled G1 version.
+                try (SailRepositoryConnection clearer = tenantARepo.getConnection()) {
+                    clearer.begin();
+                    clearer.clear(G1);
+                    clearer.commit();
+                }
+
+                // Unlabelled client tries to write its old value back -> must conflict.
+                reader.add(ALICE, STATE, VF.createLiteral("unlabelled-v1"), G1);
+                final RepositoryException err = assertThrows(RepositoryException.class, reader::commit);
+                assertTrue(hasCause(err, SailConflictException.class),
+                        () -> "Unlabelled client must conflict after labelled CLEAR GRAPH, got: " + err);
+                reader.rollback();
+            }
+
+            try (SailRepositoryConnection verify = unlabelledRepo.getConnection()) {
+                assertFalse(verify.hasStatement(ALICE, STATE, VF.createLiteral("unlabelled-v1"), false, G1));
+            }
+        } finally {
+            tenantARepo.shutDown();
+            unlabelledRepo.shutDown();
+        }
+    }
+
+    /**
+     * Regression test verifying that active-lock tracking stays bounded (O(1) active slots rather
+     * than scanning all historical released lock rows) after writing many distinct graphs, and that
+     * released lock rows on RocksDB/Accumulo are deleted rather than accumulating.
+     */
+    @Test
+    public void activeLockRegistryStaysBoundedAcrossManyDistinctGraphs() {
+        final StoreRdfConfiguration conf = txConf("graph");
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail = RyaSailFactory.createSail(getStore(), conf);
+        final SailRepository repo = new SailRepository(sail);
+        repo.init();
+        try {
+            final int graphs = "rocksdb".equals(getStore().backend()) ? 500 : 80;
+            try (SailRepositoryConnection c = repo.getConnection()) {
+                for (int i = 0; i < graphs; i++) {
+                    final IRI g = VF.createIRI("urn:many-graphs:" + i);
+                    c.begin();
+                    c.add(ALICE, STATE, VF.createLiteral("v" + i), g);
+                    c.commit();
+                }
+            }
+
+            // Verify all-graph read + commit still works and active-lock registry stays <= 32 rows.
+            try (SailRepositoryConnection c = repo.getConnection()) {
+                c.begin();
+                try (TupleQueryResult res = c.prepareTupleQuery("SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:state> ?o }")
+                        .evaluate()) {
+                    assertTrue(res.hasNext());
+                    assertEquals(graphs, ((org.eclipse.rdf4j.model.Literal) res.next().getValue("n")).intValue());
+                }
+                c.add(BOB, STATE, VF.createLiteral("after-many"), G2);
+                c.commit();
+            }
+
+            final String txLog = conf.getTableLayoutStrategy().getTxLog();
+            int actRows = 0;
+            try (org.tripatha.store.spi.CellScanner cells = getStore().scan(txLog,
+                    org.tripatha.store.spi.KeyRange.prefix("act:".getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+                    org.tripatha.store.spi.ScanSpec.builder(org.tripatha.store.spi.Auths.NONE).build())) {
+                while (cells.hasNext()) {
+                    cells.next();
+                    actRows++;
+                }
+            }
+            final int foundActRows = actRows;
+            assertTrue(foundActRows <= 32,
+                    () -> "Active-lock registry must stay bounded at <= 32 slots, found " + foundActRows);
+
+            if ("rocksdb".equals(getStore().backend())) {
+                int remainingLockRows = 0;
+                try (org.tripatha.store.spi.CellScanner cells = getStore().scan(txLog,
+                        org.tripatha.store.spi.KeyRange.prefix("lock:".getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+                        org.tripatha.store.spi.ScanSpec.builder(org.tripatha.store.spi.Auths.NONE).build())) {
+                    while (cells.hasNext()) {
+                        cells.next();
+                        remainingLockRows++;
+                    }
+                }
+                assertEquals(0, remainingLockRows,
+                        "Released lock rows should be deleted on " + getStore().backend());
+            }
+        } finally {
+            repo.shutDown();
+        }
+    }
+
     private static int selectInt(final SailRepositoryConnection conn, final String sparql) {
         final List<Integer> vals = selectInts(conn, sparql);
         assertEquals(1, vals.size(), () -> "Expected 1 integer binding for " + sparql + ", got: " + vals);
@@ -1787,6 +2006,22 @@ public class TransactionIT extends RyaSailITBase {
             }
         }
         return values;
+    }
+
+    private static org.tripatha.store.spi.Store withoutSnapshots(final org.tripatha.store.spi.Store delegate) {
+        return (org.tripatha.store.spi.Store) java.lang.reflect.Proxy.newProxyInstance(
+                org.tripatha.store.spi.Store.class.getClassLoader(),
+                new Class<?>[] { org.tripatha.store.spi.Store.class },
+                (proxy, method, args) -> {
+                    if ("supportsSnapshots".equals(method.getName()) && method.getParameterCount() == 0) {
+                        return false;
+                    }
+                    try {
+                        return method.invoke(delegate, args);
+                    } catch (final java.lang.reflect.InvocationTargetException e) {
+                        throw e.getTargetException();
+                    }
+                });
     }
 
     private static boolean hasCause(final Throwable t, final Class<? extends Throwable> type) {

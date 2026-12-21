@@ -128,6 +128,7 @@ public final class TxCoordinator {
             ensureTable();
         }
 
+        final Set<String> currentLockScopes = new LinkedHashSet<>(lockScopes);
         final Set<String> overlapScopes = new LinkedHashSet<>(lockScopes);
         for (final String b : bumpScopes) {
             if (!TxLockManager.isAnyWriteScope(b)) {
@@ -141,7 +142,7 @@ public final class TxCoordinator {
                 anyReadVisibilities.add(TxLockManager.visibilityOfScope(observed));
             } else if (!TxLockManager.isWildcardScope(observed)) {
                 overlapScopes.add(observed);
-                if (!lockScopes.contains(observed)) {
+                if (!currentLockScopes.contains(observed)) {
                     readOnlyScopes.add(observed);
                 }
             }
@@ -149,9 +150,9 @@ public final class TxCoordinator {
 
         for (int attempt = 0; attempt < MAX_RECOVERY_RETRIES; attempt++) {
             TxLockManager.HeldLeases held = null;
-            if (mode != TxLockMode.NONE && !lockScopes.isEmpty()) {
+            if (mode != TxLockMode.NONE && !currentLockScopes.isEmpty()) {
                 final TxLockManager.AcquireResult res = locks.tryAcquireLeases(
-                        txId, lockScopes, leaseMs, useJournal ? journal::hasPending : id -> false);
+                        txId, currentLockScopes, leaseMs, useJournal ? journal::hasPending : id -> false);
                 if (res instanceof TxLockManager.AcquireResult.NeedsRecovery needs) {
                     final TxJournal.PendingEntry pending = journal.getPending(needs.expiredTxId());
                     if (pending != null) {
@@ -217,6 +218,22 @@ public final class TxCoordinator {
                     return;
                 }
 
+                // If concrete deletes touch cells whose stored visibility label (e.g. unlabelled
+                // shared data) was not in our initial lock set, escalate locks to include those
+                // scopes and re-verify versions + re-resolve under the full lock set so tenants
+                // deleting the same unlabelled triple serialize cleanly without blocking tenants
+                // that only touch their own labelled triples.
+                if (mode != TxLockMode.NONE) {
+                    final Set<String> missingDeleteLocks =
+                            missingDeleteLockScopes(mode, resolved, currentLockScopes);
+                    if (!missingDeleteLocks.isEmpty()) {
+                        currentLockScopes.addAll(missingDeleteLocks);
+                        overlapScopes.addAll(missingDeleteLocks);
+                        readOnlyScopes.removeAll(missingDeleteLocks);
+                        continue;
+                    }
+                }
+
                 // Also bump scopes of any concrete deleted cells' stored visibility labels so
                 // readers holding those labels detect deletes made by writers using a different label.
                 final Set<String> effectiveBumps = new LinkedHashSet<>(bumpScopes);
@@ -232,7 +249,7 @@ public final class TxCoordinator {
                         }
                     }
                 }
-                final TxBatch batch = resolved.withCoordination(lockScopes, effectiveBumps, preCommitVersions);
+                final TxBatch batch = resolved.withCoordination(currentLockScopes, effectiveBumps, preCommitVersions);
 
                 // Fencing check: refuse to write COMMITTED if our lease expired or was stolen during resolution.
                 if (held != null) {
@@ -295,6 +312,30 @@ public final class TxCoordinator {
         }
         throw new TxConflictException("Transaction conflict: pending recovery did not settle after "
                 + MAX_RECOVERY_RETRIES + " attempts for " + txId);
+    }
+
+    private static Set<String> missingDeleteLockScopes(final TxLockMode mode, final TxBatch batch,
+            final Set<String> heldScopes) {
+        final Set<String> missing = new LinkedHashSet<>();
+        for (final TxBatch.Entry entry : batch.entries()) {
+            if (entry instanceof TxBatch.Delete del) {
+                final byte[] cv = del.statement().getColumnVisibility();
+                final String vis = cv == null || cv.length == 0 ? ""
+                        : new String(cv, java.nio.charset.StandardCharsets.UTF_8);
+                for (final String token : TxLockManager.visibilityTokens(vis)) {
+                    if (heldScopes.contains(TxLockManager.allGraphsScope(token))) {
+                        continue;
+                    }
+                    final String scope = mode == TxLockMode.SUBJECT && del.statement().getSubject() != null
+                            ? TxLockManager.subjectScope(del.statement().getSubject(), token)
+                            : TxLockManager.graphScope(del.statement().getContext(), token);
+                    if (!heldScopes.contains(scope)) {
+                        missing.add(scope);
+                    }
+                }
+            }
+        }
+        return missing;
     }
 
     private static void addDeletedVisibilityBumps(final TxLockMode mode, final TxBatch batch,
