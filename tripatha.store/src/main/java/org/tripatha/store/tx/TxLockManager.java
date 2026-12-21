@@ -141,6 +141,39 @@ public final class TxLockManager {
         return scopeKey.startsWith("any\u0001");
     }
 
+    /** Extracts the visibility segment embedded in {@code scopeKey}. */
+    public static String visibilityOfScope(final String scopeKey) {
+        return scopeVisibility(scopeKey);
+    }
+
+    /**
+     * Extracts atomic visibility label tokens from a visibility expression (splitting on
+     * {@code &}, {@code |}, parentheses, quotes, and whitespace). Returns {@code [""]} for an
+     * empty/unlabeled expression.
+     */
+    public static Set<String> visibilityTokens(final String expr) {
+        if (expr == null || expr.isEmpty()) {
+            return Set.of("");
+        }
+        final LinkedHashSet<String> tokens = new LinkedHashSet<>();
+        final StringBuilder cur = new StringBuilder();
+        for (int i = 0; i < expr.length(); i++) {
+            final char c = expr.charAt(i);
+            if (c == '&' || c == '|' || c == '(' || c == ')' || c == '"' || Character.isWhitespace(c)) {
+                if (!cur.isEmpty()) {
+                    tokens.add(cur.toString());
+                    cur.setLength(0);
+                }
+            } else {
+                cur.append(c);
+            }
+        }
+        if (!cur.isEmpty()) {
+            tokens.add(cur.toString());
+        }
+        return tokens.isEmpty() ? Set.of("") : tokens;
+    }
+
     /**
      * Returns whether two lock/version scopes can conflict: identical scopes, wildcard
      * {@code all:<vis>} vs any scope of the same visibility, or graph vs subject scope of the
@@ -432,6 +465,79 @@ public final class TxLockManager {
     }
 
     /**
+     * Checks whether any other transaction currently holds a live lock (throws
+     * {@link TxConflictException}) or an expired lock with a pending journal entry (returns its
+     * {@code txId} for pre-commit recovery) on any scope whose visibility is in
+     * {@code visibilities}. Used when a committing transaction read across all graphs
+     * ({@code GRAPH ?g}, unscoped {@code SELECT}, {@code size()}, {@code getContextIDs()}) so it
+     * cannot commit a result computed from another transaction's half-applied write on a cluster.
+     */
+    public String checkConcurrentLocksForVisibilities(final Set<String> visibilities, final String selfTxId,
+            final Predicate<String> hasPendingJournal) {
+        if (visibilities.isEmpty()) {
+            return null;
+        }
+        try (CellScanner cells = store.scan(txLogTable, KeyRange.prefix(LOCK_PREFIX), LOCK_SCAN)) {
+            while (cells.hasNext()) {
+                final Cell cell = cells.next();
+                final byte[] row = cell.row();
+                if (row.length <= LOCK_PREFIX.length) {
+                    continue;
+                }
+                final byte[] val = cell.value();
+                if (val == null || val.length < Long.BYTES) {
+                    continue;
+                }
+                final String holder = decodeTxId(val);
+                if (selfTxId.equals(holder)) {
+                    continue;
+                }
+                final String scope = new String(row, LOCK_PREFIX.length, row.length - LOCK_PREFIX.length,
+                        StandardCharsets.UTF_8);
+                if (!visibilities.contains(scopeVisibility(scope))) {
+                    continue;
+                }
+                if (decodeExpiry(val) >= System.currentTimeMillis()) {
+                    throw new TxConflictException("Transaction conflict: concurrent commit " + holder
+                            + " is in progress on " + describe(scope));
+                }
+                if (hasPendingJournal.test(holder)) {
+                    return holder;
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Checks whether any scope in {@code readOnlyScopes} (scopes observed by reads but not locked
+     * for writing) is currently held by another live transaction (throws
+     * {@link TxConflictException}) or an expired holder with a pending journal entry (returns its
+     * {@code txId}). Prevents committing a value derived from reading a half-applied graph.
+     */
+    public String checkReadScopeLocks(final Collection<String> readOnlyScopes, final String selfTxId,
+            final Predicate<String> hasPendingJournal) {
+        for (final String scope : readOnlyScopes) {
+            final byte[] val = readCell(lockRow(scope), LOCK_SCAN);
+            if (val == null || val.length < Long.BYTES) {
+                continue;
+            }
+            final String holder = decodeTxId(val);
+            if (selfTxId.equals(holder)) {
+                continue;
+            }
+            if (decodeExpiry(val) >= System.currentTimeMillis()) {
+                throw new TxConflictException("Transaction conflict: read scope " + describe(scope)
+                        + " is currently locked by transaction " + holder);
+            }
+            if (hasPendingJournal.test(holder)) {
+                return holder;
+            }
+        }
+        return null;
+    }
+
+    /**
      * Verifies that none of the {@code expectedVersions} have changed since the transaction
      * observed them. Must be called while holding leases on all write scopes so no concurrent
      * writer can advance them between verification and bump.
@@ -552,7 +658,7 @@ public final class TxLockManager {
         if (first < 0) {
             return "";
         }
-        if (scopeKey.startsWith("all\u0001")) {
+        if (scopeKey.startsWith("all\u0001") || scopeKey.startsWith("any\u0001")) {
             return scopeKey.substring(first + 1);
         }
         final int second = scopeKey.indexOf('\u0001', first + 1);

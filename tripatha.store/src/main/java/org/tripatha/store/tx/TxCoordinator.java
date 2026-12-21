@@ -134,13 +134,16 @@ public final class TxCoordinator {
                 overlapScopes.add(b);
             }
         }
-        // Exclude observed wildcard all:<vis> and version-only any:<vis> scopes unless this
-        // transaction actually locks all:<vis>: a pending CLEAR ALL already overlaps every
-        // graph/subject scope in lockScopes, whereas including all:/any: here would serialize
-        // unrelated graphs against each other.
+        final Set<String> anyReadVisibilities = new LinkedHashSet<>();
+        final Set<String> readOnlyScopes = new LinkedHashSet<>();
         for (final String observed : expectedVersions.keySet()) {
-            if (!TxLockManager.isWildcardScope(observed) && !TxLockManager.isAnyWriteScope(observed)) {
+            if (TxLockManager.isAnyWriteScope(observed)) {
+                anyReadVisibilities.add(TxLockManager.visibilityOfScope(observed));
+            } else if (!TxLockManager.isWildcardScope(observed)) {
                 overlapScopes.add(observed);
+                if (!lockScopes.contains(observed)) {
+                    readOnlyScopes.add(observed);
+                }
             }
         }
 
@@ -162,13 +165,34 @@ public final class TxCoordinator {
 
             TxJournal.PendingEntry expiredOverlapping = null;
             try {
+                if (mode != TxLockMode.NONE) {
+                    // Reject commits that read across all graphs (or read another graph without
+                    // locking it) while any overlapping commit is in progress, preventing saving
+                    // totals/values observed from a half-applied cluster commit.
+                    final String expiredAny = locks.checkConcurrentLocksForVisibilities(
+                            anyReadVisibilities, txId, useJournal ? journal::hasPending : id -> false);
+                    if (expiredAny != null) {
+                        expiredOverlapping = journal.getPending(expiredAny);
+                        if (expiredOverlapping != null) {
+                            continue;
+                        }
+                    }
+                    final String expiredRead = locks.checkReadScopeLocks(
+                            readOnlyScopes, txId, useJournal ? journal::hasPending : id -> false);
+                    if (expiredRead != null) {
+                        expiredOverlapping = journal.getPending(expiredRead);
+                        if (expiredOverlapping != null) {
+                            continue;
+                        }
+                    }
+                }
                 if (useJournal) {
                     // Check for any pending committed entry on an overlapping scope (covers CLEAR ALL,
-                    // cross-mode locks, and journal records whose lease row is absent or expired).
+                    // cross-mode locks, cross-graph reads, and journal records without a lease row).
                     final long now = System.currentTimeMillis();
                     final List<TxJournal.PendingEntry> allPending = journal.listPending(false, now);
                     for (final TxJournal.PendingEntry p : allPending) {
-                        if (!overlaps(mode, overlapScopes, p.batch())) {
+                        if (!overlaps(mode, overlapScopes, anyReadVisibilities, p.batch())) {
                             continue;
                         }
                         if (p.leaseExpiresAtMs() < now) {
@@ -188,20 +212,27 @@ public final class TxCoordinator {
                     locks.verifyVersions(expectedVersions);
                 }
 
+                final TxBatch resolved = batchResolver.get();
+                if (resolved == null || resolved.isEmpty()) {
+                    return;
+                }
+
+                // Also bump scopes of any concrete deleted cells' stored visibility labels so
+                // readers holding those labels detect deletes made by writers using a different label.
+                final Set<String> effectiveBumps = new LinkedHashSet<>(bumpScopes);
+                if (mode != TxLockMode.NONE) {
+                    addDeletedVisibilityBumps(mode, resolved, effectiveBumps);
+                }
+
                 final Map<String, Long> preCommitVersions = new LinkedHashMap<>();
-                if (mode != TxLockMode.NONE && !bumpScopes.isEmpty()) {
-                    for (final String scope : bumpScopes) {
+                if (mode != TxLockMode.NONE && !effectiveBumps.isEmpty()) {
+                    for (final String scope : effectiveBumps) {
                         if (!TxLockManager.isAnyWriteScope(scope)) {
                             preCommitVersions.put(scope, locks.readVersion(scope));
                         }
                     }
                 }
-
-                final TxBatch resolved = batchResolver.get();
-                if (resolved == null || resolved.isEmpty()) {
-                    return;
-                }
-                final TxBatch batch = resolved.withCoordination(lockScopes, bumpScopes, preCommitVersions);
+                final TxBatch batch = resolved.withCoordination(lockScopes, effectiveBumps, preCommitVersions);
 
                 // Fencing check: refuse to write COMMITTED if our lease expired or was stolen during resolution.
                 if (held != null) {
@@ -234,8 +265,8 @@ public final class TxCoordinator {
                     if (held != null) {
                         held.assertHeld();
                     }
-                    if (mode != TxLockMode.NONE && !bumpScopes.isEmpty()) {
-                        locks.bumpVersions(bumpScopes);
+                    if (mode != TxLockMode.NONE && !effectiveBumps.isEmpty()) {
+                        locks.bumpVersions(effectiveBumps);
                     }
                     if (useJournal) {
                         if (held != null) {
@@ -266,8 +297,28 @@ public final class TxCoordinator {
                 + MAX_RECOVERY_RETRIES + " attempts for " + txId);
     }
 
-    private static boolean overlaps(final TxLockMode mode, final Set<String> commitScopes, final TxBatch pending) {
-        if (mode == TxLockMode.NONE || commitScopes.isEmpty()) {
+    private static void addDeletedVisibilityBumps(final TxLockMode mode, final TxBatch batch,
+            final Set<String> bumps) {
+        for (final TxBatch.Entry entry : batch.entries()) {
+            if (entry instanceof TxBatch.Delete del) {
+                final byte[] cv = del.statement().getColumnVisibility();
+                final String vis = cv == null || cv.length == 0 ? ""
+                        : new String(cv, java.nio.charset.StandardCharsets.UTF_8);
+                for (final String token : TxLockManager.visibilityTokens(vis)) {
+                    if (mode == TxLockMode.SUBJECT && del.statement().getSubject() != null) {
+                        bumps.add(TxLockManager.subjectScope(del.statement().getSubject(), token));
+                    } else {
+                        bumps.add(TxLockManager.graphScope(del.statement().getContext(), token));
+                    }
+                    bumps.add(TxLockManager.anyWriteScope(token));
+                }
+            }
+        }
+    }
+
+    private static boolean overlaps(final TxLockMode mode, final Set<String> commitScopes,
+            final Set<String> anyReadVisibilities, final TxBatch pending) {
+        if (mode == TxLockMode.NONE || (commitScopes.isEmpty() && anyReadVisibilities.isEmpty())) {
             return true;
         }
         final Set<String> pendingScopes = new LinkedHashSet<>(pending.effectiveLockScopes());
@@ -278,6 +329,13 @@ public final class TxCoordinator {
         }
         if (pendingScopes.isEmpty()) {
             return true;
+        }
+        if (!anyReadVisibilities.isEmpty()) {
+            for (final String ps : pendingScopes) {
+                if (anyReadVisibilities.contains(TxLockManager.visibilityOfScope(ps))) {
+                    return true;
+                }
+            }
         }
         return TxLockManager.scopesOverlap(commitScopes, pendingScopes);
     }

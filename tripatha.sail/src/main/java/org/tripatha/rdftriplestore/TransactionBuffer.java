@@ -17,6 +17,7 @@ package org.tripatha.rdftriplestore;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -189,60 +190,91 @@ final class TransactionBuffer {
     }
 
     LockPlan planLocks(final TxLockMode mode, final String visibility, final int maxSubjectLocks) {
+        final Set<String> tokens = TxLockManager.visibilityTokens(visibility);
+        return planLocks(mode, tokens, tokens, maxSubjectLocks);
+    }
+
+    /**
+     * Plans exclusive commit locks across {@code lockLabels} (all labels this client is allowed
+     * to read/link so shared-auth writers using different labels serialize cleanly, while disjoint
+     * tenants with disjoint authorizations never collide) and version bumps across
+     * {@code bumpLabels} (the writer's own label tokens, plus {@code lockLabels} for clears).
+     */
+    LockPlan planLocks(final TxLockMode mode, final Collection<String> lockLabels,
+            final Collection<String> bumpLabels, final int maxSubjectLocks) {
         if (mode == TxLockMode.NONE) {
             return new LockPlan(Set.of(), Set.of());
         }
         final LinkedHashSet<String> locks = new LinkedHashSet<>();
         final LinkedHashSet<String> bumps = new LinkedHashSet<>();
-        final String allScope = TxLockManager.allGraphsScope(visibility);
-        int subjectCount = 0;
+        final LinkedHashSet<String> subjectsSeen = new LinkedHashSet<>();
         for (final StagedOp op : ops) {
             switch (op) {
                 case StagedAdd add -> {
                     if (mode == TxLockMode.GRAPH) {
-                        final String g = TxLockManager.graphScope(add.ryaStatement().getContext(), visibility);
-                        locks.add(g);
-                        bumps.add(g);
+                        for (final String vis : lockLabels) {
+                            locks.add(TxLockManager.graphScope(add.ryaStatement().getContext(), vis));
+                        }
+                        for (final String vis : bumpLabels) {
+                            bumps.add(TxLockManager.graphScope(add.ryaStatement().getContext(), vis));
+                        }
                     } else {
-                        final String s = TxLockManager.subjectScope(add.ryaStatement().getSubject(), visibility);
-                        if (locks.add(s) && ++subjectCount > maxSubjectLocks) {
+                        final RyaIRI subj = add.ryaStatement().getSubject();
+                        if (subjectsSeen.add(subj.getData()) && subjectsSeen.size() > maxSubjectLocks) {
                             throw new SailException("Transaction touched more than tx.maxsubjectlocks ("
                                     + maxSubjectLocks + ") subjects in subject locking mode");
                         }
-                        bumps.add(s);
+                        for (final String vis : lockLabels) {
+                            locks.add(TxLockManager.subjectScope(subj, vis));
+                        }
+                        for (final String vis : bumpLabels) {
+                            bumps.add(TxLockManager.subjectScope(subj, vis));
+                        }
                     }
                 }
                 case StagedDelete del -> {
                     if (mode == TxLockMode.SUBJECT && del.subject() != null) {
-                        final String s = TxLockManager.subjectScope(
-                                RdfToRyaConversions.convertResource(del.subject()), visibility);
-                        if (locks.add(s) && ++subjectCount > maxSubjectLocks) {
+                        final RyaIRI subj = RdfToRyaConversions.convertResource(del.subject());
+                        if (subjectsSeen.add(subj.getData()) && subjectsSeen.size() > maxSubjectLocks) {
                             throw new SailException("Transaction touched more than tx.maxsubjectlocks ("
                                     + maxSubjectLocks + ") subjects in subject locking mode");
                         }
-                        bumps.add(s);
+                        for (final String vis : lockLabels) {
+                            locks.add(TxLockManager.subjectScope(subj, vis));
+                        }
+                        for (final String vis : bumpLabels) {
+                            bumps.add(TxLockManager.subjectScope(subj, vis));
+                        }
                     } else if (del.contexts().length == 0) {
-                        locks.add(allScope);
-                        bumps.add(allScope);
+                        for (final String vis : lockLabels) {
+                            locks.add(TxLockManager.allGraphsScope(vis));
+                            bumps.add(TxLockManager.allGraphsScope(vis));
+                        }
                     } else {
                         for (final Resource ctx : del.contexts()) {
-                            final String g = TxLockManager.graphScope(
-                                    ctx == null ? null : RdfToRyaConversions.convertResource(ctx), visibility);
-                            locks.add(g);
-                            bumps.add(g);
+                            final RyaIRI g = ctx == null ? null : RdfToRyaConversions.convertResource(ctx);
+                            for (final String vis : lockLabels) {
+                                locks.add(TxLockManager.graphScope(g, vis));
+                            }
+                            for (final String vis : bumpLabels) {
+                                bumps.add(TxLockManager.graphScope(g, vis));
+                            }
                         }
                     }
                 }
                 case StagedClear clear -> {
                     if (clear.contexts().length == 0) {
-                        locks.add(allScope);
-                        bumps.add(allScope);
+                        for (final String vis : lockLabels) {
+                            locks.add(TxLockManager.allGraphsScope(vis));
+                            bumps.add(TxLockManager.allGraphsScope(vis));
+                        }
                     } else {
                         for (final Resource ctx : clear.contexts()) {
-                            final String g = TxLockManager.graphScope(
-                                    ctx == null ? null : RdfToRyaConversions.convertResource(ctx), visibility);
-                            locks.add(g);
-                            bumps.add(g);
+                            final RyaIRI g = ctx == null ? null : RdfToRyaConversions.convertResource(ctx);
+                            for (final String vis : lockLabels) {
+                                locks.add(TxLockManager.graphScope(g, vis));
+                                bumps.add(TxLockManager.graphScope(g, vis));
+                            }
                         }
                     }
                 }
@@ -251,7 +283,9 @@ final class TransactionBuffer {
         if (!bumps.isEmpty()) {
             // Bump the per-visibility write-generation counter (version-only, never locked) so
             // transactions that ran variable-graph or unscoped queries detect this commit.
-            bumps.add(TxLockManager.anyWriteScope(visibility));
+            for (final String vis : bumpLabels) {
+                bumps.add(TxLockManager.anyWriteScope(vis));
+            }
         }
         return new LockPlan(locks, bumps);
     }
