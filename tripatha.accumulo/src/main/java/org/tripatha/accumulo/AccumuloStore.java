@@ -400,6 +400,7 @@ public final class AccumuloStore implements Store {
                 batchWriterConfig(options))) {
             deleter.setRanges(toRanges(ranges));
             configure(deleter, spec, iterators);
+            org.tripatha.store.tx.TxLeaseFence.checkBeforeWrite();
             deleter.delete();
         } catch (final TableNotFoundException | MutationsRejectedException e) {
             throw new RyaDAOException(e);
