@@ -245,7 +245,8 @@ public class RyaStoreQueryEngine implements RyaQueryEngine<StoreRdfConfiguration
         if (conf == null) {
             conf = configuration;
         }
-        final ScanSpec.Builder spec = ScanSpec.builder(conf.getStoreAuths()).batchSize(conf.getBatchSize()).family(term);
+        final ScanSpec.Builder spec = ScanSpec.builder(conf.getStoreAuths()).batchSize(conf.getBatchSize())
+                .family(term).snapshot(conf.getReadSnapshot());
         final Long ttl = conf.getTtl();
         if (ttl != null) {
             final Long now = conf.getStartTime();
@@ -300,7 +301,8 @@ public class RyaStoreQueryEngine implements RyaQueryEngine<StoreRdfConfiguration
 
     /** The labels, threads and time range of a read of the entity index. */
     private ScanSpec entitySpec(final StoreRdfConfiguration conf) {
-        final ScanSpec.Builder spec = ScanSpec.builder(conf.getStoreAuths()).threads(numThreads(conf));
+        final ScanSpec.Builder spec = ScanSpec.builder(conf.getStoreAuths()).threads(numThreads(conf))
+                .snapshot(conf.getReadSnapshot());
         final Long ttl = conf.getTtl();
         if (ttl != null) {
             final Long now = conf.getStartTime();
@@ -643,7 +645,8 @@ public class RyaStoreQueryEngine implements RyaQueryEngine<StoreRdfConfiguration
      */
     private static ScanSpec spec(final RyaIRI context, final String qualifier, final TripleRowRegex tripleRowRegex,
             final byte[] rowSuffix, final StoreRdfConfiguration conf, final Integer batchSize) {
-        final ScanSpec.Builder spec = ScanSpec.builder(conf.getStoreAuths()).batchSize(batchSize);
+        final ScanSpec.Builder spec = ScanSpec.builder(conf.getStoreAuths()).batchSize(batchSize)
+                .snapshot(conf.getReadSnapshot());
         if (context != null && qualifier != null) {
             spec.column(utf8(context.getData()), utf8(qualifier));
         } else if (context != null) {

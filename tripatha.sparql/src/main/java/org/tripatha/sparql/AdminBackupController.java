@@ -164,6 +164,59 @@ public class AdminBackupController {
         }
     }
 
+    @GetMapping(path = "/admin/tx/status", produces = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<String> txStatus() {
+        final SparqlOperations.TxStatus st = operations.txStatus();
+        final StringBuilder json = new StringBuilder();
+        json.append("{\"enabled\":").append(st.enabled())
+                .append(",\"journal\":").append(st.journal())
+                .append(",\"locking\":\"").append(jsonEscape(st.locking()))
+                .append("\",\"snapshots\":").append(st.snapshots())
+                .append(",\"pending\":").append(st.pending())
+                .append(",\"expired\":").append(st.expired())
+                .append(",\"entries\":[");
+        for (int i = 0; i < st.entries().size(); i++) {
+            final var e = st.entries().get(i);
+            if (i > 0) {
+                json.append(',');
+            }
+            json.append("{\"txId\":\"").append(jsonEscape(e.txId()))
+                    .append("\",\"createdAt\":\"").append(Instant.ofEpochMilli(e.createdAtMs()))
+                    .append("\",\"leaseExpiresAt\":\"").append(Instant.ofEpochMilli(e.leaseExpiresAtMs()))
+                    .append("\",\"operations\":").append(e.batch().entries().size()).append('}');
+        }
+        json.append("]}\n");
+        return ResponseEntity.ok().contentType(MediaType.APPLICATION_JSON).body(json.toString());
+    }
+
+    @PostMapping(path = "/admin/tx/recover", produces = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<String> recoverTx(final HttpServletRequest request,
+            @RequestParam(value = "expiredOnly", defaultValue = "true") final boolean expiredOnly) {
+        final RyaProperties.Sparql eff = ApiKeyPrincipal.effectiveSettings(request, settings);
+        if (eff.readOnly()) {
+            throw new SparqlRequestException(HttpStatus.FORBIDDEN,
+                    settings.readOnly()
+                            ? "This endpoint is configured as read-only (tripatha.sparql.read-only=true)"
+                            : "This API key is configured as read-only");
+        }
+        final long t0 = System.nanoTime();
+        String status = "error";
+        int recovered = 0;
+        try {
+            recovered = operations.recoverTransactions(expiredOnly);
+            status = "ok";
+            final long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+            return ResponseEntity.ok()
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body("{\"recovered\":" + recovered + ",\"expiredOnly\":" + expiredOnly
+                            + ",\"elapsedMs\":" + elapsedMs + "}\n");
+        } finally {
+            audit.record(request, "admin_tx_recover", List.of(), status, null,
+                    (System.nanoTime() - t0) / 1_000_000L,
+                    "recovered=" + recovered + " expiredOnly=" + expiredOnly);
+        }
+    }
+
     private Path configuredBaseDir() {
         if (!StringUtils.hasText(settings.backupDir())) {
             throw new SparqlRequestException(HttpStatus.FORBIDDEN,

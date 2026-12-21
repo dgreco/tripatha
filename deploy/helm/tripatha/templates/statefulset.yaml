@@ -54,6 +54,16 @@ spec:
             - "--tripatha.sparql.allow-federation={{ .Values.tripatha.sparql.allowFederation }}"
             - "--tripatha.sparql.audit-log={{ .Values.tripatha.sparql.auditLog }}"
             - "--tripatha.sparql.ui-examples={{ .Values.tripatha.sparql.uiExamples }}"
+            {{- if .Values.tripatha.tx.enabled }}
+            - "--tripatha.tx.enabled=true"
+            - "--tripatha.tx.journal={{ .Values.tripatha.tx.journal }}"
+            - "--tripatha.tx.locking={{ .Values.tripatha.tx.locking }}"
+            - "--tripatha.tx.max-buffer={{ .Values.tripatha.tx.maxBuffer }}"
+            - "--tripatha.tx.lock-lease={{ .Values.tripatha.tx.lockLease }}"
+            - "--tripatha.tx.max-subject-locks={{ .Values.tripatha.tx.maxSubjectLocks }}"
+            - "--tripatha.tx.conflict-retries={{ .Values.tripatha.tx.conflictRetries }}"
+            - "--tripatha.tx.recovery-interval={{ .Values.tripatha.tx.recoveryInterval }}"
+            {{- end }}
             {{- if .Values.tripatha.sparql.existingApiKeysConfigSecret }}
             - "--spring.config.additional-location=optional:file:/etc/tripatha/apikeys/{{ .Values.tripatha.sparql.apiKeysConfigSecretKey }}"
             {{- end }}

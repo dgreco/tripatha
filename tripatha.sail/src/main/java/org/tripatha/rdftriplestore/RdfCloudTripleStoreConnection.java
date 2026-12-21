@@ -57,6 +57,10 @@ import org.tripatha.store.StoreRdfConfiguration;
 import org.tripatha.store.RyaStoreEvalStatsDAO;
 import org.tripatha.store.RyaStoreDAO;
 import org.tripatha.store.index.IndexCatalog;
+import org.tripatha.store.tx.TxConflictException;
+import org.tripatha.store.tx.TxCoordinator;
+import org.tripatha.store.tx.TxLockManager;
+import org.tripatha.store.tx.TxLockMode;
 import org.tripatha.api.RdfCloudTripleStoreConfiguration;
 import org.tripatha.api.domain.RyaAnyTypeRange;
 import org.tripatha.api.domain.RyaIRI;
@@ -104,7 +108,9 @@ import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.sail.SailConflictException;
 import org.eclipse.rdf4j.sail.SailException;
+import org.eclipse.rdf4j.sail.UpdateContext;
 import org.eclipse.rdf4j.sail.helpers.AbstractSailConnection;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -126,6 +132,12 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
     private final InferenceEngine inferenceEngine;
     private final NamespaceManager namespaceManager;
     private final C conf;
+    /** Staged operations for the active transaction when {@code tx.enabled=true} (Level 1). */
+    private TransactionBuffer txBuffer;
+    /** Optimistic versions observed during the active transaction (Level 3 OCC). */
+    private Map<String, Long> observedVersions;
+    /** Native read snapshot for Level 4a Snapshot Isolation (e.g. RocksDB {@code Snapshot}). */
+    private org.tripatha.store.spi.StoreSnapshot txSnapshot;
     /** Guards {@link #closingIterations} while cross-thread iteration closes (query timeouts) finish. */
     private final Object iterationCloseLock = new Object();
     private int closingIterations;
@@ -156,6 +168,28 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
     // ------------------------------------------------------------------ writes
 
     @Override
+    public void addStatement(final UpdateContext op, final Resource subject, final IRI predicate, final Value object,
+            final Resource... contexts) throws SailException {
+        if (observedVersions != null && subject != null) {
+            final RyaIRI ryaSubject = RdfToRyaConversions.convertResource(subject);
+            for (final Resource context : contextsOrDefault(contexts)) {
+                observeScopeForWrite(ryaSubject, RdfToRyaConversions.convertResource(context));
+            }
+        }
+        super.addStatement(op, subject, predicate, object, contexts);
+    }
+
+    @Override
+    public void removeStatement(final UpdateContext op, final Resource subject, final IRI predicate, final Value object,
+            final Resource... contexts) throws SailException {
+        if (observedVersions != null) {
+            final Resource[] normalized = contexts == null || contexts.length == 0 ? new Resource[0] : distinct(contexts);
+            observeScopesForDelete(subject, normalized);
+        }
+        super.removeStatement(op, subject, predicate, object, contexts);
+    }
+
+    @Override
     protected void addStatementInternal(final Resource subject, final IRI predicate, final Value object,
             final Resource... contexts) throws SailException {
         final String cvString = conf.getCv();
@@ -169,6 +203,13 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
                     RdfToRyaConversions.convertResource(context),
                     null, new StatementMetadata(), cv));
         }
+        if (txBuffer != null) {
+            for (final RyaStatement st : statements) {
+                observeScopeForWrite(st.getSubject(), st.getContext());
+                txBuffer.stageAdd(st);
+            }
+            return;
+        }
         try {
             ryaDAO.add(statements.iterator());
         } catch (final RyaDAOException e) {
@@ -179,6 +220,12 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
     @Override
     protected void removeStatementsInternal(final Resource subject, final IRI predicate, final Value object,
             final Resource... contexts) throws SailException {
+        if (txBuffer != null) {
+            final Resource[] normalized = contexts == null || contexts.length == 0 ? new Resource[0] : distinct(contexts);
+            observeScopesForDelete(subject, normalized);
+            txBuffer.stageDelete(subject, predicate, object, normalized);
+            return;
+        }
         try {
             if (contexts == null || contexts.length == 0) {
                 ryaDAO.delete(pattern(subject, predicate, object, null), st -> true, conf);
@@ -199,6 +246,12 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
 
     @Override
     protected void clearInternal(final Resource... contexts) throws SailException {
+        if (txBuffer != null) {
+            final Resource[] normalized = contexts == null || contexts.length == 0 ? new Resource[0] : distinct(contexts);
+            observeScopesForClear(normalized);
+            txBuffer.stageClear(normalized);
+            return;
+        }
         try {
             final RyaIRI[] graphs = new RyaIRI[contexts == null ? 0 : contexts.length];
             for (int i = 0; i < graphs.length; i++) {
@@ -215,12 +268,18 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
     @Override
     protected CloseableIteration<? extends Statement> getStatementsInternal(final Resource subject, final IRI predicate,
             final Value object, final boolean includeInferred, final Resource... contexts) throws SailException {
+        observeScopesForRead(subject, contexts);
         // Inferred lookups go through the query engine, which only supports "all graphs" here;
         // a context-restricted lookup (ADD/COPY/MOVE, the default graph) returns stored statements.
         if (includeInferred && conf.isInfer() && inferenceEngine != null && (contexts == null || contexts.length == 0)) {
             return inferredStatements(subject, predicate, object);
         }
-        return new StoreTripleSource<>(conf, ryaDAO).getStatements(subject, predicate, object, contexts);
+        final CloseableIteration<? extends Statement> base =
+                new StoreTripleSource<>(conf, ryaDAO).getStatements(subject, predicate, object, contexts);
+        if (txBuffer != null && !txBuffer.isEmpty()) {
+            return txBuffer.overlay(base, subject, predicate, object, contexts);
+        }
+        return base;
     }
 
     /**
@@ -334,14 +393,19 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
                 && queryConf.getJoinBatchSize() > 1
                 && statistics instanceof RdfCloudTripleStoreEvaluationStatistics<?> countedStats
                 ? countedStats::cachedPredicateObjectCount : null;
-        final TripleSource tripleSource = new StoreTripleSource<>(queryConf, ryaDAO, hasMultiBlockReuse(tupleExpr), adaptiveStats);
+        final boolean bufferedReads = txBuffer != null && !txBuffer.isEmpty();
+        observeScopesForQuery(dataset);
+        final TripleSource baseSource = new StoreTripleSource<>(queryConf, ryaDAO, hasMultiBlockReuse(tupleExpr), adaptiveStats);
+        final TripleSource tripleSource = bufferedReads
+                ? new TransactionBuffer.BufferedTripleSource(baseSource, txBuffer) : baseSource;
         final InferenceEngine ontology = queryConf.isInfer() && inferenceEngine != null ? inferenceEngine.snapshot() : null;
         final RyaEvaluationStrategy strategy = new RyaEvaluationStrategy(tripleSource, dataset, ontology, statistics,
                 store.getFederatedServiceResolver());
-        final IndexCatalog indexes = ryaDAO instanceof RyaStoreDAO accumulo ? accumulo.getIndexCatalog() : IndexCatalog.NONE;
+        final IndexCatalog indexes = !bufferedReads && ryaDAO instanceof RyaStoreDAO accumulo
+                ? accumulo.getIndexCatalog() : IndexCatalog.NONE;
         // The datatypes of a predicate's objects (the markers) and the counts of value ranges,
         // read with this query's labels.
-        final ValueRangeOptimizer.Store valueRangeStore = ryaDAO instanceof RyaStoreDAO dao
+        final ValueRangeOptimizer.Store valueRangeStore = !bufferedReads && ryaDAO instanceof RyaStoreDAO dao
                 && queryConf instanceof StoreRdfConfiguration storeConf ? new ValueRangeOptimizer.Store() {
                     @Override
                     public Optional<Set<String>> datatypes(final IRI predicate) {
@@ -366,7 +430,8 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
                 } : null;
         // Approximate counts come from the counters, read with this query's authorizations.
         final ApproxCountOptimizer graphSizes = new ApproxCountOptimizer(
-                rdfEvalStatsDAO instanceof RyaStoreEvalStatsDAO stats && queryConf instanceof StoreRdfConfiguration accumuloConf
+                !bufferedReads && rdfEvalStatsDAO instanceof RyaStoreEvalStatsDAO stats
+                        && queryConf instanceof StoreRdfConfiguration accumuloConf
                         ? new ApproxCountOptimizer.Counts() {
                             @Override
                             public Map<String, Long> graphs() {
@@ -470,6 +535,19 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
                     graphs.add(RyaToRdfConversions.convertResource(ids.next()));
                 }
             }
+            if (txBuffer != null && !txBuffer.isEmpty()) {
+                final Set<Resource> candidates = txBuffer.overlayContextIDs(graphs);
+                final List<Resource> nonEmpty = new ArrayList<>(candidates.size());
+                for (final Resource g : candidates) {
+                    try (CloseableIteration<? extends Statement> probe =
+                            getStatementsInternal(null, null, null, false, g)) {
+                        if (probe.hasNext()) {
+                            nonEmpty.add(g);
+                        }
+                    }
+                }
+                return new CloseableIteratorIteration<>(nonEmpty.iterator());
+            }
             return new CloseableIteratorIteration<>(graphs.iterator());
         } catch (final RyaDAOException e) {
             throw new SailException(e);
@@ -478,6 +556,17 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
 
     @Override
     protected long sizeInternal(final Resource... contexts) throws SailException {
+        if (txBuffer != null && !txBuffer.isEmpty()) {
+            long count = 0L;
+            try (CloseableIteration<? extends Statement> it =
+                    getStatementsInternal(null, null, null, false, contexts)) {
+                while (it.hasNext()) {
+                    it.next();
+                    count++;
+                }
+            }
+            return count;
+        }
         final Resource[] graphs = contexts == null ? new Resource[0] : distinct(contexts);
         final RyaIRI[] ryaGraphs = new RyaIRI[graphs.length];
         for (int i = 0; i < graphs.length; i++) {
@@ -525,14 +614,184 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
         }
     }
 
-    // ------------------------------------------------------------------ transactions (none)
+    // ------------------------------------------------------------------ transactions (L1/L2/L3 when tx.enabled=true)
+
+    private boolean isTransactional() {
+        return conf.isTxEnabled() && ryaDAO instanceof RyaStoreDAO && conf instanceof StoreRdfConfiguration;
+    }
+
+    private String txVisibility() {
+        return conf.getCv() == null ? "" : conf.getCv();
+    }
+
+    private TxLockMode txLockMode() {
+        return TxLockMode.parse(conf.getTxLocking());
+    }
+
+    private void recordObservedVersion(final String scopeKey) {
+        if (observedVersions == null || observedVersions.containsKey(scopeKey) || txLockMode() == TxLockMode.NONE) {
+            return;
+        }
+        if (ryaDAO instanceof RyaStoreDAO dao) {
+            final TxCoordinator coord = dao.txCoordinator();
+            final String txLog = conf.getTableLayoutStrategy().getTxLog();
+            final long version = dao.getStore().tables().exists(txLog)
+                    ? coord.locks().readVersion(scopeKey) : 0L;
+            observedVersions.put(scopeKey, version);
+        }
+    }
+
+    private void observeScopeForWrite(final RyaIRI subject, final RyaIRI context) {
+        final TxLockMode mode = txLockMode();
+        if (mode == TxLockMode.NONE) {
+            return;
+        }
+        final String vis = txVisibility();
+        if (mode == TxLockMode.GRAPH) {
+            recordObservedVersion(TxLockManager.graphScope(context, vis));
+        } else if (subject != null) {
+            recordObservedVersion(TxLockManager.subjectScope(subject, vis));
+        }
+    }
+
+    private void observeScopesForDelete(final Resource subject, final Resource[] normalizedContexts) {
+        final TxLockMode mode = txLockMode();
+        if (mode == TxLockMode.NONE) {
+            return;
+        }
+        final String vis = txVisibility();
+        if (mode == TxLockMode.SUBJECT && subject != null) {
+            recordObservedVersion(TxLockManager.subjectScope(RdfToRyaConversions.convertResource(subject), vis));
+            return;
+        }
+        if (normalizedContexts.length == 0) {
+            recordObservedVersion(TxLockManager.allGraphsScope(vis));
+        } else {
+            for (final Resource ctx : normalizedContexts) {
+                recordObservedVersion(TxLockManager.graphScope(
+                        ctx == null ? null : RdfToRyaConversions.convertResource(ctx), vis));
+            }
+        }
+    }
+
+    private void observeScopesForClear(final Resource[] normalizedContexts) {
+        if (txLockMode() == TxLockMode.NONE) {
+            return;
+        }
+        final String vis = txVisibility();
+        if (normalizedContexts.length == 0) {
+            recordObservedVersion(TxLockManager.allGraphsScope(vis));
+        } else {
+            for (final Resource ctx : normalizedContexts) {
+                recordObservedVersion(TxLockManager.graphScope(
+                        ctx == null ? null : RdfToRyaConversions.convertResource(ctx), vis));
+            }
+        }
+    }
+
+    private void observeScopesForRead(final Resource subject, final Resource... contexts) {
+        if (observedVersions == null || txLockMode() == TxLockMode.NONE) {
+            return;
+        }
+        final String vis = txVisibility();
+        if (txLockMode() == TxLockMode.SUBJECT) {
+            if (subject != null) {
+                recordObservedVersion(TxLockManager.subjectScope(RdfToRyaConversions.convertResource(subject), vis));
+            }
+            return;
+        }
+        if (contexts == null || contexts.length == 0) {
+            recordObservedVersion(TxLockManager.graphScope(null, vis));
+        } else {
+            for (final Resource ctx : distinct(contexts)) {
+                recordObservedVersion(TxLockManager.graphScope(
+                        ctx == null ? null : RdfToRyaConversions.convertResource(ctx), vis));
+            }
+        }
+    }
+
+    private void observeScopesForQuery(final Dataset dataset) {
+        if (observedVersions == null || txLockMode() != TxLockMode.GRAPH) {
+            return;
+        }
+        final String vis = txVisibility();
+        if (dataset == null) {
+            recordObservedVersion(TxLockManager.graphScope(null, vis));
+            return;
+        }
+        for (final IRI g : dataset.getDefaultGraphs()) {
+            final Resource norm = normalizeContext(g);
+            recordObservedVersion(TxLockManager.graphScope(
+                    norm == null ? null : RdfToRyaConversions.convertResource(norm), vis));
+        }
+        for (final IRI g : dataset.getNamedGraphs()) {
+            final Resource norm = normalizeContext(g);
+            recordObservedVersion(TxLockManager.graphScope(
+                    norm == null ? null : RdfToRyaConversions.convertResource(norm), vis));
+        }
+    }
+
+    private void closeTxSnapshot() {
+        if (conf instanceof StoreRdfConfiguration storeConf) {
+            storeConf.setReadSnapshot(null);
+        }
+        final org.tripatha.store.spi.StoreSnapshot snap = txSnapshot;
+        txSnapshot = null;
+        if (snap != null) {
+            snap.close();
+        }
+    }
 
     @Override
     protected void startTransactionInternal() throws SailException {
+        closeTxSnapshot();
+        if (!isTransactional()) {
+            txBuffer = null;
+            observedVersions = null;
+            return;
+        }
+        txBuffer = new TransactionBuffer(conf.getTxMaxBuffer());
+        observedVersions = new java.util.LinkedHashMap<>();
+        if (ryaDAO instanceof RyaStoreDAO dao && dao.getStore().supportsSnapshots()
+                && conf instanceof StoreRdfConfiguration storeConf) {
+            txSnapshot = dao.getStore().openSnapshot();
+            storeConf.setReadSnapshot(txSnapshot);
+        }
+        if (txLockMode() != TxLockMode.NONE) {
+            recordObservedVersion(TxLockManager.allGraphsScope(txVisibility()));
+        }
     }
 
     @Override
     protected void commitInternal() throws SailException {
+        final TransactionBuffer buffer = txBuffer;
+        final Map<String, Long> versions = observedVersions;
+        txBuffer = null;
+        observedVersions = null;
+        // Release the read snapshot before resolving concrete deletes under Level 3 commit locks.
+        closeTxSnapshot();
+        if (buffer != null) {
+            if (buffer.isEmpty()) {
+                return;
+            }
+            final RyaStoreDAO dao = (RyaStoreDAO) ryaDAO;
+            final StoreRdfConfiguration storeConf = (StoreRdfConfiguration) conf;
+            final TxLockMode mode = txLockMode();
+            final TransactionBuffer.LockPlan plan = buffer.planLocks(mode, txVisibility(), conf.getTxMaxSubjectLocks());
+            final String txId = TxCoordinator.newTxId();
+            try {
+                dao.txCoordinator().commit(txId, storeConf, plan.lockScopes(),
+                        versions == null ? Map.of() : versions,
+                        plan.bumpScopes(),
+                        () -> buffer.resolveConcreteBatch(txId, dao, storeConf),
+                        batch -> dao.applyTxBatch(batch, storeConf, true));
+                return;
+            } catch (final TxConflictException conflict) {
+                throw new SailConflictException(conflict.getMessage(), conflict);
+            } catch (final RyaDAOException e) {
+                throw new SailException(e);
+            }
+        }
         try {
             ryaDAO.flush();
         } catch (final RyaDAOException e) {
@@ -542,6 +801,13 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
 
     @Override
     protected void rollbackInternal() throws SailException {
+        closeTxSnapshot();
+        if (txBuffer != null) {
+            txBuffer.clear();
+            txBuffer = null;
+            observedVersions = null;
+            return;
+        }
         log.debug("Rollback requested, but Tripatha writes are not transactional; nothing undone");
     }
 
@@ -556,6 +822,7 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
 
     @Override
     protected void closeInternal() throws SailException {
+        closeTxSnapshot();
         if (!isActiveOperation()) {
             return;
         }

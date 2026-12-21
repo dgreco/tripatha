@@ -74,6 +74,7 @@ import org.tripatha.store.trace.StoreTrace;
 final class SparqlOperations {
     private final SailRepository repository;
     private final boolean adaptiveLookups;
+    private final RyaProperties.Tx txSettings;
     private final Semaphore queryPermits;
     private final MetricsCollector metrics;
     private final QueryResultCache resultCache;
@@ -83,6 +84,7 @@ final class SparqlOperations {
             final MetricsCollector metrics, final QueryResultCache resultCache) {
         this.repository = repository;
         this.adaptiveLookups = properties.adaptiveLookups();
+        this.txSettings = properties.tx() != null ? properties.tx() : RyaProperties.Tx.defaults();
         final int max = properties.sparql().maxConcurrentQueries();
         this.queryPermits = max > 0 ? new Semaphore(max) : null;
         this.metrics = metrics;
@@ -151,30 +153,44 @@ final class SparqlOperations {
     }
 
     void update(final String text, final SparqlRequest request, final TraceChannel channel) {
-        try (SailRepositoryConnection conn = repository.getConnection()) {
-            final Thread owner = Thread.currentThread();
-            if (channel != null) {
-                channel.setCancelHook(() -> {
-                    try {
-                        conn.close();
-                    } catch (final RuntimeException ignored) {
-                    }
-                    owner.interrupt();
-                });
-            }
-            try {
-                configureConnection(conn, request, true);
-                final Update update = conn.prepareUpdate(QueryLanguage.SPARQL, text);
-                configureOperation(update, request);
-                update.execute();
-                resultCache.invalidate();
-            } finally {
+        runWithConflictRetry(() -> {
+            try (SailRepositoryConnection conn = repository.getConnection()) {
+                final Thread owner = Thread.currentThread();
                 if (channel != null) {
-                    channel.clearCancelHook();
-                    Thread.interrupted();
+                    channel.setCancelHook(() -> {
+                        try {
+                            conn.close();
+                        } catch (final RuntimeException ignored) {
+                        }
+                        owner.interrupt();
+                    });
+                }
+                try {
+                    configureConnection(conn, request, true);
+                    final Update update = conn.prepareUpdate(QueryLanguage.SPARQL, text);
+                    configureOperation(update, request);
+                    if (txSettings.enabled()) {
+                        conn.begin();
+                        try {
+                            update.execute();
+                            conn.commit();
+                        } catch (final RuntimeException e) {
+                            rollbackQuietly(conn);
+                            throw e;
+                        }
+                    } else {
+                        update.execute();
+                    }
+                    resultCache.invalidate();
+                } finally {
+                    if (channel != null) {
+                        channel.clearCancelHook();
+                        Thread.interrupted();
+                    }
                 }
             }
-        }
+            return null;
+        });
     }
 
     private static final int INGEST_BATCH_SIZE = 50_000;
@@ -289,27 +305,211 @@ final class SparqlOperations {
      */
     boolean dropGraph(final IRI graph, final SparqlRequest request) {
         final Resource[] contexts = graph == null ? new Resource[] { null } : new Resource[] { graph };
-        try (SailRepositoryConnection conn = repository.getConnection()) {
-            configureConnection(conn, request, true);
-            if (graph != null && !conn.hasStatement(null, null, null, false, graph)) {
-                return false;
+        return runWithConflictRetry(() -> {
+            try (SailRepositoryConnection conn = repository.getConnection()) {
+                configureConnection(conn, request, true);
+                if (txSettings.enabled()) {
+                    conn.begin();
+                    try {
+                        if (graph != null && !conn.hasStatement(null, null, null, false, graph)) {
+                            conn.rollback();
+                            return false;
+                        }
+                        conn.clear(contexts);
+                        conn.commit();
+                    } catch (final RuntimeException e) {
+                        rollbackQuietly(conn);
+                        throw e;
+                    }
+                } else {
+                    if (graph != null && !conn.hasStatement(null, null, null, false, graph)) {
+                        return false;
+                    }
+                    conn.clear(contexts);
+                }
+                resultCache.invalidate();
+                return true;
             }
-            conn.clear(contexts);
-            resultCache.invalidate();
-            return true;
-        }
+        });
     }
 
-    /** Replaces {@code graph} ({@code null} for default graph) with statements streamed from {@code input}. */
+    /**
+     * Replaces {@code graph} ({@code null} for default graph) with statements streamed from
+     * {@code input}. When transactions are enabled and the payload fits within {@code tx.max-buffer},
+     * parses first and executes {@code clear + add} atomically in a single transaction with OCC
+     * conflict retry so malformed input or concurrent PUTs never leave a half-cleared graph.
+     */
     long replaceGraph(final IRI graph, final InputStream input, final RDFFormat format, final String baseUri,
             final String visibility, final SparqlRequest request) throws IOException {
         final Resource[] contexts = graph == null ? new Resource[] { null } : new Resource[] { graph };
+        if (txSettings.enabled()) {
+            final List<Statement> buffered = new ArrayList<>();
+            final boolean[] overflowed = { false };
+            final int limit = Math.max(1, txSettings.maxBuffer() - 1);
+            final RDFParser parser = Rio.createParser(format);
+            final long[] streamedCount = { 0L };
+            final RyaDAO<?> dao = repository.getSail() instanceof RdfCloudTripleStore<?> sail ? sail.getRyaDAO() : null;
+            final String cvString = visibility != null ? visibility
+                    : (repository.getSail() instanceof RdfCloudTripleStore<?> s ? s.getConf().getCv() : null);
+            final byte[] cv = cvString == null ? null : cvString.getBytes(StandardCharsets.UTF_8);
+            final List<RyaStatement> streamBatch = new ArrayList<>();
+            parser.setRDFHandler(new AbstractRDFHandler() {
+                @Override
+                public void handleStatement(final Statement st) {
+                    if (!overflowed[0]) {
+                        if (buffered.size() < limit) {
+                            buffered.add(st);
+                            return;
+                        }
+                        // Exceeded transactional buffer: clear once and switch to streaming bulk ingest.
+                        overflowed[0] = true;
+                        try (SailRepositoryConnection conn = repository.getConnection()) {
+                            configureConnection(conn, request, true);
+                            conn.clear(contexts);
+                        }
+                        for (final Statement prev : buffered) {
+                            appendStream(prev);
+                        }
+                        buffered.clear();
+                    }
+                    appendStream(st);
+                }
+
+                private void appendStream(final Statement st) {
+                    streamBatch.add(new RyaStatement(
+                            RdfToRyaConversions.convertResource(st.getSubject()),
+                            RdfToRyaConversions.convertIRI(st.getPredicate()),
+                            RdfToRyaConversions.convertValue(st.getObject()),
+                            RdfToRyaConversions.convertResource(graph),
+                            null, new StatementMetadata(), cv));
+                    streamedCount[0]++;
+                    if (streamBatch.size() >= INGEST_BATCH_SIZE) {
+                        dao.add(streamBatch.iterator());
+                        streamBatch.clear();
+                    }
+                }
+
+                @Override
+                public void endRDF() {
+                    if (overflowed[0] && !streamBatch.isEmpty()) {
+                        dao.add(streamBatch.iterator());
+                        streamBatch.clear();
+                    }
+                }
+            });
+            try {
+                parser.parse(input, baseUri);
+            } catch (final RDFParseException e) {
+                throw new SparqlRequestException(HttpStatus.BAD_REQUEST,
+                        "Malformed " + format.getName() + ": " + e.getMessage());
+            }
+            if (overflowed[0]) {
+                dao.flush();
+                resultCache.invalidate();
+                return streamedCount[0];
+            }
+            return runWithConflictRetry(() -> {
+                try (SailRepositoryConnection conn = repository.getConnection()) {
+                    final var conf = configureConnection(conn, request, true);
+                    if (visibility != null) {
+                        conf.setCv(visibility);
+                    }
+                    conn.begin();
+                    try {
+                        conn.clear(contexts);
+                        for (final Statement st : buffered) {
+                            conn.add(st.getSubject(), st.getPredicate(), st.getObject(), contexts);
+                        }
+                        conn.commit();
+                    } catch (final RuntimeException e) {
+                        rollbackQuietly(conn);
+                        throw e;
+                    }
+                }
+                resultCache.invalidate();
+                return (long) buffered.size();
+            });
+        }
         try (SailRepositoryConnection conn = repository.getConnection()) {
             configureConnection(conn, request, true);
             conn.clear(contexts);
             resultCache.invalidate();
         }
         return ingest(input, format, baseUri, graph, true, visibility);
+    }
+
+    /** Operational snapshot of transaction configuration and pending journal entries. */
+    record TxStatus(boolean enabled, boolean journal, String locking, boolean snapshots,
+            int pending, int expired, List<org.tripatha.store.tx.TxJournal.PendingEntry> entries) {
+    }
+
+    TxStatus txStatus() {
+        if (!(repository.getSail() instanceof RdfCloudTripleStore<?> sail)
+                || !(sail.getRyaDAO() instanceof RyaStoreDAO dao)) {
+            return new TxStatus(txSettings.enabled(), txSettings.journal(), txSettings.locking(), false, 0, 0, List.of());
+        }
+        final List<org.tripatha.store.tx.TxJournal.PendingEntry> all = dao.pendingTransactions(false);
+        final long now = System.currentTimeMillis();
+        int expired = 0;
+        for (final var e : all) {
+            if (e.leaseExpiresAtMs() < now) {
+                expired++;
+            }
+        }
+        return new TxStatus(txSettings.enabled(), txSettings.journal(), txSettings.locking(),
+                dao.getStore() != null && dao.getStore().supportsSnapshots(), all.size(), expired, all);
+    }
+
+    int recoverTransactions(final boolean expiredOnly) {
+        if (!(repository.getSail() instanceof RdfCloudTripleStore<?> sail)
+                || !(sail.getRyaDAO() instanceof RyaStoreDAO dao)) {
+            return 0;
+        }
+        final int recovered = dao.recoverTransactions(expiredOnly);
+        if (recovered > 0) {
+            resultCache.invalidate();
+        }
+        return recovered;
+    }
+
+    private <T> T runWithConflictRetry(final java.util.function.Supplier<T> work) {
+        final int maxAttempts = txSettings.enabled() ? 1 + txSettings.conflictRetries() : 1;
+        for (int attempt = 1; ; attempt++) {
+            try {
+                return work.get();
+            } catch (final RuntimeException e) {
+                if (attempt >= maxAttempts || !isConflict(e)) {
+                    throw e;
+                }
+                try {
+                    final long baseMs = Math.min(100L, 10L * attempt);
+                    final long jitterMs = java.util.concurrent.ThreadLocalRandom.current().nextLong(baseMs + 1L);
+                    Thread.sleep(baseMs + jitterMs);
+                } catch (final InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw e;
+                }
+            }
+        }
+    }
+
+    private static boolean isConflict(final Throwable t) {
+        for (Throwable cur = t; cur != null; cur = cur.getCause()) {
+            if (cur instanceof org.eclipse.rdf4j.sail.SailConflictException
+                    || cur instanceof org.tripatha.store.tx.TxConflictException) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void rollbackQuietly(final SailRepositoryConnection conn) {
+        try {
+            if (conn.isActive()) {
+                conn.rollback();
+            }
+        } catch (final RuntimeException ignored) {
+        }
     }
 
     /** Result of SHACL validation against an ad-hoc shapes graph. */

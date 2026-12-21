@@ -135,6 +135,36 @@ public interface Store extends AutoCloseable {
     }
 
     /**
+     * Atomically checks that the unlabelled cell {@code (row, family, qualifier)} in {@code table}
+     * currently holds {@code expectedValue} ({@code null} means the cell must be absent), and if so
+     * sets it to {@code newValue} ({@code null} deletes the cell). Backed by native single-row CAS
+     * ({@code ConditionalWriter} on Accumulo, {@code checkAndMutate} on HBase, synchronized write on
+     * RocksDB) for transaction journals and optimistic concurrency control.
+     *
+     * @return {@code true} if the condition held and the mutation was applied; {@code false} otherwise
+     */
+    default boolean compareAndSet(final String table, final byte[] row, final byte[] family, final byte[] qualifier,
+            final byte[] expectedValue, final byte[] newValue) {
+        throw new UnsupportedOperationException(backend() + " does not support compareAndSet");
+    }
+
+    /**
+     * Whether this backend supports consistent point-in-time read snapshots via
+     * {@link #openSnapshot()} (Level 4a Snapshot Isolation, e.g. native RocksDB {@code Snapshot}).
+     */
+    default boolean supportsSnapshots() {
+        return false;
+    }
+
+    /**
+     * Opens a consistent point-in-time read snapshot. Only called when {@link #supportsSnapshots()}
+     * returns {@code true}. Callers must close the returned snapshot when the transaction finishes.
+     */
+    default StoreSnapshot openSnapshot() {
+        throw new UnsupportedOperationException(backend() + " does not support read snapshots");
+    }
+
+    /**
      * Creates an online point-in-time checkpoint at {@code target} when the backend supports local
      * snapshots (such as RocksDB {@code Checkpoint}), without pausing reads or writes.
      *
