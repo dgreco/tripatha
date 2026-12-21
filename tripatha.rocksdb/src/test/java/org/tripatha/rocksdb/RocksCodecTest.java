@@ -108,6 +108,19 @@ class RocksCodecTest {
         assertEquals(0, counter.timestamp());
         assertEquals(-3, RocksCodec.counter(counter.value()));
         assertEquals(Long.MIN_VALUE, RocksCodec.timestamp(RocksCodec.value(Long.MIN_VALUE, b(""))));
+
+        // Compact 0-byte encoding for timestamp==0 with empty payload (O57).
+        final byte[] compact = RocksCodec.value(0L, new byte[0]);
+        assertEquals(0, compact.length);
+        assertEquals(0L, RocksCodec.timestamp(compact));
+        final Cell emptyCell = RocksCodec.cell(RocksCodec.key(b("r"), b("f"), b("q"), b("L")), compact, false);
+        assertEquals(0L, emptyCell.timestamp());
+        assertEquals(0, emptyCell.value().length);
+        assertArrayEquals(b("L"), emptyCell.visibility());
+        // Legacy 8-byte zero-timestamp encoding still decodes identically.
+        final Cell legacyEmpty = RocksCodec.cell(RocksCodec.key(b("r"), b("f"), b("q"), b("")), new byte[8], false);
+        assertEquals(0L, legacyEmpty.timestamp());
+        assertEquals(0, legacyEmpty.value().length);
     }
 
     @Test

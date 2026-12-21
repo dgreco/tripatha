@@ -136,6 +136,9 @@ public final class RocksBulkFileLoader {
     private static final byte[] CF_S = RdfCloudTripleStoreConstants.SUBJECT_CF.getBytes(StandardCharsets.UTF_8);
     private static final byte[] CF_SP = RdfCloudTripleStoreConstants.SUBJECTPRED_CF.getBytes(StandardCharsets.UTF_8);
     private static final byte[] CF_SO = RdfCloudTripleStoreConstants.SUBJECTOBJECT_CF.getBytes(StandardCharsets.UTF_8);
+    /** Encoded {@code rdf:type 00 FF} row prefix in {@code RocksCodec.key}; never omitted so {@code GraphSizes} stays exact. */
+    private static final byte[] RDF_TYPE_ROW_PREFIX = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type\u0000\u00ff"
+            .getBytes(StandardCharsets.ISO_8859_1);
 
     private RocksBulkFileLoader() {
     }
@@ -2355,6 +2358,14 @@ public final class RocksBulkFileLoader {
         }
     }
 
+    /**
+     * Whether a {@link RocksCodec}-encoded {@code eval} counter key with final global sum {@code 1}
+     * can be omitted when loading into an empty store (O57). The planner treats any missing counter
+     * as {@code 1}, so omitting sole-cell 1-counters for {@code s}, {@code sp}, {@code so},
+     * {@code o}, and non-{@code rdf:type} {@code po} shrinks {@code eval} by ~75-85% with zero
+     * query-plan change. {@code p}, {@code rdf:type} {@code po} (used by {@code GraphSizes}),
+     * {@code t} (datatype markers), and {@code h} (value histograms) are always retained.
+     */
     private static boolean isSubjectCounterKey(final byte[] buf, final int start, final int len) {
         int i = start + len - 1;
         while (i >= start && buf[i] != 0) {
@@ -2372,10 +2383,25 @@ public final class RocksBulkFileLoader {
         final int famStart = i + 2;
         final int famLen = famEnd - famStart;
         if (famLen == 1) {
-            return buf[famStart] == 's';
+            final byte f = buf[famStart];
+            return f == 's' || f == 'o';
         }
         if (famLen == 2) {
-            return buf[famStart] == 's' && (buf[famStart + 1] == 'p' || buf[famStart + 1] == 'o');
+            final byte f0 = buf[famStart];
+            final byte f1 = buf[famStart + 1];
+            if (f0 == 's' && (f1 == 'p' || f1 == 'o')) {
+                return true;
+            }
+            if (f0 == 'p' && f1 == 'o') {
+                // Keep all rdf:type po counters so GraphSizes.classSizes remains exact even for singleton classes.
+                final int rowLen = i - start;
+                if (rowLen >= RDF_TYPE_ROW_PREFIX.length
+                        && Arrays.equals(buf, start, start + RDF_TYPE_ROW_PREFIX.length,
+                                RDF_TYPE_ROW_PREFIX, 0, RDF_TYPE_ROW_PREFIX.length)) {
+                    return false;
+                }
+                return true;
+            }
         }
         return false;
     }

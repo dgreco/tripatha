@@ -235,7 +235,8 @@ public final class RocksStore implements Store, FastStreamIngester {
             try {
                 final byte[] stored = database.db().get(cf, key);
                 final byte[] current = stored == null ? null
-                        : java.util.Arrays.copyOfRange(stored, Long.BYTES, stored.length);
+                        : stored.length <= Long.BYTES ? new byte[0]
+                                : java.util.Arrays.copyOfRange(stored, Long.BYTES, stored.length);
                 if (expectedValue == null) {
                     if (current != null) {
                         return false;
