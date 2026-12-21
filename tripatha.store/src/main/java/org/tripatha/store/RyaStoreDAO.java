@@ -599,10 +599,60 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
      */
     private static void checkStorable(final RyaStatement stmt) {
         if (stmt.getContext() != null && stmt.getContext().getData().indexOf('\u0000') >= 0) {
-            throw new RyaDAOException("A graph IRI may not contain the character U+0000: " + stmt.getContext().getData().replace('\u0000', '?'));
+            throw new RyaDAOException(new org.tripatha.api.resolver.UnsupportedValueException(
+                    "A graph IRI may not contain the character U+0000: "
+                            + stmt.getContext().getData().replace('\u0000', '?')));
         }
         if (stmt.getQualifer() != null && stmt.getQualifer().indexOf('\u0000') >= 0) {
-            throw new RyaDAOException("A statement qualifier may not contain the character U+0000");
+            throw new RyaDAOException(new org.tripatha.api.resolver.UnsupportedValueException(
+                    "A statement qualifier may not contain the character U+0000"));
+        }
+    }
+
+    /**
+     * Validates every statement, graph IRI, visibility expression, and index constraint in
+     * {@code batch} BEFORE it is written to {@code <prefix>txlog}. Rejecting invalid data here
+     * prevents poison-pill records from entering the commit journal and surfaces HTTP 400 cleanly.
+     */
+    public void validateTxBatch(final TxBatch batch) {
+        checkWritable();
+        if (batch == null || batch.isEmpty()) {
+            return;
+        }
+        try {
+            indexes.checkCurrent();
+            for (final TxBatch.Entry entry : batch.entries()) {
+                switch (entry) {
+                    case TxBatch.Add add -> {
+                        final RyaStatement stmt = add.statement();
+                        checkStorable(stmt);
+                        indexes.check(stmt);
+                        final byte[] cv = stmt.getColumnVisibility();
+                        if (cv != null && cv.length > 0) {
+                            org.tripatha.store.visibility.VisibilityExpression.parse(cv);
+                        }
+                        mutationsFactory.serialize(stmt);
+                    }
+                    case TxBatch.Delete del -> mutationsFactory.serializeDelete(del.statement());
+                    case TxBatch.Clear clear -> {
+                        for (final RyaIRI g : clear.graphs()) {
+                            if (g != null && g.getData().indexOf('\u0000') >= 0) {
+                                throw new RyaDAOException(new org.tripatha.api.resolver.UnsupportedValueException(
+                                        "A graph IRI may not contain the character U+0000: "
+                                                + g.getData().replace('\u0000', '?')));
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (final org.tripatha.api.resolver.UnsupportedValueException e) {
+            throw e;
+        } catch (final IllegalArgumentException e) {
+            throw new RyaDAOException(new org.tripatha.api.resolver.UnsupportedValueException(e.getMessage()));
+        } catch (final RyaDAOException e) {
+            throw e;
+        } catch (final Exception e) {
+            throw new RyaDAOException(e);
         }
     }
 
@@ -783,12 +833,15 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
             }
             org.tripatha.store.tx.TxLeaseFence.checkBeforeWrite();
             writer.flush();
-        } catch (final org.tripatha.store.tx.TxConflictException e) {
+        } catch (final Throwable e) {
             writer.discard();
-            throw e;
-        } catch (final RyaDAOException e) {
-            throw e;
-        } catch (final Exception e) {
+            indexes.discardCounts();
+            if (e instanceof RyaDAOException r) {
+                throw r;
+            }
+            if (e instanceof Error err) {
+                throw err;
+            }
             throw new RyaDAOException(e);
         }
     }

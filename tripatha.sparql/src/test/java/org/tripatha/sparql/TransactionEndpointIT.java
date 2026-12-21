@@ -179,4 +179,31 @@ class TransactionEndpointIT {
         assertEquals(org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE, failure.status());
         assertTrue(failure.message().contains("journaled"), failure.message());
     }
+
+    @Test
+    void invalidGraphIriUpdateReturns400AndDoesNotPoisonTxLog() throws Exception {
+        final String base = "http://localhost:" + port;
+        final String badUpdate = "INSERT { GRAPH ?g { <urn:a> <urn:p> \"x\" } } "
+                + "WHERE { BIND(IRI(CONCAT(\"urn:bad\", \"\\u0000\", \"g\")) AS ?g) }";
+
+        final HttpResponse<String> badResp = http.send(HttpRequest.newBuilder(URI.create(base + "/sparql"))
+                .header("Content-Type", "application/sparql-update")
+                .POST(HttpRequest.BodyPublishers.ofString(badUpdate))
+                .build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(400, badResp.statusCode(), badResp.body());
+
+        final HttpResponse<String> status = http.send(
+                HttpRequest.newBuilder(URI.create(base + "/admin/tx/status")).GET().build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, status.statusCode(), status.body());
+        assertTrue(status.body().contains("\"pending\":0"), status.body());
+
+        // Subsequent updates to both default graph and unrelated named graph must succeed.
+        final String goodUpdate = "INSERT DATA { <urn:ok> <urn:p> \"default\" . GRAPH <urn:good> { <urn:ok> <urn:p> \"named\" } }";
+        final HttpResponse<String> okResp = http.send(HttpRequest.newBuilder(URI.create(base + "/sparql"))
+                .header("Content-Type", "application/sparql-update")
+                .POST(HttpRequest.BodyPublishers.ofString(goodUpdate))
+                .build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(204, okResp.statusCode(), okResp.body());
+    }
 }

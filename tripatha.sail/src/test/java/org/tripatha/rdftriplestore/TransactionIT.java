@@ -1029,6 +1029,147 @@ public class TransactionIT extends RyaSailITBase {
         }
     }
 
+    /**
+     * Regression test for invalid updates (e.g. U+0000 in graph IRI) poisoning {@code txlog}:
+     * the batch must be validated BEFORE writing to {@code txlog} (surfacing
+     * {@code UnsupportedValueException}), leaving zero pending journal entries and allowing
+     * subsequent commits on unrelated named graphs and the default graph to succeed.
+     */
+    @Test
+    public void invalidGraphUpdateIsRejectedBeforeJournalingAndDoesNotBlockLaterWrites() {
+        final StoreRdfConfiguration conf = txConf("graph");
+        conf.setTxRecoveryIntervalMs(0L);
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail = RyaSailFactory.createSail(getStore(), conf);
+        final SailRepository repo = new SailRepository(sail);
+        repo.init();
+        try {
+            final RyaStoreDAO dao = (RyaStoreDAO) sail.getRyaDAO();
+            final String badUpdate = "INSERT { GRAPH ?g { <urn:a> <urn:p> \"x\" } } "
+                    + "WHERE { BIND(IRI(CONCAT(\"urn:bad\", \"\\u0000\", \"g\")) AS ?g) }";
+
+            try (SailRepositoryConnection c = repo.getConnection()) {
+                c.begin();
+                c.prepareUpdate(QueryLanguage.SPARQL, badUpdate).execute();
+                final RepositoryException err = assertThrows(RepositoryException.class, c::commit);
+                assertTrue(hasCause(err, org.tripatha.api.resolver.UnsupportedValueException.class),
+                        () -> "Expected UnsupportedValueException, got: " + err);
+                assertFalse(hasCause(err, org.tripatha.store.tx.TxOutcomeUnknownException.class),
+                        "Invalid batch must fail before journaling, never with TxOutcomeUnknownException");
+                c.rollback();
+            }
+
+            assertTrue(dao.pendingTransactions(false).isEmpty(),
+                    "Invalid update must never write a poison-pill record into txlog");
+
+            // Unrelated named graph and default graph commits must succeed cleanly.
+            try (SailRepositoryConnection c = repo.getConnection()) {
+                c.begin();
+                c.add(ALICE, STATE, VF.createLiteral("named-ok"), G2);
+                c.add(BOB, STATE, VF.createLiteral("default-ok"));
+                c.commit();
+            }
+            try (SailRepositoryConnection verify = repo.getConnection()) {
+                assertEquals(Set.of("named-ok", "default-ok"), selectStates(verify));
+            }
+        } finally {
+            repo.shutDown();
+        }
+    }
+
+    /**
+     * Regression test for defense-in-depth poison-pill quarantine: if an unrecoverable entry
+     * (e.g. a graph IRI containing U+0000 written by an older version) already exists in
+     * {@code txlog}, recovery must quarantine it out of {@code tx:} rather than blocking all
+     * future writes and recoveries.
+     */
+    @Test
+    public void poisonPillJournalEntryIsQuarantinedAndDoesNotBlockRecoveryOrLaterWrites() {
+        final StoreRdfConfiguration conf = txConf("graph");
+        conf.setTxRecoveryIntervalMs(0L);
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail = RyaSailFactory.createSail(getStore(), conf);
+        final SailRepository repo = new SailRepository(sail);
+        repo.init();
+        try {
+            final RyaStoreDAO dao = (RyaStoreDAO) sail.getRyaDAO();
+            final long now = System.currentTimeMillis();
+            final RyaStatement badStmt = new RyaStatement(new RyaIRI("urn:a"), new RyaIRI("urn:p"),
+                    new RyaType("x"), new RyaIRI("urn:bad\u0000g"), null, null, null, now - 5_000L);
+            dao.txCoordinator().journal().writeCommittedAt(
+                    new TxBatch("poison-pill-tx1", "", List.of(new TxBatch.Add(badStmt))),
+                    now - 35_000L, now - 2_000L);
+
+            // Recovery must quarantine the unrecoverable entry without throwing.
+            assertEquals(0, dao.recoverTransactions(true));
+            assertTrue(dao.pendingTransactions(false).isEmpty(),
+                    "Poison-pill entry must be quarantined out of pending tx: rows");
+
+            // Subsequent commits to named and default graphs must succeed cleanly.
+            try (SailRepositoryConnection c = repo.getConnection()) {
+                c.begin();
+                c.add(ALICE, STATE, VF.createLiteral("after-quarantine-g1"), G1);
+                c.add(BOB, STATE, VF.createLiteral("after-quarantine-default"));
+                c.commit();
+            }
+            try (SailRepositoryConnection verify = repo.getConnection()) {
+                assertEquals(Set.of("after-quarantine-g1", "after-quarantine-default"), selectStates(verify));
+            }
+        } finally {
+            repo.shutDown();
+        }
+    }
+
+    /**
+     * Regression test for non-conflict storage errors during {@code applyTxBatch}: any failure
+     * (not only lease loss) must discard locally buffered writes in {@code CellWriter} so the next
+     * commit on that server does not flush abandoned data from the failed commit.
+     */
+    @Test
+    public void storageErrorDuringApplyDiscardsBufferedWrites() {
+        final StoreRdfConfiguration conf = txConf("graph");
+        conf.setTxJournal(false);
+        conf.setTxRecoveryIntervalMs(0L);
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail = RyaSailFactory.createSail(getStore(), conf);
+        final SailRepository repo = new SailRepository(sail);
+        repo.init();
+        try {
+            final RyaStoreDAO dao = (RyaStoreDAO) sail.getRyaDAO();
+            try (SailRepositoryConnection seed = repo.getConnection()) {
+                seed.begin();
+                seed.add(ALICE, STATE, VF.createLiteral("seed"), G1);
+                seed.commit();
+            }
+
+            // Simulate a storage I/O failure right after writes are buffered in CellWriter and before flush.
+            dao.setBeforeTxFlushHookForTest(() -> {
+                dao.setBeforeTxFlushHookForTest(null);
+                throw new org.tripatha.api.persist.RyaDAOException("simulated storage I/O error");
+            });
+            try (SailRepositoryConnection failedTx = repo.getConnection()) {
+                failedTx.begin();
+                failedTx.add(ALICE, STATE, VF.createLiteral("leaked-after-io-error"), G1);
+                assertThrows(RepositoryException.class, failedTx::commit);
+                failedTx.rollback();
+            }
+
+            // Next commit replaces G1 and flushes on the exact same DAO/CellWriter.
+            try (SailRepositoryConnection nextTx = repo.getConnection()) {
+                nextTx.begin();
+                nextTx.clear(G1);
+                nextTx.add(ALICE, STATE, VF.createLiteral("replacement-ok"), G1);
+                nextTx.add(BOB, STATE, VF.createLiteral("g2-ok"), G2);
+                nextTx.commit();
+            }
+
+            try (SailRepositoryConnection verify = repo.getConnection()) {
+                assertEquals(Set.of("replacement-ok", "g2-ok"), selectStates(verify));
+                assertFalse(verify.hasStatement(ALICE, STATE, VF.createLiteral("leaked-after-io-error"), false, G1),
+                        "Buffered write from failed commit leaked after storage I/O error!");
+            }
+        } finally {
+            repo.shutDown();
+        }
+    }
+
     private static Set<String> selectStates(final SailRepositoryConnection conn) {
         final Set<String> values = new HashSet<>();
         try (TupleQueryResult res = conn.prepareTupleQuery("SELECT ?v WHERE { ?s <urn:state> ?v }").evaluate()) {

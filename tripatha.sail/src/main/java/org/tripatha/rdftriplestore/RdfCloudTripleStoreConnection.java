@@ -783,7 +783,11 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
                 dao.txCoordinator().commit(txId, storeConf, plan.lockScopes(),
                         versions == null ? Map.of() : versions,
                         plan.bumpScopes(),
-                        () -> buffer.resolveConcreteBatch(txId, dao, storeConf),
+                        () -> {
+                            final var batch = buffer.resolveConcreteBatch(txId, dao, storeConf);
+                            dao.validateTxBatch(batch);
+                            return batch;
+                        },
                         batch -> dao.applyTxBatch(batch, storeConf, true),
                         dao::replayTxBatch);
                 return;

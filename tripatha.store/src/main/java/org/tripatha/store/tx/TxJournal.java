@@ -63,6 +63,8 @@ public final class TxJournal {
     private static final byte[] CF = "j".getBytes(StandardCharsets.UTF_8);
     private static final byte[] CQ_ENTRY = "entry".getBytes(StandardCharsets.UTF_8);
     private static final byte[] CQ_LEASE = "lease".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] FAILED_CF = "f".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] FAILED_CQ_ERROR = "error".getBytes(StandardCharsets.UTF_8);
     private static final ScanSpec JOURNAL_FAMILY_SCAN = ScanSpec.builder(Auths.NONE).family(CF).build();
     private static final ScanSpec LEASE_COL_SCAN = ScanSpec.builder(Auths.NONE).column(CF, CQ_LEASE).build();
     private static final WriterOptions JOURNAL_WRITER = new WriterOptions(
@@ -269,6 +271,12 @@ public final class TxJournal {
                     }
                     try (TxLeaseFence.Guard ignored = held == null ? () -> {} : TxLeaseFence.attach(held)) {
                         applier.accept(fresh.batch());
+                    } catch (final RuntimeException err) {
+                        if (isPermanentFailure(err)) {
+                            quarantine(fresh.txId(), err);
+                            return false;
+                        }
+                        throw err;
                     }
                     if (held != null) {
                         held.assertHeld();
@@ -316,6 +324,41 @@ public final class TxJournal {
         return anyAlreadyBumped ? VersionState.ALREADY_APPLIED : VersionState.NEEDS_REPLAY;
     }
 
+    /**
+     * Returns {@code true} for permanent validation/encoding errors that can never succeed on
+     * retry (so the entry must be quarantined instead of poisoning all future writes).
+     */
+    private static boolean isPermanentFailure(final Throwable t) {
+        for (Throwable cur = t; cur != null; cur = cur.getCause()) {
+            if (cur instanceof TxConflictException) {
+                return false;
+            }
+            if (cur instanceof org.tripatha.api.resolver.UnsupportedValueException
+                    || cur instanceof org.tripatha.api.resolver.RyaTypeResolverException
+                    || cur instanceof IllegalArgumentException) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Moves an unrecoverable poison-pill journal entry out of {@code tx:<txId>} into
+     * {@code failed:<txId>} and logs it so it can never block subsequent commits or recoveries.
+     */
+    private void quarantine(final String txId, final Throwable error) {
+        final String reason = error.getMessage() == null ? error.getClass().getName() : error.getMessage();
+        log.error("Quarantining unrecoverable journaled transaction {} to failed:{}: {}", txId, txId, reason, error);
+        try {
+            final byte[] failedRow = ("failed:" + txId).getBytes(StandardCharsets.UTF_8);
+            store.compareAndSet(txLogTable, failedRow, FAILED_CF, FAILED_CQ_ERROR, null,
+                    reason.getBytes(StandardCharsets.UTF_8));
+        } catch (final RuntimeException ignored) {
+            // Best-effort dead-letter record; removing tx:<txId> below is what unblocks writers.
+        }
+        markComplete(txId);
+    }
+
     private List<PendingEntry> scanPending(final KeyRange range, final boolean onlyExpired, final long nowMs) {
         final List<PendingEntry> out = new ArrayList<>();
         byte[] currentRow = null;
@@ -326,7 +369,7 @@ public final class TxJournal {
                 final Cell cell = cells.next();
                 final byte[] row = cell.row();
                 if (currentRow != null && !Arrays.equals(currentRow, row)) {
-                    emitIfValid(entryVal, renewedExpiry, onlyExpired, nowMs, out);
+                    emitIfValid(currentRow, entryVal, renewedExpiry, onlyExpired, nowMs, out);
                     entryVal = null;
                     renewedExpiry = Long.MIN_VALUE;
                 }
@@ -342,11 +385,13 @@ public final class TxJournal {
                 }
             }
         }
-        emitIfValid(entryVal, renewedExpiry, onlyExpired, nowMs, out);
+        if (currentRow != null) {
+            emitIfValid(currentRow, entryVal, renewedExpiry, onlyExpired, nowMs, out);
+        }
         return out;
     }
 
-    private static void emitIfValid(final byte[] val, final long renewedExpiry, final boolean onlyExpired,
+    private void emitIfValid(final byte[] row, final byte[] val, final long renewedExpiry, final boolean onlyExpired,
             final long nowMs, final List<PendingEntry> out) {
         if (val == null || val.length <= HEADER_BYTES || val[0] != STATUS_COMMITTED) {
             return;
@@ -360,8 +405,15 @@ public final class TxJournal {
             return;
         }
         final byte[] payload = Arrays.copyOfRange(val, HEADER_BYTES, val.length);
-        final TxBatch batch = TxSerializer.deserialize(payload);
-        out.add(new PendingEntry(batch.txId(), createdAt, effectiveExpiry, batch));
+        try {
+            final TxBatch batch = TxSerializer.deserialize(payload);
+            out.add(new PendingEntry(batch.txId(), createdAt, effectiveExpiry, batch));
+        } catch (final RuntimeException corrupt) {
+            final String txId = row.length > TX_PREFIX.length
+                    ? new String(row, TX_PREFIX.length, row.length - TX_PREFIX.length, StandardCharsets.UTF_8)
+                    : "corrupt";
+            quarantine(txId, corrupt);
+        }
     }
 
     private static byte[] txRow(final String txId) {

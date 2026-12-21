@@ -489,6 +489,11 @@ public final class IndexManager implements IndexCatalog {
         }
     }
 
+    /** Drops buffered text posting counts after an aborted transactional apply. */
+    public void discardCounts() {
+        pendingCounts.clear();
+    }
+
     /** Hands the counts of the current write call to the writer: one cell per word, predicate and label. */
     public void flushCounts() throws Exception {
         if (pendingCounts.isEmpty()) {
