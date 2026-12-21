@@ -29,6 +29,7 @@ import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.ErrorResponse;
 import org.tripatha.api.resolver.UnsupportedValueException;
 import org.tripatha.store.tx.TxConflictException;
+import org.tripatha.store.tx.TxOutcomeUnknownException;
 
 /** One interpretation of a failure for the HTTP response and the end of a trace. */
 record SparqlFailure(HttpStatusCode status, String message, HttpHeaders headers, String traceStatus) {
@@ -53,6 +54,9 @@ record SparqlFailure(HttpStatusCode status, String message, HttpHeaders headers,
                 }
                 case UnsupportedValueException unsupported -> {
                     return new SparqlFailure(HttpStatus.BAD_REQUEST, unsupported.getMessage());
+                }
+                case TxOutcomeUnknownException unknown -> {
+                    return new SparqlFailure(HttpStatus.SERVICE_UNAVAILABLE, unknown.getMessage());
                 }
                 case SailConflictException conflict -> {
                     return new SparqlFailure(HttpStatus.CONFLICT, conflict.getMessage());
