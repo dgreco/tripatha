@@ -15,7 +15,9 @@
  */
 package org.tripatha.accumulo;
 
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import org.apache.accumulo.core.client.AccumuloException;
@@ -41,9 +43,18 @@ import org.tripatha.store.trace.Trace;
  */
 final class AccumuloCellWriter implements CellWriter {
     private static final ColumnVisibility EMPTY_CV = new ColumnVisibility(new byte[0]);
+    private static final int FENCED_FLUSH_CHUNK = 10_000;
+
+    private record StagedMutation(BatchWriter writer, Mutation mutation) {
+    }
 
     private final MultiTableBatchWriter writer;
     private final Map<String, TableWriter> tables = new HashMap<>();
+    /**
+     * Staged mutations held locally while a transactional {@code TxLeaseFence} is active so
+     * {@link #discard()} drops them cleanly without touching {@link MultiTableBatchWriter}.
+     */
+    private final List<StagedMutation> staged = new ArrayList<>();
 
     AccumuloCellWriter(final MultiTableBatchWriter writer) {
         this.writer = writer;
@@ -74,6 +85,10 @@ final class AccumuloCellWriter implements CellWriter {
                 trace.wrote(table, mutation.getUpdates().size(), deletes, mutation.numBytes());
             }
             org.tripatha.store.tx.TxLeaseFence.checkFast();
+            if (org.tripatha.store.tx.TxLeaseFence.current() != null) {
+                staged.add(new StagedMutation(bw, mutation));
+                return;
+            }
             try {
                 bw.addMutation(mutation);
             } catch (final MutationsRejectedException e) {
@@ -109,12 +124,24 @@ final class AccumuloCellWriter implements CellWriter {
     }
 
     @Override
+    public void discard() {
+        staged.clear();
+    }
+
+    @Override
     public void flush() {
-        org.tripatha.store.tx.TxLeaseFence.checkBeforeWrite();
         final Trace trace = StoreTrace.current();
         final long t0 = System.nanoTime();
         try {
+            if (!staged.isEmpty()) {
+                flushStaged();
+                return;
+            }
+            org.tripatha.store.tx.TxLeaseFence.checkBeforeWrite();
             writer.flush();
+        } catch (final org.tripatha.store.tx.TxConflictException e) {
+            discard();
+            throw e;
         } catch (final MutationsRejectedException e) {
             throw new RyaDAOException(e);
         } finally {
@@ -122,6 +149,20 @@ final class AccumuloCellWriter implements CellWriter {
                 trace.flushed(System.nanoTime() - t0);
             }
         }
+    }
+
+    private void flushStaged() throws MutationsRejectedException {
+        final int total = staged.size();
+        for (int start = 0; start < total; start += FENCED_FLUSH_CHUNK) {
+            org.tripatha.store.tx.TxLeaseFence.checkBeforeWrite();
+            final int end = Math.min(total, start + FENCED_FLUSH_CHUNK);
+            for (int i = start; i < end; i++) {
+                final StagedMutation sm = staged.get(i);
+                sm.writer().addMutation(sm.mutation());
+            }
+            writer.flush();
+        }
+        staged.clear();
     }
 
     @Override
