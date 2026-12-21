@@ -19,7 +19,7 @@
     <parent>
         <groupId>org.tripatha</groupId>
         <artifactId>tripatha</artifactId>
-        <version>1.2.7-SNAPSHOT</version>
+        <version>1.2.7</version>
     </parent>
 
     <!-- Only built with -Pcoverage: merges every module's unit and integration test coverage into one report. -->
