@@ -408,7 +408,13 @@ public class TransactionIT extends RyaSailITBase {
                 assertFalse(reader.hasStatement(ALICE, STATE, VF.createLiteral("v2"), false, G1));
                 assertEquals(1L, reader.size());
                 assertEquals(Set.of(G1), new HashSet<>(reader.getContextIDs().stream().toList()));
-                reader.commit();
+
+                // First-Committer-Wins: even if reader writes G2 (first touched after writer committed G2),
+                // snapshot-pinned version tracking detects the conflict on commit.
+                reader.add(BOB, STATE, VF.createLiteral("reader-conflict"), G2);
+                final RepositoryException err = assertThrows(RepositoryException.class, reader::commit);
+                assertTrue(hasCause(err, SailConflictException.class), () -> "Expected SailConflictException, got: " + err);
+                reader.rollback();
             }
 
             // A fresh transaction now observes the committed state.
