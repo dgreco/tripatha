@@ -38,10 +38,15 @@ public class ShortRyaTypeResolver extends RyaTypeResolverImpl {
     }
 
     @Override
+    protected boolean preservesNonCanonicalLexicalForm() {
+        return true;
+    }
+
+    @Override
     protected String serializeData(String data) throws
                                                 RyaTypeResolverException {
         try {
-            return INTEGER_STRING_TYPE_ENCODER.encode(Integer.parseInt(data));
+            return INTEGER_STRING_TYPE_ENCODER.encode(Integer.parseInt(data.trim()));
         } catch (NumberFormatException e) {
             throw new RyaTypeResolverException(
                     "Exception occurred serializing data[" + data + "]", e);

@@ -36,9 +36,14 @@ public class ByteRyaTypeResolver extends RyaTypeResolverImpl {
     }
 
     @Override
+    protected boolean preservesNonCanonicalLexicalForm() {
+        return true;
+    }
+
+    @Override
     protected String serializeData(String data) throws RyaTypeResolverException {
         try {
-            Byte value = Byte.parseByte(data);
+            Byte value = Byte.parseByte(data.trim());
             return BYTE_STRING_TYPE_ENCODER.encode(value);
         } catch (NumberFormatException e) {
             throw new RyaTypeResolverException(

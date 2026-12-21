@@ -39,6 +39,11 @@ public class FloatRyaTypeResolver extends RyaTypeResolverImpl {
     }
 
     @Override
+    protected boolean preservesNonCanonicalLexicalForm() {
+        return true;
+    }
+
+    @Override
     protected String serializeData(String data) throws RyaTypeResolverException {
         try {
             float value = XMLDatatypeUtil.parseFloat(data.trim());

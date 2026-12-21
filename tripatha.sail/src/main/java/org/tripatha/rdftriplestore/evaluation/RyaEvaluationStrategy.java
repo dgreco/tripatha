@@ -627,7 +627,7 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
         return super.prepare(node, context);
     }
 
-    /** Constant-shape GeoSPARQL relations reuse one prepared JTS geometry per query (O43), and fused float/double string casts (O50b). */
+    /** Constant-shape GeoSPARQL relations reuse one prepared JTS geometry per query (O43), Unicode code-point string built-ins, and fused float/double string casts (O50b). */
     @Override
     public QueryValueEvaluationStep prepare(final FunctionCall node, final QueryEvaluationContext context)
             throws QueryEvaluationException {
@@ -636,13 +636,31 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
         if (geo != null) {
             return geo;
         }
+        final QueryValueEvaluationStep unicodeFn = UnicodeStringFunctions.prepare(node, vf, arg -> precompile(arg, context));
+        if (unicodeFn != null) {
+            return unicodeFn;
+        }
         final String floatVar = FastGroupStep.unwrapStringCast(node, XSD.FLOAT.stringValue());
         if (floatVar != null) {
+            final boolean viaStr = node.getArgs().get(0) instanceof FunctionCall;
             final java.util.function.Function<BindingSet, Value> getter = context.getValue(floatVar);
             return bs -> {
                 final Value v = getter.apply(bs);
                 if (v == null) {
                     throw new ValueExprEvaluationException("Unbound variable " + floatVar);
+                }
+                if (!viaStr) {
+                    if (!(v instanceof org.eclipse.rdf4j.model.Literal lit) || lit.getLanguage().isPresent()) {
+                        throw new ValueExprEvaluationException("Cannot cast to xsd:float: " + v);
+                    }
+                    final org.eclipse.rdf4j.model.base.CoreDatatype dt = lit.getCoreDatatype();
+                    if (dt == org.eclipse.rdf4j.model.base.CoreDatatype.XSD.BOOLEAN) {
+                        return vf.createLiteral(lit.booleanValue() ? 1.0f : 0.0f);
+                    }
+                    if (dt != org.eclipse.rdf4j.model.base.CoreDatatype.XSD.STRING
+                            && !(dt.isXSDDatatype() && ((org.eclipse.rdf4j.model.base.CoreDatatype.XSD) dt).isNumericDatatype())) {
+                        throw new ValueExprEvaluationException("Cannot cast " + dt + " to xsd:float");
+                    }
                 }
                 try {
                     return vf.createLiteral(FastGroupStep.parseXsdFloat(v.stringValue()));
@@ -653,11 +671,25 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
         }
         final String doubleVar = FastGroupStep.unwrapStringCast(node, XSD.DOUBLE.stringValue());
         if (doubleVar != null) {
+            final boolean viaStr = node.getArgs().get(0) instanceof FunctionCall;
             final java.util.function.Function<BindingSet, Value> getter = context.getValue(doubleVar);
             return bs -> {
                 final Value v = getter.apply(bs);
                 if (v == null) {
                     throw new ValueExprEvaluationException("Unbound variable " + doubleVar);
+                }
+                if (!viaStr) {
+                    if (!(v instanceof org.eclipse.rdf4j.model.Literal lit) || lit.getLanguage().isPresent()) {
+                        throw new ValueExprEvaluationException("Cannot cast to xsd:double: " + v);
+                    }
+                    final org.eclipse.rdf4j.model.base.CoreDatatype dt = lit.getCoreDatatype();
+                    if (dt == org.eclipse.rdf4j.model.base.CoreDatatype.XSD.BOOLEAN) {
+                        return vf.createLiteral(lit.booleanValue() ? 1.0d : 0.0d);
+                    }
+                    if (dt != org.eclipse.rdf4j.model.base.CoreDatatype.XSD.STRING
+                            && !(dt.isXSDDatatype() && ((org.eclipse.rdf4j.model.base.CoreDatatype.XSD) dt).isNumericDatatype())) {
+                        throw new ValueExprEvaluationException("Cannot cast " + dt + " to xsd:double");
+                    }
                 }
                 try {
                     return vf.createLiteral(FastGroupStep.parseXsdDouble(v.stringValue()));

@@ -38,6 +38,11 @@ public class BooleanRyaTypeResolver extends RyaTypeResolverImpl {
     }
 
     @Override
+    protected boolean preservesNonCanonicalLexicalForm() {
+        return true;
+    }
+
+    @Override
     protected String serializeData(String data) throws
                                                 RyaTypeResolverException {
         try {

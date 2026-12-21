@@ -483,7 +483,7 @@ public class RyaStoreDAOIT extends StoreITBase {
 	        iter.next();
 	    }
 	    iter.close();
-	    assertEquals(8, count, "Variety of time specs, including BC, pre-1970, duplicate pair ovewrite,future, 3 digit year.");
+	    assertEquals(9, count, "Variety of time specs, including BC, pre-1970, exact duplicate overwrite, distinct -00:00 vs Z lexicals, future, 3 digit year.");
 	}
 
 	@Test

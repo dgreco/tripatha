@@ -78,6 +78,28 @@ public class RyaContext {
         addRyaTypeResolverMapping(new RyaTypeResolverMapping(new IntRyaTypeResolver())); // int
         addRyaTypeResolverMapping(new RyaTypeResolverMapping(new TripleTermResolver())); // RDF 1.2 triple term
 
+        // Escaped plain-string (marker 15) and escaped custom-datatype (marker 16) decoders for
+        // literals containing U+0000 or U+0001 control characters (never used for normal values).
+        byteToResolver.put((byte) RyaTypeResolverImpl.ESCAPED_PLAIN_LITERAL_MARKER, new RyaTypeResolverImpl() {
+            @Override
+            public byte getMarkerByte() {
+                return (byte) ESCAPED_PLAIN_LITERAL_MARKER;
+            }
+
+            @Override
+            public RyaType deserialize(final byte[] bytes) throws RyaTypeResolverException {
+                if (!deserializable(bytes)) {
+                    throw new RyaTypeResolverException("Bytes not deserializable");
+                }
+                final RyaType rt = newInstance();
+                rt.setDataType(getRyaDataType());
+                final byte[] raw = unescapeReservedBytes(bytes, 0, bytes.length - 2);
+                rt.setData(deserializeData(new String(raw, java.nio.charset.StandardCharsets.UTF_8)));
+                return rt;
+            }
+        });
+        byteToResolver.put((byte) CustomDatatypeResolver.ESCAPED_DT_LITERAL_MARKER, defaultResolver);
+
         //add service loaded mappings
         addRyaTypeResolverMappings(new ServiceBackedRyaTypeResolverMappings().getResolvers());
     }
@@ -111,19 +133,28 @@ public class RyaContext {
     }
 
     public byte[] serialize(final RyaType ryaType) throws RyaTypeResolverException {
-        final RyaTypeResolver ryaTypeResolver = retrieveResolver(ryaType.getDataType());
-        if (ryaTypeResolver != null) {
-            return ryaTypeResolver.serialize(ryaType);
-        }
-        return null;
+        final byte[][] parts = serializeType(ryaType);
+        return parts == null ? null : com.google.common.primitives.Bytes.concat(parts[0], parts[1]);
     }
 
     public byte[][] serializeType(final RyaType ryaType) throws RyaTypeResolverException {
         final RyaTypeResolver ryaTypeResolver = retrieveResolver(ryaType.getDataType());
-        if (ryaTypeResolver != null) {
-            return ryaTypeResolver.serializeType(ryaType);
+        if (ryaTypeResolver == null) {
+            return null;
         }
-        return null;
+        if (ryaTypeResolver != defaultResolver
+                && !(ryaTypeResolver instanceof RyaIRIResolver)
+                && !(ryaTypeResolver instanceof TripleTermResolver)
+                && ryaTypeResolver.getClass() != RyaTypeResolverImpl.class) {
+            try {
+                return ryaTypeResolver.serializeType(ryaType);
+            } catch (final RyaTypeResolverException | IllegalArgumentException fallback) {
+                // Ill-typed RDF literals (e.g. "flargh"^^xsd:integer) are syntactically valid RDF
+                // terms: preserve their lexical form and datatype via CustomDatatypeResolver.
+                return defaultResolver.serializeType(ryaType);
+            }
+        }
+        return ryaTypeResolver.serializeType(ryaType);
     }
 
     public RyaType deserialize(final byte[] bytes) throws RyaTypeResolverException {
