@@ -169,6 +169,7 @@ public final class HBaseStore implements Store {
     private final java.util.Map<String, CounterMode> counterModes = new java.util.concurrent.ConcurrentHashMap<>();
     /** The tables created or checked as counter tables. */
     private final java.util.Set<String> counterTables = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private final java.util.concurrent.atomic.AtomicLong lastCasTimestamp = new java.util.concurrent.atomic.AtomicLong();
     private final TableAdmin tables = new Admin_();
     private final StoreAccess access = new Access();
 
@@ -487,11 +488,15 @@ public final class HBaseStore implements Store {
                 }
                 batch.add(d);
                 if (batch.size() >= 1000) {
+                    org.tripatha.store.tx.TxLeaseFence.checkBeforeWrite();
                     mutator.mutate(batch);
                     batch.clear();
                 }
             }
-            mutator.mutate(batch);
+            if (!batch.isEmpty()) {
+                org.tripatha.store.tx.TxLeaseFence.checkBeforeWrite();
+                mutator.mutate(batch);
+            }
             mutator.flush();
         } catch (final IOException e) {
             throw new RyaDAOException(e);
@@ -512,9 +517,10 @@ public final class HBaseStore implements Store {
         } else {
             builder.ifEquals(HBaseCodec.FAMILY, hQual, expectedValue);
         }
+        final long ts = lastCasTimestamp.updateAndGet(prev -> Math.max(System.currentTimeMillis(), prev + 1L));
         final org.apache.hadoop.hbase.client.CheckAndMutate cas = newValue != null
-                ? builder.build(new org.apache.hadoop.hbase.client.Put(hRow).addColumn(HBaseCodec.FAMILY, hQual, newValue))
-                : builder.build(new Delete(hRow).addColumns(HBaseCodec.FAMILY, hQual));
+                ? builder.build(new org.apache.hadoop.hbase.client.Put(hRow).addColumn(HBaseCodec.FAMILY, hQual, ts, newValue))
+                : builder.build(new Delete(hRow).addColumns(HBaseCodec.FAMILY, hQual, ts));
         try (Table t = connection.getTable(name(table))) {
             return t.checkAndMutate(cas).isSuccess();
         } catch (final IOException e) {

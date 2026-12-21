@@ -706,8 +706,10 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
         final Set<GraphMarkerKey> markers = new HashSet<>();
         final Set<DatatypeMarkers.Key> datatypes = new HashSet<>();
         try {
+            org.tripatha.store.tx.TxLeaseFence.checkBeforeWrite();
             indexes.checkCurrent();
             for (final TxBatch.Entry entry : batch.entries()) {
+                org.tripatha.store.tx.TxLeaseFence.checkFast();
                 switch (entry) {
                     case TxBatch.Add add -> {
                         final RyaStatement stmt = add.statement();
@@ -756,9 +758,11 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
                             histograms.writeTo(bwEval);
                         }
                         indexes.flushCounts();
+                        org.tripatha.store.tx.TxLeaseFence.checkBeforeWrite();
                         writer.flush();
                         markers.clear();
                         datatypes.clear();
+                        org.tripatha.store.tx.TxLeaseFence.checkBeforeWrite();
                         dropGraph(aconf, clear.graphs().toArray(RyaIRI[]::new));
                     }
                 }
@@ -771,7 +775,11 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
                 histograms.writeTo(bwEval);
             }
             indexes.flushCounts();
+            org.tripatha.store.tx.TxLeaseFence.checkBeforeWrite();
             writer.flush();
+        } catch (final org.tripatha.store.tx.TxConflictException e) {
+            writer.discard();
+            throw e;
         } catch (final RyaDAOException e) {
             throw e;
         } catch (final Exception e) {
@@ -863,6 +871,7 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
                 }
                 final ScanSpec statementSpec = statements.build();
                 for (final String table : statementTables) {
+                    org.tripatha.store.tx.TxLeaseFence.checkBeforeWrite();
                     store.deleteVisible(table, List.of(KeyRange.all()), statementSpec, writerOptions);
                 }
                 final List<KeyRange> markerRows = new ArrayList<>();

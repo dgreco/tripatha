@@ -211,11 +211,15 @@ public final class RocksStore implements Store, FastStreamIngester {
                 final Cell c = cells.next();
                 batch.delete(database.family(table), RocksCodec.key(c.row(), c.family(), c.qualifier(), c.visibility()));
                 if (batch.count() >= DELETE_BATCH) {
+                    org.tripatha.store.tx.TxLeaseFence.checkBeforeWrite();
                     database.db().write(write, batch);
                     batch.clear();
                 }
             }
-            database.db().write(write, batch);
+            if (batch.count() > 0) {
+                org.tripatha.store.tx.TxLeaseFence.checkBeforeWrite();
+                database.db().write(write, batch);
+            }
         } catch (final RocksDBException e) {
             throw new RyaDAOException(e);
         } finally {

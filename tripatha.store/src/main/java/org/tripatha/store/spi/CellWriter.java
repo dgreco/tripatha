@@ -26,6 +26,13 @@ public interface CellWriter extends AutoCloseable {
     /** Sends every buffered write, of every table, and waits until they are written. */
     void flush();
 
+    /**
+     * Drops any locally buffered, unflushed writes (for example when a transactional apply aborts
+     * after losing its commit lease). Backends that stream directly may leave this a no-op.
+     */
+    default void discard() {
+    }
+
     /** Flushes, then releases the writer. */
     @Override
     void close();
