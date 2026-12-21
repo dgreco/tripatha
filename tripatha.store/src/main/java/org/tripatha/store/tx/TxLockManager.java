@@ -120,6 +120,11 @@ public final class TxLockManager {
         return "s\u0001" + vis + "\u0001" + subject.getData();
     }
 
+    /** Returns whether {@code scopeKey} is a wildcard {@code all:<vis>} scope. */
+    public static boolean isWildcardScope(final String scopeKey) {
+        return scopeKind(scopeKey) == 'a';
+    }
+
     /**
      * Returns whether two lock/version scopes can conflict: identical scopes, wildcard
      * {@code all:<vis>} vs any scope of the same visibility, or graph vs subject scope of the
