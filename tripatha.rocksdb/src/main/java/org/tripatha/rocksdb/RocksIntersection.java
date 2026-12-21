@@ -50,6 +50,7 @@ final class RocksIntersection implements CellScanner {
     private final ScanSpec spec;
     private final List<byte[]> rows;
     private final byte[][] families;
+    private final RocksSnapshot borrowedSnapshot;
     private final Snapshot snapshot;
     private final ReadOptions options;
     private final RocksIterator[] lists;
@@ -74,7 +75,13 @@ final class RocksIntersection implements CellScanner {
         this.rows = List.copyOf(rows);
         this.families = families.toArray(new byte[0][]);
         database.retain();
-        this.snapshot = database.db().getSnapshot();
+        if (spec.snapshot() instanceof RocksSnapshot shared && shared.belongsTo(database) && shared.retain()) {
+            this.borrowedSnapshot = shared;
+            this.snapshot = shared.snapshot();
+        } else {
+            this.borrowedSnapshot = null;
+            this.snapshot = database.db().getSnapshot();
+        }
         this.options = new ReadOptions().setSnapshot(snapshot);
         this.lists = new RocksIterator[this.families.length];
         this.keys = new byte[this.families.length][];
@@ -258,8 +265,12 @@ final class RocksIntersection implements CellScanner {
             it.close();
         }
         options.close();
-        database.db().releaseSnapshot(snapshot);
-        snapshot.close();
+        if (borrowedSnapshot != null) {
+            borrowedSnapshot.release();
+        } else {
+            database.db().releaseSnapshot(snapshot);
+            snapshot.close();
+        }
         database.release();
     }
 }

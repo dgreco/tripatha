@@ -28,6 +28,7 @@ import org.apache.hadoop.conf.Configuration;
 import org.tripatha.api.RdfCloudTripleStoreConfiguration;
 import org.tripatha.store.spi.Auths;
 import org.tripatha.store.spi.ServerIterator;
+import org.tripatha.store.spi.StoreSnapshot;
 
 /**
  * Settings of a Tripatha store, whatever its backend. Backend-only settings live in subclasses
@@ -51,17 +52,32 @@ public class StoreRdfConfiguration extends RdfCloudTripleStoreConfiguration {
     public static final String ITERATOR_SETTINGS_OPTIONS_KEY = ITERATOR_SETTINGS_BASE + "option.%d.name";
     public static final String ITERATOR_SETTINGS_OPTIONS_VALUE = ITERATOR_SETTINGS_BASE + "option.%d.value";
 
+    private transient StoreSnapshot readSnapshot;
+
     public StoreRdfConfiguration() {
         super();
     }
 
     public StoreRdfConfiguration(final Configuration other) {
         super(other);
+        if (other instanceof StoreRdfConfiguration src) {
+            this.readSnapshot = src.readSnapshot;
+        }
     }
 
     @Override
     public StoreRdfConfiguration clone() {
         return new StoreRdfConfiguration(this);
+    }
+
+    /** Active point-in-time read snapshot for this connection/query, or {@code null}. */
+    public StoreSnapshot getReadSnapshot() {
+        return readSnapshot;
+    }
+
+    /** Binds (or clears with {@code null}) a point-in-time read snapshot on this connection/query configuration. */
+    public void setReadSnapshot(final StoreSnapshot readSnapshot) {
+        this.readSnapshot = readSnapshot;
     }
 
     /** The configured authorizations as a read's labels: none means unlabelled cells only. */

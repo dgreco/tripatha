@@ -245,6 +245,16 @@ public final class RocksStore implements Store {
     }
 
     @Override
+    public boolean supportsSnapshots() {
+        return true;
+    }
+
+    @Override
+    public org.tripatha.store.spi.StoreSnapshot openSnapshot() {
+        return new RocksSnapshot(database);
+    }
+
+    @Override
     public boolean checkpoint(final Path target) {
         database.checkpoint(target);
         return true;

@@ -282,6 +282,7 @@ footer a:hover { color: var(--fg); }
       <a class="hide-sm" href="#benchmark">Benchmark</a>
       <a class="hide-sm" href="#cluster">At 1B</a>
       <a class="hide-sm" href="#compliance">Compliance</a>
+      <a class="hide-sm" href="#transactions">ACIDity</a>
       <a class="hide-sm" href="#inside">Inside</a>
       <a class="hide-sm" href="#start">Get started</a>
       <a class="hide-sm" href="https://github.com/dgreco/tripatha/blob/main/docs/USER_MANUAL.md">Docs</a>
@@ -486,7 +487,7 @@ footer a:hover { color: var(--fg); }
           <p class="verdict"><em>&gt;125,000×</em> vs Fuseki, <em>31,558×</em> vs Oxigraph via prefix-narrowed <code>po</code> scans</p>
         </article>
       </div>
-      <p class="score-note" style="margin-top: 22px; max-width: 78ch">Concurrency (<span style="font-family: var(--mono)">tripatha.loader/compare-concurrent.sh</span>, 10.1M BSBM Explore, 3 s warm-up + 12 s timed per level, QLever <code>-j 32 -c 0B -k 0</code>, Fuseki 6.4.0 TDB2 <code>-Xms6g -Xmx6g</code>): <strong>1c</strong> Tripatha 241.2 req/s vs Oxigraph 57.8 vs QLever 47.6 vs Fuseki 18.8; <strong>8c</strong> Tripatha 937.4 vs Oxigraph 286.2 vs QLever 102.9 vs Fuseki 19.3; <strong>32c</strong> Tripatha 1,169.8 req/s (p50 7.9 ms, 0 errors, 1,979 MB RSS) vs QLever 78.3 (2,073 MB) vs Fuseki 20.3 (4,042 MB) vs Oxigraph 85.3 (240,942 HTTP 500s). RDF 1.2 (<span style="font-family: var(--mono)">tripatha.loader/compare-rdf12.sh</span>, 3.9M statements, exact row parity; QLever does not yet support RDF 1.2 triple terms): Tripatha averages 0.62 ms across all 40 (258× faster than Oxigraph's 160.1 ms) and 0.64 ms across 35 comparable (491× faster than Fuseki 6.4.0's 316.2 ms; Fuseki timed out on all 5 R05 queries). Official W3C <code>w3c/rdf-tests</code> SPARQL 1.1 &amp; 1.2 compliance: <strong>713 / 761 (93.7%)</strong> across 36 manifests (100% across 23 manifests, including <code>eval-triple-terms</code> 41/41 and <code>lang-basedir</code> 13/13). <a href="https://github.com/dgreco/tripatha/blob/main/PERFORMANCE-REVIEW.md">Full tables</a>.</p>
+      <p class="score-note" style="margin-top: 22px; max-width: 78ch">Concurrency (<span style="font-family: var(--mono)">tripatha.loader/compare-concurrent.sh</span>, 10.1M BSBM Explore, 3 s warm-up + 12 s timed per level, QLever <code>-j 32 -c 0B -k 0</code>, Fuseki 6.4.0 TDB2 <code>-Xms6g -Xmx6g</code>): <strong>1c</strong> Tripatha 241.2 req/s vs Oxigraph 57.8 vs QLever 47.6 vs Fuseki 18.8; <strong>8c</strong> Tripatha 937.4 vs Oxigraph 286.2 vs QLever 102.9 vs Fuseki 19.3; <strong>32c</strong> Tripatha 1,169.8 req/s (p50 7.9 ms, 0 errors, 1,979 MB RSS) vs QLever 78.3 (2,073 MB) vs Fuseki 20.3 (4,042 MB) vs Oxigraph 85.3 (240,942 HTTP 500s). RDF 1.2 (<span style="font-family: var(--mono)">tripatha.loader/compare-rdf12.sh</span>, 3.9M statements, exact row parity; QLever does not yet support RDF 1.2 triple terms): Tripatha averages 0.62 ms across all 40 (258× faster than Oxigraph's 160.1 ms) and 0.64 ms across 35 comparable (491× faster than Fuseki 6.4.0's 316.2 ms; Fuseki timed out on all 5 R05 queries). Official W3C <code>w3c/rdf-tests</code> SPARQL 1.1 &amp; 1.2 compliance: <strong>729 / 761 (95.8%)</strong> across 36 manifests (100% across 27 manifests, beating RDF4J 6.1 <code>MemoryStore</code> by +10). <a href="https://github.com/dgreco/tripatha/blob/main/PERFORMANCE-REVIEW.md">Full tables</a>.</p>
     </div>
   </section>
 
@@ -605,6 +606,34 @@ footer a:hover { color: var(--fg); }
     </div>
   </section>
 
+  <section id="transactions" aria-labelledby="tx-title">
+    <div class="wrap">
+      <div class="section-head">
+        <p class="eyebrow">New in v1.2 · Transactional ACIDity across Accumulo, HBase &amp; RocksDB</p>
+        <h2 id="tx-title">Real rollback, crash recovery &amp; OCC — without paying a read-path tax.</h2>
+        <p>Accumulo and HBase only guarantee single-row atomicity. Tripatha v1.2 layers four opt-in ACIDity levels above the storage SPI (<code>tripatha.tx.enabled=true</code>) using native single-row CAS (<code>ConditionalWriter</code>, <code>checkAndMutate</code>) and native RocksDB snapshots — leaving bulk loaders and non-transactional reads at full speed.</p>
+      </div>
+      <div class="race">
+        <article class="race-card">
+          <div><h3>L1 · Buffered Rollback &amp; RYW</h3><p class="sub">connection-scoped <code>TransactionBuffer</code> + <code>BufferedTripleSource</code></p></div>
+          <p class="verdict"><em>0</em> dirty writes on abort</p>
+          <p class="sub">Staged adds, deletes, and clears stay in memory until <code>commit()</code>. Open transactions see exact read-your-own-writes; malformed Graph Store <code>PUT</code>s return <code>400</code> without wiping the graph.</p>
+        </article>
+        <article class="race-card">
+          <div><h3>L2 · Crash-Safe Commit Journal</h3><p class="sub"><code>&lt;prefix&gt;txlog</code> WAL · startup + periodic + <code>/admin/tx/recover</code></p></div>
+          <p class="verdict"><em>100%</em> index convergence</p>
+          <p class="sub">Concrete RDF 1.2 batches are durably written as <code>COMMITTED</code> before mutating <code>spo</code>/<code>po</code>/<code>osp</code>/indexes. Crashed commits replay idempotently without double-counting <code>eval</code> stats.</p>
+        </article>
+        <article class="race-card">
+          <div><h3>L3 + L4a · OCC &amp; Native Snapshots</h3><p class="sub"><code>graph</code> / <code>subject</code> CAS locks · RocksDB <code>IsolationLevels.SNAPSHOT</code></p></div>
+          <p class="verdict"><em>409</em> Conflict + auto-retry</p>
+          <p class="sub">Visibility-scoped version checks prevent lost updates across concurrent writers (with stale-lease takeover and automatic retries), while RocksDB pins a native point-in-time <code>Snapshot</code> per transaction.</p>
+        </article>
+      </div>
+      <p class="score-note" style="margin-top: 18px; max-width: 82ch">Verified end-to-end across <strong>RocksDB</strong>, <strong>Apache Accumulo 2.1</strong> (<code>ConditionalWriter</code>), and <strong>Apache HBase 3.0</strong> (<code>checkAndMutate</code>) in <a href="https://github.com/dgreco/tripatha/blob/main/tripatha.sail/src/test/java/org/tripatha/rdftriplestore/TransactionIT.java"><code>TransactionIT</code></a>, <a href="https://github.com/dgreco/tripatha/blob/main/tripatha.test/src/test/java/org/tripatha/store/StoreCompareAndSetIT.java"><code>StoreCompareAndSetIT</code></a>, and <a href="https://github.com/dgreco/tripatha/blob/main/tripatha.sparql/src/test/java/org/tripatha/sparql/TransactionEndpointIT.java"><code>TransactionEndpointIT</code></a>. Inspect or repair journals via <code>GET /admin/tx/status</code> and <code>POST /admin/tx/recover</code>. See <a href="https://github.com/dgreco/tripatha/blob/main/docs/USER_MANUAL.md#75-transactions-crash-recovery--optimistic-concurrency-tripathatx">User Manual §7.5</a> and <a href="https://github.com/dgreco/tripatha/blob/main/docs/ARCH.md#94-flushing-threads-and-transactions">ARCH.md §9.4</a>.</p>
+    </div>
+  </section>
+
   <section id="carries" aria-labelledby="carries-title">
     <div class="wrap">
       <div class="section-head">
@@ -701,6 +730,7 @@ footer a:hover { color: var(--fg); }
         <div class="feature"><h3>Inference at query time</h3><p>OWL and RDFS rewrites over an ontology loaded in memory, with nothing materialized — on a 2.91M LUBM benchmark, all 40 queries average 2.0 ms geo-mean (0.46–5.6 ms on 7 of 8 reasoning shapes, 139.5 ms for 300k inferred <code>COUNT</code>).</p></div>
         <div class="feature"><h3>Spark 4.2 DataSource V2 (O12)</h3><p>Read and write RDF 1.1/1.2 quads directly from Spark SQL &amp; DataFrames via <code>format("tripatha")</code> over HBase, Accumulo, or RocksDB with split-aligned parallel partitions, <code>po</code>/<code>osp</code> predicate pushdown, and server-side visibility <code>auths</code> (validated live at 134k rows/s on 8-RS HBase and 96k rows/s on 8-TS Accumulo).</p></div>
         <div class="feature"><h3>OIDC/JWT, multi-tenant &amp; Helm</h3><p>Pure-JDK OIDC/JWT bearer auth (RS256–RS512/ES256–ES512 JWKS) and named multi-tenant API keys binding callers to cell-level visibility, write stamping, cache isolation, and <code>/admin/**</code> RBAC; structured JSON audit logging; <code>POST /admin/compact</code>; SSRF-hardened <code>SERVICE</code> federation; OpenAPI 3.1 + <code>/docs</code>; SHACL; hot-backups; Grafana; and OCI Helm chart.</p></div>
+        <div class="feature"><h3>Transactional ACIDity (v1.2)</h3><p>Opt-in <code>tripatha.tx.enabled=true</code> delivers buffered <code>rollback()</code> + read-your-own-writes, crash-safe <code>&lt;prefix&gt;txlog</code> WAL recovery (<code>/admin/tx/status</code> &amp; <code>/admin/tx/recover</code>), visibility-scoped <code>graph</code>/<code>subject</code> OCC (<code>409 Conflict</code> + retry, atomic GSP <code>PUT</code>), and native RocksDB <code>Snapshot</code> isolation — with zero read-path penalty on Accumulo and HBase.</p></div>
         <div class="feature"><h3>Java, Python, TypeScript &amp; Homebrew</h3><p>Connect remotely via pure RDF4J 6.1 (<code>examples/rdf4j-remote/</code>), embed the Sail in Java 25, install natively via Homebrew (<code>deploy/homebrew/tripatha.rb</code>), or use Python (GraphRAG + PySpark) and TypeScript examples.</p></div>
       </div>
     </div>

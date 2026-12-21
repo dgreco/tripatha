@@ -373,6 +373,82 @@ public class TransactionIT extends RyaSailITBase {
         }
     }
 
+    @Test
+    public void nativeSnapshotIsolationHidesConcurrentCommits() {
+        org.junit.jupiter.api.Assumptions.assumeTrue(getStore().supportsSnapshots(),
+                "native Snapshot Isolation runs on snapshot-capable backends (RocksDB)");
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail = RyaSailFactory.createSail(getStore(), txConf("graph"));
+        final SailRepository repo = new SailRepository(sail);
+        repo.init();
+        try {
+            assertTrue(sail.getSupportedIsolationLevels().contains(
+                    org.eclipse.rdf4j.common.transaction.IsolationLevels.SNAPSHOT));
+            try (SailRepositoryConnection init = repo.getConnection()) {
+                init.begin();
+                init.add(ALICE, STATE, VF.createLiteral("v1"), G1);
+                init.commit();
+            }
+
+            try (SailRepositoryConnection reader = repo.getConnection();
+                 SailRepositoryConnection writer = repo.getConnection()) {
+                reader.begin();
+                assertEquals(Set.of("v1"), selectStates(reader));
+                assertEquals(1L, reader.size(G1));
+
+                // Concurrent writer commits a replacement on G1 while reader's snapshot stays open.
+                writer.begin();
+                writer.remove(ALICE, STATE, VF.createLiteral("v1"), G1);
+                writer.add(ALICE, STATE, VF.createLiteral("v2"), G1);
+                writer.add(BOB, STATE, VF.createLiteral("v2-bob"), G2);
+                writer.commit();
+
+                // Reader must still see the exact point-in-time snapshot from when reader.begin() ran.
+                assertEquals(Set.of("v1"), selectStates(reader));
+                assertTrue(reader.hasStatement(ALICE, STATE, VF.createLiteral("v1"), false, G1));
+                assertFalse(reader.hasStatement(ALICE, STATE, VF.createLiteral("v2"), false, G1));
+                assertEquals(1L, reader.size());
+                assertEquals(Set.of(G1), new HashSet<>(reader.getContextIDs().stream().toList()));
+                reader.commit();
+            }
+
+            // A fresh transaction now observes the committed state.
+            try (SailRepositoryConnection after = repo.getConnection()) {
+                assertEquals(Set.of("v2", "v2-bob"), selectStates(after));
+                assertEquals(2L, after.size());
+            }
+        } finally {
+            repo.shutDown();
+        }
+    }
+
+    @Test
+    public void backgroundRecoveryDrainsExpiredJournalEntries() throws Exception {
+        final StoreRdfConfiguration conf = txConf("graph");
+        conf.setTxRecoveryIntervalMs(150L);
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail = RyaSailFactory.createSail(getStore(), conf);
+        final SailRepository repo = new SailRepository(sail);
+        repo.init();
+        try {
+            final RyaStoreDAO dao = (RyaStoreDAO) sail.getRyaDAO();
+            final long now = System.currentTimeMillis();
+            final RyaStatement s = new RyaStatement(new RyaIRI(ALICE.stringValue()), new RyaIRI(STATE.stringValue()),
+                    new RyaType("bg-recovered"), new RyaIRI(G1.stringValue()), null, null, null, now);
+            dao.txCoordinator().journal().writeCommittedAt(
+                    new TxBatch("bg-tx-1", "", List.of(new TxBatch.Add(s))), now - 60_000L, now - 1_000L);
+
+            final long deadline = System.currentTimeMillis() + 5_000L;
+            while (!dao.pendingTransactions(false).isEmpty() && System.currentTimeMillis() < deadline) {
+                Thread.sleep(50L);
+            }
+            assertTrue(dao.pendingTransactions(false).isEmpty(), "background recovery should drain expired txlog");
+            try (SailRepositoryConnection verify = repo.getConnection()) {
+                assertEquals(Set.of("bg-recovered"), selectStates(verify));
+            }
+        } finally {
+            repo.shutDown();
+        }
+    }
+
     private static Set<String> selectStates(final SailRepositoryConnection conn) {
         final Set<String> values = new HashSet<>();
         try (TupleQueryResult res = conn.prepareTupleQuery("SELECT ?v WHERE { ?s <urn:state> ?v }").evaluate()) {

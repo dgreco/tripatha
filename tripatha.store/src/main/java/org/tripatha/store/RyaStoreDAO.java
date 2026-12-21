@@ -131,6 +131,7 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
     private RyaStoreQueryEngine queryEngine;
     private IndexManager indexes;
     private volatile TxCoordinator txCoordinator;
+    private java.util.concurrent.ScheduledExecutorService txRecoveryScheduler;
     /** Whether the store's datatype markers are complete: it was created by code that writes them. */
     private volatile boolean datatypeMarkers;
     /** Whether the store's value histograms match {@link ValueHistograms#DEFINITION} and are complete. */
@@ -248,6 +249,21 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
                 txCoordinator.ensureTable();
                 if (conf.isTxJournal()) {
                     recoverTransactions(true);
+                    final long intervalMs = conf.getTxRecoveryIntervalMs();
+                    if (intervalMs > 0) {
+                        txRecoveryScheduler = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+                            final Thread t = new Thread(r, "tripatha-tx-recovery");
+                            t.setDaemon(true);
+                            return t;
+                        });
+                        txRecoveryScheduler.scheduleWithFixedDelay(() -> {
+                            try {
+                                recoverTransactions(true);
+                            } catch (final RuntimeException e) {
+                                logger.warn("Background transaction journal recovery failed: {}", e.getMessage());
+                            }
+                        }, intervalMs, intervalMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+                    }
                 }
             }
             if (writesRefused == null) {
@@ -763,6 +779,14 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
         }, onlyExpired);
     }
 
+    /** Lists surviving {@code COMMITTED} journal entries in {@code <prefix>txlog}. */
+    public List<org.tripatha.store.tx.TxJournal.PendingEntry> pendingTransactions(final boolean onlyExpired) {
+        if (!isInitialized.get() || tables == null || !store.tables().exists(tables.getTxLog())) {
+            return List.of();
+        }
+        return txCoordinator().journal().listPending(onlyExpired, System.currentTimeMillis());
+    }
+
     /** Coordinator for Level 2 commit journal and Level 3 optimistic locks on {@code <prefix>txlog}. */
     public TxCoordinator txCoordinator() {
         TxCoordinator coord = txCoordinator;
@@ -852,14 +876,17 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
 
     @Override
     public CloseableIteration<RyaIRI> getContextIDs(final StoreRdfConfiguration aconf) {
-        final Auths auths = (aconf != null ? aconf : conf).getStoreAuths();
+        final StoreRdfConfiguration eff = aconf != null ? aconf : conf;
+        final Auths auths = eff.getStoreAuths();
+        final org.tripatha.store.spi.StoreSnapshot snapshot = eff.getReadSnapshot();
         try {
             flush();
             final StoreTrace.Reason why = StoreTrace.reason(() -> "list the named graphs");
             try (why) {
                 // Graph IRI -> marker cells seen for it (one per visibility label).
                 final Map<String, List<Cell>> markers = new LinkedHashMap<>();
-                final ScanSpec spec = ScanSpec.builder(auths).family(EvalStatsMutations.GRAPH_CF_BYTES).build();
+                final ScanSpec spec = ScanSpec.builder(auths).family(EvalStatsMutations.GRAPH_CF_BYTES)
+                        .snapshot(snapshot).build();
                 try (CellScanner scanner = store.scan(tables.getGraphs(), KeyRange.all(), spec)) {
                     while (scanner.hasNext()) {
                         final Cell c = scanner.next();
@@ -869,9 +896,9 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
                 final List<RyaIRI> graphs = new ArrayList<>();
                 boolean removedStale = false;
                 for (final Map.Entry<String, List<Cell>> graph : markers.entrySet()) {
-                    if (graphHasData(graph.getKey(), auths)) {
+                    if (graphHasData(graph.getKey(), auths, snapshot)) {
                         graphs.add(new RyaIRI(graph.getKey()));
-                    } else if (writesRefused == null) {
+                    } else if (snapshot == null && writesRefused == null) {
                         // Nothing visible is left in this graph: forget the markers we can see.
                         for (final Cell key : graph.getValue()) {
                             bwGraphs.write(new RowMutation(key.row()).delete(key.family(), key.qualifier(), key.visibility(),
@@ -892,8 +919,8 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
         }
     }
 
-    private boolean graphHasData(final String graph, final Auths auths) {
-        final ScanSpec spec = ScanSpec.builder(auths).family(utf8(graph)).batchSize(1).build();
+    private boolean graphHasData(final String graph, final Auths auths, final org.tripatha.store.spi.StoreSnapshot snapshot) {
+        final ScanSpec spec = ScanSpec.builder(auths).family(utf8(graph)).batchSize(1).snapshot(snapshot).build();
         try (CellScanner scanner = store.scan(tables.getSpo(), KeyRange.all(), spec)) {
             return scanner.hasNext();
         }
@@ -901,10 +928,11 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
 
     @Override
     public long size(final StoreRdfConfiguration aconf, final RyaIRI... contexts) {
-        final Auths auths = (aconf != null ? aconf : conf).getStoreAuths();
+        final StoreRdfConfiguration eff = aconf != null ? aconf : conf;
+        final Auths auths = eff.getStoreAuths();
         try {
             flush();
-            final ScanSpec.Builder spec = ScanSpec.builder(auths).threads(NUM_THREADS);
+            final ScanSpec.Builder spec = ScanSpec.builder(auths).threads(NUM_THREADS).snapshot(eff.getReadSnapshot());
             for (final RyaIRI context : contexts) {
                 spec.family(context == null ? EMPTY : utf8(context.getData()));
             }
@@ -1048,6 +1076,10 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
     public synchronized void destroy() {
         if (!isInitialized.getAndSet(false)) {
             return;
+        }
+        if (txRecoveryScheduler != null) {
+            txRecoveryScheduler.shutdownNow();
+            txRecoveryScheduler = null;
         }
         if (indexes != null) {
             indexes.close();

@@ -116,11 +116,19 @@ public class RdfCloudTripleStore<C extends RdfCloudTripleStoreConfiguration> ext
         return true;
     }
 
+    private boolean supportsSnapshots() {
+        return ryaDAO instanceof org.tripatha.store.RyaStoreDAO dao
+                && dao.getStore() != null && dao.getStore().supportsSnapshots();
+    }
+
     @Override
     public java.util.List<IsolationLevel> getSupportedIsolationLevels() {
         if (conf != null && conf.isTxEnabled()) {
-            return java.util.List.of(IsolationLevels.NONE, IsolationLevels.READ_UNCOMMITTED,
-                    IsolationLevels.READ_COMMITTED);
+            return supportsSnapshots()
+                    ? java.util.List.of(IsolationLevels.NONE, IsolationLevels.READ_UNCOMMITTED,
+                            IsolationLevels.READ_COMMITTED, IsolationLevels.SNAPSHOT)
+                    : java.util.List.of(IsolationLevels.NONE, IsolationLevels.READ_UNCOMMITTED,
+                            IsolationLevels.READ_COMMITTED);
         }
         return super.getSupportedIsolationLevels();
     }
@@ -128,7 +136,7 @@ public class RdfCloudTripleStore<C extends RdfCloudTripleStoreConfiguration> ext
     @Override
     public IsolationLevel getDefaultIsolationLevel() {
         if (conf != null && conf.isTxEnabled()) {
-            return IsolationLevels.READ_COMMITTED;
+            return supportsSnapshots() ? IsolationLevels.SNAPSHOT : IsolationLevels.READ_COMMITTED;
         }
         return super.getDefaultIsolationLevel();
     }

@@ -149,6 +149,22 @@ public interface Store extends AutoCloseable {
     }
 
     /**
+     * Whether this backend supports consistent point-in-time read snapshots via
+     * {@link #openSnapshot()} (Level 4a Snapshot Isolation, e.g. native RocksDB {@code Snapshot}).
+     */
+    default boolean supportsSnapshots() {
+        return false;
+    }
+
+    /**
+     * Opens a consistent point-in-time read snapshot. Only called when {@link #supportsSnapshots()}
+     * returns {@code true}. Callers must close the returned snapshot when the transaction finishes.
+     */
+    default StoreSnapshot openSnapshot() {
+        throw new UnsupportedOperationException(backend() + " does not support read snapshots");
+    }
+
+    /**
      * Creates an online point-in-time checkpoint at {@code target} when the backend supports local
      * snapshots (such as RocksDB {@code Checkpoint}), without pausing reads or writes.
      *

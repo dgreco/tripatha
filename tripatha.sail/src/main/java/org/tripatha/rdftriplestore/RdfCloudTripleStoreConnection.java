@@ -136,6 +136,8 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
     private TransactionBuffer txBuffer;
     /** Optimistic versions observed during the active transaction (Level 3 OCC). */
     private Map<String, Long> observedVersions;
+    /** Native read snapshot for Level 4a Snapshot Isolation (e.g. RocksDB {@code Snapshot}). */
+    private org.tripatha.store.spi.StoreSnapshot txSnapshot;
     /** Guards {@link #closingIterations} while cross-thread iteration closes (query timeouts) finish. */
     private final Object iterationCloseLock = new Object();
     private int closingIterations;
@@ -729,8 +731,20 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
         }
     }
 
+    private void closeTxSnapshot() {
+        if (conf instanceof StoreRdfConfiguration storeConf) {
+            storeConf.setReadSnapshot(null);
+        }
+        final org.tripatha.store.spi.StoreSnapshot snap = txSnapshot;
+        txSnapshot = null;
+        if (snap != null) {
+            snap.close();
+        }
+    }
+
     @Override
     protected void startTransactionInternal() throws SailException {
+        closeTxSnapshot();
         if (!isTransactional()) {
             txBuffer = null;
             observedVersions = null;
@@ -738,6 +752,11 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
         }
         txBuffer = new TransactionBuffer(conf.getTxMaxBuffer());
         observedVersions = new java.util.LinkedHashMap<>();
+        if (ryaDAO instanceof RyaStoreDAO dao && dao.getStore().supportsSnapshots()
+                && conf instanceof StoreRdfConfiguration storeConf) {
+            txSnapshot = dao.getStore().openSnapshot();
+            storeConf.setReadSnapshot(txSnapshot);
+        }
         if (txLockMode() != TxLockMode.NONE) {
             recordObservedVersion(TxLockManager.allGraphsScope(txVisibility()));
         }
@@ -749,6 +768,8 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
         final Map<String, Long> versions = observedVersions;
         txBuffer = null;
         observedVersions = null;
+        // Release the read snapshot before resolving concrete deletes under Level 3 commit locks.
+        closeTxSnapshot();
         if (buffer != null) {
             if (buffer.isEmpty()) {
                 return;
@@ -780,6 +801,7 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
 
     @Override
     protected void rollbackInternal() throws SailException {
+        closeTxSnapshot();
         if (txBuffer != null) {
             txBuffer.clear();
             txBuffer = null;
@@ -800,6 +822,7 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
 
     @Override
     protected void closeInternal() throws SailException {
+        closeTxSnapshot();
         if (!isActiveOperation()) {
             return;
         }
