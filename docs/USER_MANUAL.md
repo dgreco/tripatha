@@ -441,6 +441,31 @@ Pass `?wait=false` to trigger asynchronous compaction and return immediately.
 - `--tripatha.sparql.result-cache-mb=128`: bounded LRU cache invalidated automatically on every write, reporting `X-Tripatha-Cache: HIT|MISS` and `tripatha_result_cache_hits_total` / `misses_total`.
 - Scrape `/metrics` with Prometheus (see [deploy/monitoring/grafana/dashboards/tripatha.json](../deploy/monitoring/grafana/dashboards/tripatha.json) and Helm `serviceMonitor.enabled=true`).
 
+### 7.5 Transactions, Crash Recovery & Optimistic Concurrency (`tripatha.tx.*`)
+Because Accumulo and HBase provide single-row atomicity rather than distributed multi-table transactions, Tripatha provides an opt-in, backend-agnostic transactional layer (**Levels 1–3** across Accumulo, HBase, and RocksDB, plus **Level 4a native Snapshot Isolation** on RocksDB) with **zero read-path overhead**:
+
+```yaml
+tripatha:
+  tx:
+    enabled: true            # enables buffered rollback, read-your-own-writes, txlog journal, and OCC
+    journal: true            # Level 2: durable <prefix>txlog WAL + automatic crash recovery
+    locking: graph           # Level 3: none | graph (default) | subject
+    max-buffer: 100000       # fail fast if a single tx buffers more than 100k operations
+    lock-lease: 30s          # TTL after which a crashed writer's lock/journal entry is recovered
+    max-subject-locks: 1000  # cap on distinct subject locks in subject locking mode
+    conflict-retries: 3      # automatic jittered retries on SPARQL Update / GSP conflicts before HTTP 409
+    recovery-interval: 60s   # background recovery cadence for expired journal entries (0s disables)
+```
+
+- **Level 1 (Buffered `rollback()` + read-your-own-writes):** staged writes stay in memory until `commit()`. Malformed Graph Store `PUT` payloads fail with `400 Bad Request` without wiping existing graph data.
+- **Level 2 (Crash-atomic `<prefix>txlog` journal):** every commit records a concrete `COMMITTED` batch before updating `spo`/`po`/`osp`/`graphs`/secondary indexes, and deletes it after flush. Crashed writers are repaired automatically on startup and every `recovery-interval` without double-counting `eval` stats.
+- **Level 3 (Visibility-scoped Optimistic Concurrency Control):** backed by native `Store.compareAndSet` (`ConditionalWriter` on Accumulo, `checkAndMutate` on HBase, synchronized CAS on RocksDB). Use `locking: graph` for named-graph / Graph Store Protocol isolation, or `locking: subject` for concurrent entity updates in the default graph. Tenants with disjoint cell visibility labels never conflict. Unresolved conflicts return **`409 Conflict`**.
+- **Level 4a (Native RocksDB Snapshot Isolation):** on standalone RocksDB, opening a transaction automatically pins a native RocksDB `Snapshot` (`IsolationLevels.SNAPSHOT`), isolating readers from concurrent commits until `commit()`/`rollback()`.
+- **Admin endpoints** (gated by `admin` role / API key):
+  - `GET /admin/tx/status` — inspect active transaction settings, snapshot support, and any pending/expired journal entries.
+  - `POST /admin/tx/recover?expiredOnly=true` — trigger immediate crash recovery of surviving `<prefix>txlog` entries.
+- **Bulk ingest:** `tripatha.loader`, `tripatha.spark`, and large streaming `POST /sparql/data` bypass the transaction buffer for maximum throughput.
+
 ---
 
 ## 8. Bulk Loading at Scale (`tripatha.loader` & `tripatha.spark`)

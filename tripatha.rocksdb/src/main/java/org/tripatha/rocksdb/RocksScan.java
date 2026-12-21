@@ -52,6 +52,7 @@ final class RocksScan implements CellScanner {
     private final Pattern qualifierRegex;
     /** Whether each distinct visibility seen so far is visible. */
     private final Map<ByteBuffer, Boolean> visible = new HashMap<>();
+    private final RocksSnapshot borrowedSnapshot;
     private final Snapshot snapshot;
     private final ReadOptions options;
     private final RocksIterator iterator;
@@ -95,7 +96,13 @@ final class RocksScan implements CellScanner {
         this.rowSuffix = spec.rowSuffix();
         this.qualifierRegex = spec.qualifierRegex() == null ? null : Pattern.compile(spec.qualifierRegex());
         database.retain();
-        this.snapshot = database.db().getSnapshot();
+        if (spec.snapshot() instanceof RocksSnapshot shared && shared.belongsTo(database) && shared.retain()) {
+            this.borrowedSnapshot = shared;
+            this.snapshot = shared.snapshot();
+        } else {
+            this.borrowedSnapshot = null;
+            this.snapshot = database.db().getSnapshot();
+        }
         this.options = new ReadOptions().setSnapshot(snapshot);
         this.iterator = database.db().newIterator(database.family(table), options);
     }
@@ -208,8 +215,12 @@ final class RocksScan implements CellScanner {
         next = null;
         iterator.close();
         options.close();
-        database.db().releaseSnapshot(snapshot);
-        snapshot.close();
+        if (borrowedSnapshot != null) {
+            borrowedSnapshot.release();
+        } else {
+            database.db().releaseSnapshot(snapshot);
+            snapshot.close();
+        }
         database.release();
     }
 

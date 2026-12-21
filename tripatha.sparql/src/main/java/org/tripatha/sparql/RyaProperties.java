@@ -381,7 +381,9 @@ public record RyaProperties(
             @DefaultValue("graph") String locking,
             @DefaultValue("100000") int maxBuffer,
             @DefaultValue("30s") Duration lockLease,
-            @DefaultValue("1000") int maxSubjectLocks) {
+            @DefaultValue("1000") int maxSubjectLocks,
+            @DefaultValue("3") int conflictRetries,
+            @DefaultValue("60s") Duration recoveryInterval) {
 
         public Tx {
             locking = locking == null || locking.isBlank() ? "graph" : locking.trim().toLowerCase(Locale.ROOT);
@@ -391,10 +393,13 @@ public record RyaProperties(
             lockLease = lockLease == null ? Duration.ofSeconds(30) : lockLease;
             Assert.isTrue(lockLease.toMillis() >= 1_000L, "tripatha.tx.lock-lease must be at least 1s");
             Assert.isTrue(maxSubjectLocks > 0, "tripatha.tx.max-subject-locks must be positive");
+            Assert.isTrue(conflictRetries >= 0, "tripatha.tx.conflict-retries must be nonnegative");
+            recoveryInterval = recoveryInterval == null ? Duration.ofSeconds(60) : recoveryInterval;
+            Assert.isTrue(!recoveryInterval.isNegative(), "tripatha.tx.recovery-interval must be nonnegative");
         }
 
         static Tx defaults() {
-            return new Tx(false, true, "graph", 100_000, Duration.ofSeconds(30), 1_000);
+            return new Tx(false, true, "graph", 100_000, Duration.ofSeconds(30), 1_000, 3, Duration.ofSeconds(60));
         }
     }
 }

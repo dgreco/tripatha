@@ -65,7 +65,9 @@ final class RocksCount {
             Arrays.sort(order, (a, b) -> Arrays.compareUnsigned(lowers[a], lowers[b]));
         }
         database.retain();
-        final Snapshot snapshot = database.db().getSnapshot();
+        final RocksSnapshot borrowed = spec.snapshot() instanceof RocksSnapshot shared
+                && shared.belongsTo(database) && shared.retain() ? shared : null;
+        final Snapshot snapshot = borrowed != null ? borrowed.snapshot() : database.db().getSnapshot();
         try (ReadOptions options = new ReadOptions().setSnapshot(snapshot);
                 RocksIterator it = database.db().newIterator(database.family(table), options)) {
             byte[] prevUpper = null;
@@ -103,8 +105,12 @@ final class RocksCount {
                 prevUpper = upper;
             }
         } finally {
-            database.db().releaseSnapshot(snapshot);
-            snapshot.close();
+            if (borrowed != null) {
+                borrowed.release();
+            } else {
+                database.db().releaseSnapshot(snapshot);
+                snapshot.close();
+            }
             database.release();
         }
         return counts;

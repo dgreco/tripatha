@@ -126,6 +126,8 @@ public abstract class RdfCloudTripleStoreConfiguration extends Configuration {
     public static final String CONF_TX_LOCK_LEASE_MS = "tx.lockleasems";
     /** Maximum distinct subject locks in {@code subject} locking mode before failing fast (default 1,000). */
     public static final String CONF_TX_MAX_SUBJECT_LOCKS = "tx.maxsubjectlocks";
+    /** Periodic background recovery interval in milliseconds for expired journal entries (default 60,000; 0 disables). */
+    public static final String CONF_TX_RECOVERY_INTERVAL_MS = "tx.recoveryintervalms";
     /**
      * Merge joins of a star's constant patterns (ARCH.md 20.4.1, O22): a pattern {@code ?x p o}
      * whose list of subjects is at most this many times the shortest such list of the star is
@@ -1086,5 +1088,14 @@ public abstract class RdfCloudTripleStoreConfiguration extends Configuration {
 
     public void setTxMaxSubjectLocks(final int maxLocks) {
         setInt(CONF_TX_MAX_SUBJECT_LOCKS, maxLocks);
+    }
+
+    /** Periodic background recovery interval in milliseconds for expired {@code txlog} entries (0 disables). */
+    public long getTxRecoveryIntervalMs() {
+        return Math.max(0L, getLong(CONF_TX_RECOVERY_INTERVAL_MS, 60_000L));
+    }
+
+    public void setTxRecoveryIntervalMs(final long intervalMs) {
+        setLong(CONF_TX_RECOVERY_INTERVAL_MS, intervalMs);
     }
 }

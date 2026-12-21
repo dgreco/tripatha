@@ -38,6 +38,7 @@ It supports:
 - RDF 1.2 and SPARQL 1.2: triple terms, reified and annotated statements, and literals with a text direction (see [RDF 1.2](#rdf-12));
 - named graphs;
 - cell-level visibility labels and scan authorizations, with the same meaning on every backend;
+- opt-in ACIDity (`tripatha.tx.enabled=true`): connection-buffered `rollback()` and read-your-own-writes, crash-safe `<prefix>txlog` commit journal with automatic recovery, visibility-scoped graph/subject Optimistic Concurrency Control (`ConditionalWriter` / `checkAndMutate` / CAS → HTTP `409 Conflict` + retries), atomic Graph Store `PUT`, and native **RocksDB Snapshot Isolation** (`IsolationLevels.SNAPSHOT`);
 - optional query-time OWL/RDFS inference;
 - join ordering driven by statistics that are kept up to date on every write;
 - batched join lookups: the matches for many left-hand rows are fetched in one batched read, and so are all the attributes a query reads for many entities, `OPTIONAL` ones included;
@@ -47,7 +48,7 @@ Tripatha is derived from [Apache Rya](https://github.com/apache/rya). It keeps R
 
 ## Documentation
 
-- **[User Manual](docs/USER_MANUAL.md)** — installation (Docker, native, Homebrew), Kubernetes Helm deployment, HTTP APIs, **OIDC/JWT & multi-tenant API keys with cell-level visibility isolation**, full-text/GeoSPARQL/inference/RDF 1.2, `SERVICE` federation, Spark 4.2 DataSource V2 (`format("tripatha")`), structured JSON audit logging, online hot backups, on-demand compaction, and tuning.
+- **[User Manual](docs/USER_MANUAL.md)** — installation (Docker, native, Homebrew), Kubernetes Helm deployment, HTTP APIs, **OIDC/JWT & multi-tenant API keys with cell-level visibility isolation**, **transactions & crash-safe ACIDity (`tripatha.tx.*`)**, full-text/GeoSPARQL/inference/RDF 1.2, `SERVICE` federation, Spark 4.2 DataSource V2 (`format("tripatha")`), structured JSON audit logging, online hot backups, on-demand compaction, and tuning.
 - **[Architecture & Internals](docs/ARCH.md)** — storage layout across Accumulo, HBase, and RocksDB, Sail-to-backends UML map, write/query paths, statistics, batched joins, inference, search indexes, and the `O1`–`O55` optimization catalogue.
 - **[Quickstart Examples](examples/)** — runnable remote Java 25 RDF4J 6.1 client (`examples/rdf4j-remote/`), embedded RocksDB Sail app, Python + GraphRAG + PySpark analytics, TypeScript Node 22+ client, multi-tenant API keys & OIDC/JWT YAML, and `curl` HTTP recipes.
 - **[Backends Study](BACKENDS-STUDY.md)** — storage SPI abstraction and HBase / RocksDB design rationale.
