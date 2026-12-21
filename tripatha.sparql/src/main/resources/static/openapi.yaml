@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Tripatha SPARQL 1.1 / 1.2 HTTP API
-  version: 1.1.16
+  version: 1.1.18
   description: >
     RDF 1.1 / 1.2 triple store HTTP API supporting SPARQL 1.1/1.2 Protocol (including optional
     SSRF-hardened SERVICE federation), W3C Graph Store Protocol, streaming bulk RDF ingest,

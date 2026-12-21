@@ -20,15 +20,21 @@ import java.util.Map;
 import java.util.Set;
 
 import org.apache.spark.sql.connector.catalog.SupportsRead;
+import org.apache.spark.sql.connector.catalog.SupportsWrite;
 import org.apache.spark.sql.connector.catalog.Table;
 import org.apache.spark.sql.connector.catalog.TableCapability;
 import org.apache.spark.sql.connector.read.ScanBuilder;
+import org.apache.spark.sql.connector.write.LogicalWriteInfo;
+import org.apache.spark.sql.connector.write.WriteBuilder;
 import org.apache.spark.sql.types.StructType;
 import org.apache.spark.sql.util.CaseInsensitiveStringMap;
 
-/** Read-only Spark DataSource V2 {@link Table} over a Tripatha RDF store (O12). */
-final class TripathaTable implements Table, SupportsRead {
-    private static final Set<TableCapability> CAPABILITIES = Set.of(TableCapability.BATCH_READ);
+/** Spark DataSource V2 {@link Table} supporting batch reads and writes over a Tripatha RDF store (O12). */
+final class TripathaTable implements Table, SupportsRead, SupportsWrite {
+    private static final Set<TableCapability> CAPABILITIES = Set.of(
+            TableCapability.BATCH_READ,
+            TableCapability.BATCH_WRITE,
+            TableCapability.ACCEPT_ANY_SCHEMA);
 
     private final StructType schema;
     private final Map<String, String> tableProperties;
@@ -61,5 +67,10 @@ final class TripathaTable implements Table, SupportsRead {
         final Map<String, String> merged = new LinkedHashMap<>(tableProperties);
         merged.putAll(options.asCaseSensitiveMap());
         return new TripathaScanBuilder(schema, merged);
+    }
+
+    @Override
+    public WriteBuilder newWriteBuilder(final LogicalWriteInfo info) {
+        return TripathaWrite.builder(info, tableProperties);
     }
 }

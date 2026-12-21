@@ -133,28 +133,32 @@ public final class W3cManifestRunner {
     private final Map<String, Counters> bySuite = new TreeMap<>();
     private final List<String> failures = new ArrayList<>();
     private final Path tempDb;
+    private final boolean useMemory;
     private RocksStore rocksStore;
     private SailRepository repo;
     private int testSeq;
 
-    private W3cManifestRunner(final Path rootDir, final Path tempDb) {
+    private W3cManifestRunner(final Path rootDir, final Path tempDb, final boolean useMemory) {
         this.rootDir = rootDir;
         this.tempDb = tempDb;
+        this.useMemory = useMemory;
     }
 
     public static void main(final String[] args) throws Exception {
         Path rdfTests = Path.of("/tmp/w3c-rdf-tests");
         boolean verbose = false;
+        boolean useMemory = false;
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
                 case "--rdf-tests" -> rdfTests = Path.of(args[++i]);
                 case "--verbose" -> verbose = true;
+                case "--memory" -> useMemory = true;
                 default -> throw new IllegalArgumentException("Unknown arg: " + args[i]);
             }
         }
         final Path tempDir = Files.createTempDirectory("tripatha-w3c-");
         try {
-            final W3cManifestRunner runner = new W3cManifestRunner(rdfTests, tempDir.resolve("db"));
+            final W3cManifestRunner runner = new W3cManifestRunner(rdfTests, tempDir.resolve("db"), useMemory);
             runner.initStore();
             try {
                 runner.runManifest(rdfTests.resolve("sparql/sparql11/manifest-sparql11-query.ttl"), "sparql11-query");
@@ -170,6 +174,17 @@ public final class W3cManifestRunner {
     }
 
     private void initStore() {
+        if (useMemory) {
+            try {
+                final org.eclipse.rdf4j.sail.Sail mem = (org.eclipse.rdf4j.sail.Sail) Class
+                        .forName("org.eclipse.rdf4j.sail.memory.MemoryStore").getDeclaredConstructor().newInstance();
+                repo = new SailRepository(mem);
+                repo.init();
+                return;
+            } catch (final ReflectiveOperationException e) {
+                throw new IllegalStateException("MemoryStore not on classpath", e);
+            }
+        }
         rocksStore = RocksStore.open(tempDb);
         final StoreRdfConfiguration conf = new StoreRdfConfiguration();
         conf.setTablePrefix("w3c_");
@@ -299,6 +314,7 @@ public final class W3cManifestRunner {
         try {
             clearStore();
             try (SailRepositoryConnection conn = repo.getConnection()) {
+                final List<IRI> loadedNamed = new ArrayList<>();
                 // Load default graph data
                 for (final IRI dataIri : Models.objectIRIs(m.filter(action, QT_DATA, null))) {
                     loadRdfFile(conn, uriToPath(dataIri), null);
@@ -307,11 +323,13 @@ public final class W3cManifestRunner {
                 for (final Value gd : m.filter(action, QT_GRAPH_DATA, null).objects()) {
                     if (gd instanceof IRI iri) {
                         loadRdfFile(conn, uriToPath(iri), iri);
+                        loadedNamed.add(iri);
                     } else if (gd instanceof Resource res) {
                         final IRI gFile = Models.objectIRI(m.filter(res, UT_GRAPH, null)).orElse(null);
                         final IRI gLabel = graphLabelIri(m, res, gFile);
                         if (gFile != null && gLabel != null) {
                             loadRdfFile(conn, uriToPath(gFile), gLabel);
+                            loadedNamed.add(gLabel);
                         }
                     }
                 }
@@ -320,6 +338,19 @@ public final class W3cManifestRunner {
                 final String sparql = Files.readString(queryFile, StandardCharsets.UTF_8);
                 final String baseUri = queryFile.toUri().toString();
                 final Query q = conn.prepareQuery(QueryLanguage.SPARQL, sparql, baseUri);
+                // Per W3C SPARQL 1.1 test suite spec, when a query has no FROM/FROM NAMED clause,
+                // the active default graph is the unnamed default graph (null) — not the union of
+                // all named graphs — and the named graphs are those declared by qt:graphData.
+                final org.eclipse.rdf4j.query.parser.ParsedQuery pq =
+                        org.eclipse.rdf4j.query.parser.QueryParserUtil.parseQuery(QueryLanguage.SPARQL, sparql, baseUri);
+                if (pq.getDataset() == null && !loadedNamed.isEmpty()) {
+                    final org.eclipse.rdf4j.query.impl.SimpleDataset ds = new org.eclipse.rdf4j.query.impl.SimpleDataset();
+                    ds.addDefaultGraph(null);
+                    for (final IRI ng : loadedNamed) {
+                        ds.addNamedGraph(ng);
+                    }
+                    q.setDataset(ds);
+                }
                 final Path resultFile = uriToPath(resultOpt.get());
 
                 final boolean ok;
@@ -375,12 +406,19 @@ public final class W3cManifestRunner {
                 final String sparql = Files.readString(reqFile, StandardCharsets.UTF_8);
                 conn.prepareUpdate(QueryLanguage.SPARQL, sparql, reqFile.toUri().toString()).execute();
 
-                // Read expected graphs
+                // Read expected graphs (preserve named contexts when ut:data is TriG/N-Quads)
                 final Model expectedDefault = new LinkedHashModel();
-                for (final IRI dataIri : Models.objectIRIs(m.filter(result, UT_DATA, null))) {
-                    expectedDefault.addAll(readRdfFile(uriToPath(dataIri)));
-                }
                 final Map<IRI, Model> expectedNamed = new LinkedHashMap<>();
+                for (final IRI dataIri : Models.objectIRIs(m.filter(result, UT_DATA, null))) {
+                    for (final Statement st : readRdfFile(uriToPath(dataIri))) {
+                        if (st.getContext() == null) {
+                            expectedDefault.add(st.getSubject(), st.getPredicate(), st.getObject());
+                        } else if (st.getContext() instanceof IRI g) {
+                            expectedNamed.computeIfAbsent(g, k -> new LinkedHashModel())
+                                    .add(st.getSubject(), st.getPredicate(), st.getObject());
+                        }
+                    }
+                }
                 for (final Value gd : m.filter(result, UT_GRAPH_DATA, null).objects()) {
                     if (gd instanceof Resource res) {
                         final IRI gFile = Models.objectIRI(m.filter(res, UT_GRAPH, null)).orElse(null);

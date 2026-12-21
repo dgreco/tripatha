@@ -15,10 +15,10 @@
 # limitations under the License.
 #
 # Multi-client HTTP concurrency + peak RSS comparison across Tripatha (RocksDB native), QLever,
-# and Oxigraph on the 10.1M-triple BSBM Explore mix (55 comparable SELECT/CONSTRUCT queries) at
-# 1, 8, and 32 concurrent clients.
+# Oxigraph, and Apache Jena Fuseki (TDB2) on the 10.1M-triple BSBM Explore mix (55 comparable
+# SELECT/CONSTRUCT queries) at 1, 8, and 32 concurrent clients.
 #
-#   tripatha.loader/compare-concurrent.sh [--clients 1,8,32] [--duration-sec 12] [--warmup-sec 3]
+#   tripatha.loader/compare-concurrent.sh [--engines tripatha,qlever,oxigraph,fuseki] [--clients 1,8,32] [--duration-sec 12] [--warmup-sec 3]
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -27,14 +27,22 @@ JAVA_BIN="${JAVA_HOME:+$JAVA_HOME/bin/}java"
 DIR="$HERE/target/compare/bsbm-28500"
 NATIVE="$ROOT/tripatha.standalone/target/tripatha"
 OXI="$HOME/.m2/repository/.cache/tripatha-compare/oxigraph_v0.5.14_aarch64_apple"
-QSERVER="$(command -v qlever-server)"
+QSERVER="$(command -v qlever-server || true)"
+FJAR="${FUSEKI_JAR:-}"
+if [ -z "$FJAR" ]; then
+  for p in /opt/homebrew/opt/fuseki/libexec/fuseki-server.jar /usr/local/opt/fuseki/libexec/fuseki-server.jar; do
+    if [ -f "$p" ]; then FJAR="$p"; break; fi
+  done
+fi
 BENCH_CP="$HERE/target/test-classes:$HERE/target/classes:$(cat "$HERE/target/bench.classpath")"
 
+engines="tripatha,qlever,oxigraph,fuseki"
 clients="1,8,32"
 duration=12
 warmup=3
 while [ $# -gt 0 ]; do
   case "$1" in
+    --engines) engines="$2"; shift ;;
     --clients) clients="$2"; shift ;;
     --duration-sec) duration="$2"; shift ;;
     --warmup-sec) warmup="$2"; shift ;;
@@ -42,6 +50,13 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+
+has() {
+  case ",$engines," in
+    *",$1,"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
 
 OUT="$DIR/reports-concurrent/$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$OUT" "$HERE/target/compare/logs"
@@ -75,44 +90,70 @@ stop() {
   pid=""
 }
 
-echo "=== Tripatha (RocksDB native, adaptive-lookups) ==="
-rm -rf "$CLONE"
-if [ "$(uname -s)" = Darwin ]; then cp -cR "$DIR/tripatha" "$CLONE"; else cp -R --reflink=auto "$DIR/tripatha" "$CLONE"; fi
-"$NATIVE" -Xmx6g -Xms6g --server.address=127.0.0.1 --server.port=7121 --logging.level.root=warn \
-  --tripatha.backend=rocksdb "--tripatha.rocksdb.path=$CLONE" --tripatha.table-prefix=bsbm_ \
-  --tripatha.entity-index=true --tripatha.sparql.query-timeout=30s > "$HERE/target/compare/logs/conc-tripatha.log" 2>&1 &
-pid=$!
-wait_ready tripatha "http://127.0.0.1:7121/sparql"
-"$JAVA_BIN" -cp "$BENCH_CP" org.tripatha.loader.bench.ConcurrentCompareBench \
-  --engine tripatha --endpoint "http://127.0.0.1:7121/sparql" --queries "$DIR/queries-explore" \
-  --exclude-prefix E09 --clients "$clients" --warmup-sec "$warmup" --duration-sec "$duration" \
-  --pid "$pid" --out "$OUT/tripatha.tsv"
-stop
-rm -rf "$CLONE"
+tsvs=()
+if has tripatha; then
+  echo "=== Tripatha (RocksDB native, adaptive-lookups) ==="
+  rm -rf "$CLONE"
+  if [ "$(uname -s)" = Darwin ]; then cp -cR "$DIR/tripatha" "$CLONE"; else cp -R --reflink=auto "$DIR/tripatha" "$CLONE"; fi
+  "$NATIVE" -Xmx6g -Xms6g --server.address=127.0.0.1 --server.port=7121 --logging.level.root=warn \
+    --tripatha.backend=rocksdb "--tripatha.rocksdb.path=$CLONE" --tripatha.table-prefix=bsbm_ \
+    --tripatha.entity-index=true --tripatha.sparql.query-timeout=30s > "$HERE/target/compare/logs/conc-tripatha.log" 2>&1 &
+  pid=$!
+  wait_ready tripatha "http://127.0.0.1:7121/sparql"
+  "$JAVA_BIN" -cp "$BENCH_CP" org.tripatha.loader.bench.ConcurrentCompareBench \
+    --engine tripatha --endpoint "http://127.0.0.1:7121/sparql" --queries "$DIR/queries-explore" \
+    --exclude-prefix E09 --clients "$clients" --warmup-sec "$warmup" --duration-sec "$duration" \
+    --pid "$pid" --out "$OUT/tripatha.tsv"
+  stop
+  rm -rf "$CLONE"
+  tsvs+=("$OUT/tripatha.tsv")
+fi
 
-echo "=== QLever v0.7.0 (cache disabled: -c 0B -k 0 -j 32) ==="
-(cd "$DIR/qlever" && exec "$QSERVER" -i index -p 7122 -m 6G -s 30s -c 0B -k 0 -j 32) \
-  > "$HERE/target/compare/logs/conc-qlever.log" 2>&1 &
-pid=$!
-wait_ready qlever "http://127.0.0.1:7122/"
-"$JAVA_BIN" -cp "$BENCH_CP" org.tripatha.loader.bench.ConcurrentCompareBench \
-  --engine qlever --endpoint "http://127.0.0.1:7122/" --queries "$DIR/queries-explore" \
-  --exclude-prefix E09 --clients "$clients" --warmup-sec "$warmup" --duration-sec "$duration" \
-  --pid "$pid" --out "$OUT/qlever.tsv"
-stop
+if has qlever; then
+  echo "=== QLever v0.7.0 (cache disabled: -c 0B -k 0 -j 32) ==="
+  (cd "$DIR/qlever" && exec "$QSERVER" -i index -p 7122 -m 6G -s 30s -c 0B -k 0 -j 32) \
+    > "$HERE/target/compare/logs/conc-qlever.log" 2>&1 &
+  pid=$!
+  wait_ready qlever "http://127.0.0.1:7122/"
+  "$JAVA_BIN" -cp "$BENCH_CP" org.tripatha.loader.bench.ConcurrentCompareBench \
+    --engine qlever --endpoint "http://127.0.0.1:7122/" --queries "$DIR/queries-explore" \
+    --exclude-prefix E09 --clients "$clients" --warmup-sec "$warmup" --duration-sec "$duration" \
+    --pid "$pid" --out "$OUT/qlever.tsv"
+  stop
+  tsvs+=("$OUT/qlever.tsv")
+fi
 
-echo "=== Oxigraph 0.5.14 ==="
-"$OXI" serve-read-only --location "$DIR/oxigraph/store" --bind 127.0.0.1:7123 --union-default-graph \
-  --timeout-s 30 > "$HERE/target/compare/logs/conc-oxigraph.log" 2>&1 &
-pid=$!
-wait_ready oxigraph "http://127.0.0.1:7123/query"
-"$JAVA_BIN" -cp "$BENCH_CP" org.tripatha.loader.bench.ConcurrentCompareBench \
-  --engine oxigraph --endpoint "http://127.0.0.1:7123/query" --queries "$DIR/queries-explore" \
-  --exclude-prefix E09 --clients "$clients" --warmup-sec "$warmup" --duration-sec "$duration" \
-  --pid "$pid" --out "$OUT/oxigraph.tsv"
-stop
+if has oxigraph; then
+  echo "=== Oxigraph 0.5.14 ==="
+  "$OXI" serve-read-only --location "$DIR/oxigraph/store" --bind 127.0.0.1:7123 --union-default-graph \
+    --timeout-s 30 > "$HERE/target/compare/logs/conc-oxigraph.log" 2>&1 &
+  pid=$!
+  wait_ready oxigraph "http://127.0.0.1:7123/query"
+  "$JAVA_BIN" -cp "$BENCH_CP" org.tripatha.loader.bench.ConcurrentCompareBench \
+    --engine oxigraph --endpoint "http://127.0.0.1:7123/query" --queries "$DIR/queries-explore" \
+    --exclude-prefix E09 --clients "$clients" --warmup-sec "$warmup" --duration-sec "$duration" \
+    --pid "$pid" --out "$OUT/oxigraph.tsv"
+  stop
+  tsvs+=("$OUT/oxigraph.tsv")
+fi
+
+if has fuseki; then
+  fver="$("$JAVA_BIN" -jar "$FJAR" --version 2>&1 | head -1 | awk '{ print $NF }')"
+  echo "=== Apache Jena Fuseki $fver (TDB2 + stats.opt, -Xmx6g -Xms6g) ==="
+  FUSEKI_BASE="$DIR/fuseki/run" "$JAVA_BIN" -Xmx6g -Xms6g -jar "$FJAR" --tdb2 --loc="$DIR/fuseki/store" \
+    --port 7124 --localhost --timeout=30000 /ds > "$HERE/target/compare/logs/conc-fuseki.log" 2>&1 &
+  pid=$!
+  wait_ready fuseki "http://127.0.0.1:7124/ds/query"
+  "$JAVA_BIN" -cp "$BENCH_CP" org.tripatha.loader.bench.ConcurrentCompareBench \
+    --engine fuseki --endpoint "http://127.0.0.1:7124/ds/query" --queries "$DIR/queries-explore" \
+    --exclude-prefix E09 --clients "$clients" --warmup-sec "$warmup" --duration-sec "$duration" \
+    --pid "$pid" --out "$OUT/fuseki.tsv"
+  stop
+  tsvs+=("$OUT/fuseki.tsv")
+fi
 
 echo "Results saved in $OUT"
-cat "$OUT/tripatha.tsv"
-tail -n +2 "$OUT/qlever.tsv"
-tail -n +2 "$OUT/oxigraph.tsv"
+first=true
+for f in "${tsvs[@]}"; do
+  if $first; then cat "$f"; first=false; else tail -n +2 "$f"; fi
+done

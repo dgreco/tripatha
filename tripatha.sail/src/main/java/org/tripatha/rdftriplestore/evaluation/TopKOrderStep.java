@@ -144,7 +144,7 @@ final class TopKOrderStep implements QueryEvaluationStep {
         }
 
         private Iterator<BindingSet> materialize(final CloseableIteration<BindingSet> it) {
-            final ValueComparator vc = new ValueComparator();
+            final ValueComparator vc = new TripathaValueComparator();
             final Comparator<Row> asc = (a, b) -> {
                 final int c = compareKeys(vc, a.keys, b.keys);
                 return c != 0 ? c : Long.compare(a.seq, b.seq);

@@ -18,7 +18,7 @@
 # (BSBM v0.2: Explore and Business Intelligence mixes).
 #
 #   tripatha.loader/compare-bsbm.sh [--build] [--products 28500] [--suite explore|bi|all]
-#                                   [--per-template 5] [--engines tripatha,qlever,oxigraph]
+#                                   [--per-template 5] [--engines tripatha,qlever,oxigraph,fuseki]
 #                                   [--only a,b] [--warmup 3] [--runs 10] [--timeout 120] [--out DIR]
 #
 # - Downloads bsbmtools-v0.2.zip from SourceForge, verifies its SHA-256, and generates the dataset
@@ -45,12 +45,13 @@ BSBM_SHA256=40f5e59baadec3af0014b7647989d3e0fc0476af25e84a4bc9d7f8cd81520aaa
 PORT_TRIPATHA=7111
 PORT_QLEVER=7112
 PORT_OXIGRAPH=7113
+PORT_FUSEKI=7114
 
 build=false
 products=28500
 suite=explore
 per_template=5
-engines=tripatha,qlever,oxigraph
+engines=tripatha,qlever,oxigraph,fuseki
 only=""
 warmup=3
 runs=10
@@ -97,14 +98,10 @@ has() {
 }
 for e in $(printf '%s' "$engines" | tr ',' ' '); do
   case "$e" in
-    tripatha|qlever|oxigraph) ;;
-    *) echo "unknown engine $e: tripatha, qlever or oxigraph" >&2; exit 2 ;;
+    tripatha|qlever|oxigraph|fuseki) ;;
+    *) echo "unknown engine $e: tripatha, qlever, oxigraph or fuseki" >&2; exit 2 ;;
   esac
 done
-if ! has tripatha; then
-  echo "--engines must include tripatha: the others are compared with it" >&2
-  exit 2
-fi
 
 work="$(absolute "${COMPARE_DIR:-$HERE/target/compare}")"
 cache="$HOME/.m2/repository/.cache/tripatha-compare"
@@ -169,6 +166,27 @@ qlever_tool() {
   fi
 }
 
+fuseki_jar() {
+  if [ -n "${FUSEKI_JAR:-}" ] && [ -f "$FUSEKI_JAR" ]; then
+    printf '%s' "$FUSEKI_JAR"; return 0
+  fi
+  if [ -n "${FUSEKI_HOME:-}" ] && [ -f "$FUSEKI_HOME/fuseki-server.jar" ]; then
+    printf '%s' "$FUSEKI_HOME/fuseki-server.jar"; return 0
+  fi
+  local p
+  for p in /opt/homebrew/opt/fuseki/libexec/fuseki-server.jar /usr/local/opt/fuseki/libexec/fuseki-server.jar; do
+    if [ -f "$p" ]; then printf '%s' "$p"; return 0; fi
+  done
+  if command -v fuseki-server >/dev/null 2>&1; then
+    local bin dir
+    bin="$(command -v fuseki-server)"
+    dir="$(cd "$(dirname "$bin")" && pwd)"
+    if [ -f "$dir/fuseki-server.jar" ]; then printf '%s' "$dir/fuseki-server.jar"; return 0; fi
+  fi
+  echo "Apache Jena Fuseki not found (brew install fuseki or set FUSEKI_JAR)" >&2
+  return 1
+}
+
 bsbm_home() {
   local dir="$cache/bsbmtools-0.2"
   if [ ! -f "$dir/lib/bsbm.jar" ]; then
@@ -185,6 +203,9 @@ if has qlever; then
 fi
 if has oxigraph; then
   oxigraph="$(oxigraph_binary)"
+fi
+if has fuseki; then
+  fjar="$(fuseki_jar)"
 fi
 
 native="${TRIPATHA_NATIVE:-$ROOT/tripatha.standalone/target/tripatha}"
@@ -271,7 +292,7 @@ fi
 
 store="$dir/tripatha"
 prefix=bsbm_
-if [ ! -f "$dir/tripatha-load-seconds" ] || [ ! -d "$store" ]; then
+if has tripatha && { [ ! -f "$dir/tripatha-load-seconds" ] || [ ! -d "$store" ]; }; then
   echo "Loading Tripatha's store..." >&2
   t0=$(date +%s)
   "$java_bin" --sun-misc-unsafe-memory-access=allow --enable-native-access=ALL-UNNAMED "-Xmx${TRIPATHA_HEAP:-6g}" \
@@ -302,6 +323,21 @@ if has oxigraph && [ ! -f "$odir/ready" ]; then
   "$oxigraph" optimize --location "$odir/store" >> "$odir/load.log" 2>&1
   echo $(( $(date +%s) - t0 )) > "$odir/load-seconds"
   touch "$odir/ready"
+fi
+
+fdir="$dir/fuseki"
+if has fuseki && [ ! -f "$fdir/ready" ]; then
+  echo "Loading Apache Jena Fuseki (TDB2 parallel + stats.opt)..." >&2
+  rm -rf "$fdir"
+  mkdir -p "$fdir"
+  t0=$(date +%s)
+  "$java_bin" -Xms4g -Xmx4g -cp "$fjar" tdb2.tdbloader --loader=parallel --loc="$fdir/store" "$data" > "$fdir/load.log" 2>&1
+  if [ -d "$fdir/store/Data-0001" ]; then
+    "$java_bin" -Xms2g -Xmx2g -cp "$fjar" tdb2.tdbstats --loc="$fdir/store" > "$fdir/store/Data-0001/stats.opt.tmp" 2>> "$fdir/load.log" &&
+      mv "$fdir/store/Data-0001/stats.opt.tmp" "$fdir/store/Data-0001/stats.opt"
+  fi
+  echo $(( $(date +%s) - t0 )) > "$fdir/load-seconds"
+  touch "$fdir/ready"
 fi
 
 # ---- measure one engine at a time ----
@@ -363,24 +399,26 @@ measure() {
 info=(--info "BSBM v0.2 (Berlin SPARQL Benchmark, -pc $products, suite=$suite): $(cat "$dir/statements") statements generated on $(cat "$dir/generated"), $per_template instances per template (seed 808080).")
 reports=()
 
-rm -rf "$clone"
-if [ "$(uname -s)" = Darwin ]; then
-  cp -cR "$store" "$clone"
-else
-  cp -R --reflink=auto "$store" "$clone"
+if has tripatha; then
+  rm -rf "$clone"
+  if [ "$(uname -s)" = Darwin ]; then
+    cp -cR "$store" "$clone"
+  else
+    cp -R --reflink=auto "$store" "$clone"
+  fi
+  heap="${TRIPATHA_HEAP:-6g}"
+  min_heap="${TRIPATHA_MIN_HEAP-$heap}"
+  textra=()
+  read -r -a textra <<< "${TRIPATHA_ARGS:-}"
+  "$native" "-Xmx$heap" ${min_heap:+"-Xms$min_heap"} --server.address=127.0.0.1 --server.port=$PORT_TRIPATHA --logging.level.root=warn \
+    --tripatha.backend=rocksdb "--tripatha.rocksdb.path=$clone" "--tripatha.table-prefix=$prefix" --tripatha.entity-index=true \
+    "--tripatha.sparql.query-timeout=${timeout}s" ${textra[@]+"${textra[@]}"} > "$work/logs/bsbm-tripatha.log" 2>&1 &
+  pid=$!
+  measure tripatha "http://127.0.0.1:$PORT_TRIPATHA/sparql"
+  rm -rf "$clone"
+  reports+=(--result "$results/tripatha.tsv")
+  info+=(--info "Tripatha $(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo "(no git)"): native executable, -Xmx$heap${min_heap:+ -Xms$min_heap}, loaded in $(cat "$dir/tripatha-load-seconds") s ($(gigabytes "$store") on disk), RSS after run $rss_mb.")
 fi
-heap="${TRIPATHA_HEAP:-6g}"
-min_heap="${TRIPATHA_MIN_HEAP-$heap}"
-textra=()
-read -r -a textra <<< "${TRIPATHA_ARGS:-}"
-"$native" "-Xmx$heap" ${min_heap:+"-Xms$min_heap"} --server.address=127.0.0.1 --server.port=$PORT_TRIPATHA --logging.level.root=warn \
-  --tripatha.backend=rocksdb "--tripatha.rocksdb.path=$clone" "--tripatha.table-prefix=$prefix" --tripatha.entity-index=true \
-  "--tripatha.sparql.query-timeout=${timeout}s" ${textra[@]+"${textra[@]}"} > "$work/logs/bsbm-tripatha.log" 2>&1 &
-pid=$!
-measure tripatha "http://127.0.0.1:$PORT_TRIPATHA/sparql"
-rm -rf "$clone"
-reports+=(--result "$results/tripatha.tsv")
-info+=(--info "Tripatha $(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo "(no git)"): native executable, -Xmx$heap${min_heap:+ -Xms$min_heap}, loaded in $(cat "$dir/tripatha-load-seconds") s ($(gigabytes "$store") on disk), RSS after run $rss_mb.")
 
 if has qlever; then
   qmemory="${QLEVER_MEMORY:-6G}"
@@ -401,6 +439,17 @@ if has oxigraph; then
   measure oxigraph "http://127.0.0.1:$PORT_OXIGRAPH/query"
   reports+=(--result "$results/oxigraph.tsv")
   info+=(--info "Oxigraph $OXIGRAPH_VERSION: serve-read-only --union-default-graph; loaded and optimized in $(cat "$odir/load-seconds") s ($(gigabytes "$odir/store") on disk), RSS after run $rss_mb.")
+fi
+
+if has fuseki; then
+  fheap="${FUSEKI_HEAP:-6g}"
+  fver="$("$java_bin" -jar "$fjar" --version 2>&1 | head -1 | awk '{ print $NF }')"
+  FUSEKI_BASE="$fdir/run" "$java_bin" "-Xmx$fheap" "-Xms$fheap" -jar "$fjar" --tdb2 --loc="$fdir/store" \
+    --port "$PORT_FUSEKI" --localhost --timeout="$((timeout * 1000))" /ds > "$work/logs/bsbm-fuseki.log" 2>&1 &
+  pid=$!
+  measure fuseki "http://127.0.0.1:$PORT_FUSEKI/ds/query"
+  reports+=(--result "$results/fuseki.tsv")
+  info+=(--info "Apache Jena Fuseki $fver (TDB2 + stats.opt): -Xmx$fheap -Xms$fheap; loaded in $(cat "$fdir/load-seconds") s ($(gigabytes "$fdir/store") on disk), RSS after run $rss_mb.")
 fi
 
 cd "$HERE"
