@@ -74,13 +74,13 @@ public final class TxLockManager {
         return t;
     });
 
-    private static final byte[] LOCK_PREFIX = "lock:".getBytes(StandardCharsets.UTF_8);
-    private static final byte[] LOCK_CF = "l".getBytes(StandardCharsets.UTF_8);
-    private static final byte[] LOCK_CQ = "lease".getBytes(StandardCharsets.UTF_8);
-    private static final byte[] ACT_PREFIX = "act:".getBytes(StandardCharsets.UTF_8);
+    static final byte[] LOCK_PREFIX = "lock:".getBytes(StandardCharsets.UTF_8);
+    static final byte[] LOCK_CF = "l".getBytes(StandardCharsets.UTF_8);
+    static final byte[] LOCK_CQ = "lease".getBytes(StandardCharsets.UTF_8);
+    static final byte[] ACT_PREFIX = "act:".getBytes(StandardCharsets.UTF_8);
     private static final byte[] ACT_OVERFLOW_PREFIX = "act:x:".getBytes(StandardCharsets.UTF_8);
-    private static final byte[] ACT_CF = "a".getBytes(StandardCharsets.UTF_8);
-    private static final byte[] ACT_CQ = "slot".getBytes(StandardCharsets.UTF_8);
+    static final byte[] ACT_CF = "a".getBytes(StandardCharsets.UTF_8);
+    static final byte[] ACT_CQ = "slot".getBytes(StandardCharsets.UTF_8);
     private static final int ACTIVE_SLOT_COUNT = 32;
     private static final byte[][] ACTIVE_SLOT_ROWS = new byte[ACTIVE_SLOT_COUNT][];
     static {
@@ -89,13 +89,14 @@ public final class TxLockManager {
         }
     }
     private static final byte[] EMPTY = new byte[0];
-    private static final byte[] VER_CF = "v".getBytes(StandardCharsets.UTF_8);
-    private static final byte[] VER_CQ = "ver".getBytes(StandardCharsets.UTF_8);
+    static final byte[] VER_PREFIX = "ver:".getBytes(StandardCharsets.UTF_8);
+    static final byte[] VER_CF = "v".getBytes(StandardCharsets.UTF_8);
+    static final byte[] VER_CQ = "ver".getBytes(StandardCharsets.UTF_8);
     private static final ScanSpec LOCK_SCAN = ScanSpec.builder(Auths.NONE).column(LOCK_CF, LOCK_CQ).build();
     private static final ScanSpec ACT_SCAN = ScanSpec.builder(Auths.NONE).column(ACT_CF, ACT_CQ).build();
     private static final ScanSpec VER_SCAN = ScanSpec.builder(Auths.NONE).column(VER_CF, VER_CQ).build();
 
-    private record ActiveEntry(long expiresAtMs, String txId, Set<String> visibilities) {
+    record ActiveEntry(long expiresAtMs, String txId, Set<String> visibilities) {
     }
 
     private record ActiveSlot(byte[] row, byte[] value, boolean overflow, Set<String> visibilities) {
@@ -665,7 +666,7 @@ public final class TxLockManager {
         return new ActiveSlot(overflowRow, val, true, visibilities);
     }
 
-    private void releaseActiveSlot(final byte[] row, final byte[] expectedVal, final boolean overflow) {
+    void releaseActiveSlot(final byte[] row, final byte[] expectedVal, final boolean overflow) {
         if (row == null) {
             return;
         }
@@ -708,7 +709,7 @@ public final class TxLockManager {
         return vis;
     }
 
-    private static boolean intersects(final Set<String> a, final Set<String> b) {
+    static boolean intersects(final Set<String> a, final Set<String> b) {
         for (final String s : a) {
             if (b.contains(s)) {
                 return true;
@@ -726,7 +727,7 @@ public final class TxLockManager {
         return "";
     }
 
-    private static boolean isOverflowRow(final byte[] row) {
+    static boolean isOverflowRow(final byte[] row) {
         if (row == null || row.length <= ACT_OVERFLOW_PREFIX.length) {
             return false;
         }
@@ -760,7 +761,7 @@ public final class TxLockManager {
         return buf.array();
     }
 
-    private static ActiveEntry decodeActiveEntry(final byte[] raw) {
+    static ActiveEntry decodeActiveEntry(final byte[] raw) {
         if (raw == null || raw.length < Long.BYTES + Integer.BYTES + Integer.BYTES) {
             return null;
         }
@@ -830,11 +831,11 @@ public final class TxLockManager {
         return second < 0 ? scopeKey.substring(first + 1) : scopeKey.substring(first + 1, second);
     }
 
-    private static byte[] lockRow(final String scopeKey) {
+    static byte[] lockRow(final String scopeKey) {
         return ("lock:" + scopeKey).getBytes(StandardCharsets.UTF_8);
     }
 
-    private static byte[] verRow(final String scopeKey) {
+    static byte[] verRow(final String scopeKey) {
         return ("ver:" + scopeKey).getBytes(StandardCharsets.UTF_8);
     }
 
@@ -847,14 +848,14 @@ public final class TxLockManager {
         return ByteBuffer.allocate(Long.BYTES + id.length).putLong(expiresAtMs).put(id).array();
     }
 
-    private static long decodeExpiry(final byte[] lease) {
+    static long decodeExpiry(final byte[] lease) {
         if (lease.length < Long.BYTES) {
             return 0L;
         }
         return ByteBuffer.wrap(lease, 0, Long.BYTES).getLong();
     }
 
-    private static String decodeTxId(final byte[] lease) {
+    static String decodeTxId(final byte[] lease) {
         if (lease.length <= Long.BYTES) {
             return "<unknown>";
         }
