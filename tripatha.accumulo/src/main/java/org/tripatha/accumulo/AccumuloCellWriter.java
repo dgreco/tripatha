@@ -73,6 +73,7 @@ final class AccumuloCellWriter implements CellWriter {
                 }
                 trace.wrote(table, mutation.getUpdates().size(), deletes, mutation.numBytes());
             }
+            org.tripatha.store.tx.TxLeaseFence.checkFast();
             try {
                 bw.addMutation(mutation);
             } catch (final MutationsRejectedException e) {
@@ -109,6 +110,7 @@ final class AccumuloCellWriter implements CellWriter {
 
     @Override
     public void flush() {
+        org.tripatha.store.tx.TxLeaseFence.checkBeforeWrite();
         final Trace trace = StoreTrace.current();
         final long t0 = System.nanoTime();
         try {

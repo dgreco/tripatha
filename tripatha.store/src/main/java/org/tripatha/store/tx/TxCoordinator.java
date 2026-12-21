@@ -35,19 +35,21 @@ import org.tripatha.store.spi.TableKind;
  *
  * <p>Commit protocol:
  * <ol>
- *   <li>Acquire sorted-key commit leases (when {@link TxLockMode} != {@code NONE}). If an
- *       overlapping scope carries an expired lease or an expired pending journal entry from an
- *       earlier crashed commit, recover that transaction FIRST (advancing its version counters and
- *       draining its journal record) before taking over the lock.</li>
+ *   <li>Acquire sorted-key commit leases (when {@link TxLockMode} != {@code NONE}) and start
+ *       background heartbeat renewal ({@code leaseMs / 3}). If an overlapping scope carries an
+ *       expired lease or an expired pending journal entry from an earlier crashed commit, recover
+ *       that transaction FIRST (advancing its version counters and draining its journal record)
+ *       before taking over the lock.</li>
  *   <li>Verify all observed optimistic versions have not advanced (OCC lost-update detection;
  *       also catches conflicts introduced by a just-recovered transaction).</li>
  *   <li>Record pre-commit versions and resolve the concrete {@link TxBatch} while holding locks.</li>
- *   <li>Verify commit leases are still live and owned (fencing check) and write the
- *       {@code COMMITTED} record to {@code <prefix>txlog} with the exact lease expiry timestamp.</li>
- *   <li>Apply the batch to {@code spo}, {@code po}, {@code osp}, {@code graphs}, {@code eval}, and
- *       secondary indexes, and flush.</li>
- *   <li>Advance optimistic version counters for all modified scopes.</li>
- *   <li>Delete the completed journal entry and release leases in {@code finally}.</li>
+ *   <li>Verify commit leases are still live and owned (fencing check), write the {@code COMMITTED}
+ *       record to {@code <prefix>txlog} with the exact lease expiry timestamp, and link journal
+ *       lease renewal to the commit lease heartbeat.</li>
+ *   <li>Apply the batch under {@link TxLeaseFence} so every flush, graph drop, and batch delete
+ *       stops immediately (discarding local buffers) if the commit lease is ever lost or stolen.</li>
+ *   <li>Re-verify lease ownership, advance optimistic version counters for all modified scopes,
+ *       delete the completed journal entry, and release leases in {@code finally}.</li>
  * </ol>
  */
 public final class TxCoordinator {
@@ -143,6 +145,7 @@ public final class TxCoordinator {
                     continue;
                 }
                 held = ((TxLockManager.AcquireResult.Acquired) res).leases();
+                held.startRenewal();
             }
 
             TxJournal.PendingEntry expiredOverlapping = null;
@@ -187,20 +190,36 @@ public final class TxCoordinator {
                 final TxBatch batch = resolved.withCoordination(lockScopes, bumpScopes, preCommitVersions);
 
                 // Fencing check: refuse to write COMMITTED if our lease expired or was stolen during resolution.
-                if (held != null && !held.verifyHeld()) {
-                    throw new TxConflictException("Transaction commit lease expired before commit point for " + txId);
+                if (held != null) {
+                    held.assertHeld();
                 }
 
                 if (useJournal) {
                     final long now = System.currentTimeMillis();
                     final long journalExpiry = held != null ? held.expiresAtMs() : now + leaseMs;
                     journal.writeCommittedAt(batch, now, journalExpiry);
+                    if (held != null) {
+                        held.setOnRenew(newExpiry -> journal.renewLease(txId, newExpiry));
+                    }
                 }
-                applier.accept(batch);
+
+                if (held != null) {
+                    held.assertHeld();
+                }
+                try (TxLeaseFence.Guard ignored = held == null ? () -> {} : TxLeaseFence.attach(held)) {
+                    applier.accept(batch);
+                }
+
+                if (held != null) {
+                    held.assertHeld();
+                }
                 if (mode != TxLockMode.NONE && !bumpScopes.isEmpty()) {
                     locks.bumpVersions(bumpScopes);
                 }
                 if (useJournal) {
+                    if (held != null) {
+                        held.assertHeld();
+                    }
                     journal.markComplete(txId);
                 }
                 return;
