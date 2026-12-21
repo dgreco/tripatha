@@ -194,33 +194,46 @@ public final class TxCoordinator {
                     held.assertHeld();
                 }
 
+                boolean journaled = false;
                 if (useJournal) {
                     final long now = System.currentTimeMillis();
                     final long journalExpiry = held != null ? held.expiresAtMs() : now + leaseMs;
                     journal.writeCommittedAt(batch, now, journalExpiry);
+                    journaled = true;
                     if (held != null) {
                         held.setOnRenew(newExpiry -> journal.renewLease(txId, newExpiry));
                     }
                 }
 
-                if (held != null) {
-                    held.assertHeld();
-                }
-                try (TxLeaseFence.Guard ignored = held == null ? () -> {} : TxLeaseFence.attach(held)) {
-                    applier.accept(batch);
-                }
-
-                if (held != null) {
-                    held.assertHeld();
-                }
-                if (mode != TxLockMode.NONE && !bumpScopes.isEmpty()) {
-                    locks.bumpVersions(bumpScopes);
-                }
-                if (useJournal) {
+                try {
                     if (held != null) {
                         held.assertHeld();
                     }
-                    journal.markComplete(txId);
+                    try (TxLeaseFence.Guard ignored = held == null ? () -> {} : TxLeaseFence.attach(held)) {
+                        applier.accept(batch);
+                    }
+
+                    if (held != null) {
+                        held.assertHeld();
+                    }
+                    if (mode != TxLockMode.NONE && !bumpScopes.isEmpty()) {
+                        locks.bumpVersions(bumpScopes);
+                    }
+                    if (useJournal) {
+                        if (held != null) {
+                            held.assertHeld();
+                        }
+                        journal.markComplete(txId);
+                    }
+                } catch (final RuntimeException err) {
+                    if (journaled) {
+                        // Commit was already persisted to txlog; recovery has applied or will apply it.
+                        // Never surface TxConflictException here so callers never auto-retry a committed update.
+                        throw new TxOutcomeUnknownException(txId,
+                                "Transaction " + txId + " outcome unknown: commit was durably journaled before failure ("
+                                        + err.getMessage() + "); do not automatically retry");
+                    }
+                    throw err;
                 }
                 return;
             } finally {
