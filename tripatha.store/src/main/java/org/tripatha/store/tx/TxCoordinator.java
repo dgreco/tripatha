@@ -194,12 +194,12 @@ public final class TxCoordinator {
                     held.assertHeld();
                 }
 
-                boolean journaled = false;
+                boolean writingStarted = false;
                 if (useJournal) {
                     final long now = System.currentTimeMillis();
                     final long journalExpiry = held != null ? held.expiresAtMs() : now + leaseMs;
                     journal.writeCommittedAt(batch, now, journalExpiry);
-                    journaled = true;
+                    writingStarted = true;
                     if (held != null) {
                         held.setOnRenew(newExpiry -> journal.renewLease(txId, newExpiry));
                     }
@@ -209,6 +209,10 @@ public final class TxCoordinator {
                     if (held != null) {
                         held.assertHeld();
                     }
+                    // Once we begin applying mutations (even with tx.journal=false), partial or full
+                    // writes may already have landed in storage, so any subsequent failure must be
+                    // reported as TxOutcomeUnknownException and never retried automatically.
+                    writingStarted = true;
                     try (TxLeaseFence.Guard ignored = held == null ? () -> {} : TxLeaseFence.attach(held)) {
                         applier.accept(batch);
                     }
@@ -226,12 +230,11 @@ public final class TxCoordinator {
                         journal.markComplete(txId);
                     }
                 } catch (final RuntimeException err) {
-                    if (journaled) {
-                        // Commit was already persisted to txlog; recovery has applied or will apply it.
-                        // Never surface TxConflictException here so callers never auto-retry a committed update.
+                    if (writingStarted) {
                         throw new TxOutcomeUnknownException(txId,
-                                "Transaction " + txId + " outcome unknown: commit was durably journaled before failure ("
-                                        + err.getMessage() + "); do not automatically retry");
+                                "Transaction " + txId + " outcome unknown: failure occurred after "
+                                        + (useJournal ? "commit was durably journaled" : "writes began")
+                                        + " (" + err.getMessage() + "); check store state before retrying");
                     }
                     throw err;
                 }
