@@ -171,6 +171,10 @@ class RyaPropertiesTest {
         final RyaProperties accEventual = bind(Map.of("tripatha.accumulo.client-properties", "client.properties",
                 "tripatha.accumulo.scan-consistency", "eventual"));
         assertEquals("eventual", RyaStoreConfiguration.accumuloSettings(accEventual).getProperty("accumulo.scan-consistency"));
+        assertThrows(BindException.class, () -> bind(Map.of(
+                "tripatha.accumulo.client-properties", "client.properties",
+                "tripatha.accumulo.scan-consistency", "eventual",
+                "tripatha.tx.enabled", "true")));
     }
 
     @Test

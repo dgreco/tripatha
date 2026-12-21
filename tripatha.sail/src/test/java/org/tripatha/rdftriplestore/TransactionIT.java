@@ -2335,6 +2335,7 @@ public class TransactionIT extends RyaSailITBase {
                         w.clear(G1);
                         w.add(ALICE, STATE, VF.createLiteral("v" + (i++)), G1);
                         w.commit();
+                        Thread.sleep(15L + (i % 15));
                     } catch (final RepositoryException conflict) {
                         if (!hasCause(conflict, SailConflictException.class)) {
                             writerErr.compareAndSet(null, conflict);
@@ -2368,9 +2369,48 @@ public class TransactionIT extends RyaSailITBase {
                 writer.join(10_000L);
             }
             assertEquals(null, writerErr.get(), () -> "Writer failed: " + writerErr.get());
-            assertTrue(goodReads >= 0);
+            final int completed = goodReads;
+            assertTrue(completed >= 5,
+                    () -> "Expected at least 5 consistent reads to succeed under reordering, got " + completed);
         } finally {
             repo.shutDown();
+        }
+    }
+
+    /**
+     * Verifies that {@link RyaStoreDAO#init()} refuses to initialize transactional mode
+     * ({@code tx.enabled=true}) on a store configured with eventual scan consistency
+     * (such as {@code accumulo.scan-consistency=eventual}).
+     */
+    @Test
+    public void transactionsRefuseEventualScanConsistencyStore() {
+        final org.tripatha.store.spi.Store eventualStore = (org.tripatha.store.spi.Store)
+                java.lang.reflect.Proxy.newProxyInstance(
+                        org.tripatha.store.spi.Store.class.getClassLoader(),
+                        new Class<?>[] { org.tripatha.store.spi.Store.class },
+                        (proxy, method, args) -> {
+                            if ("eventualScans".equals(method.getName()) && method.getParameterCount() == 0) {
+                                return true;
+                            }
+                            try {
+                                return method.invoke(getStore(), args);
+                            } catch (final java.lang.reflect.InvocationTargetException e) {
+                                throw e.getTargetException();
+                            }
+                        });
+        final StoreRdfConfiguration conf = txConf("graph");
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail = RyaSailFactory.createSail(eventualStore, conf);
+        final SailRepository repo = new SailRepository(sail);
+        try {
+            final RuntimeException err = assertThrows(RuntimeException.class, repo::init);
+            assertTrue(err.getMessage().contains("eventual")
+                            || (err.getCause() != null && err.getCause().getMessage().contains("eventual")),
+                    () -> "Expected eventual scan consistency rejection, got: " + err);
+        } finally {
+            try {
+                repo.shutDown();
+            } catch (final RuntimeException ignored) {
+            }
         }
     }
 
