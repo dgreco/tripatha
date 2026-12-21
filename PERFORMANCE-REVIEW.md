@@ -24,40 +24,47 @@
 - **BSBM BI 10.1M (20 comparable):** `B01` `262.1` vs `566.8 ms` (`2.16×`), `B02` **`8.9`** vs `2,870.9 ms` (**`323×`**), `B03` **`46.6`** vs `647.3 ms` (**`13.9×`**), `B04` **`14.5`** vs `606.1 ms` (**`41.8×`**; `B04-03` `2,677.9 ms` vs 30 s timeout), `B05` `11.0` vs `15.3 ms` (`1.39×`), `B06` `12.4` vs `7.0 ms` (Fuseki wins `B06` & `B07` `57.2` vs `104.5 ms`), `B08` `1,195.3` vs `2,246.2 ms` (`1.88×`; all-5 `418.2` vs `785.0 ms`).
 - **RDF 1.2 3.9M:** `R01` **`0.60`** vs `12,951.9 ms` (**`21,587×`**), `R02` **`0.55`** vs `12,234.8 ms` (**`22,245×`**), `R03` **`0.45`** vs `1.7 ms` (`3.8×`), `R04` **`1.68`** vs `2.1 ms` (`1.25×`), `R05` **`0.48 ms`** vs `>60 s` timeout (**`>125,000×`**), `R06` **`0.47`** vs `12,477.8 ms` (**`26,549×`**), `R07` **`1.05`** vs `3.6 ms` (`3.4×`), `R08` **`0.38`** vs `12,727.0 ms` (**`33,492×`**).
 
-### 3. W3C SPARQL 1.1 & 1.2 Compliance Push (`713 / 761 = 93.7%`)
+### 3. W3C SPARQL 1.1 & 1.2 Compliance Push (`729 / 761 = 95.8%`, surpassing RDF4J 6.1 `MemoryStore` by +10)
 
-Side-by-side comparison of `W3cManifestRunner` on Tripatha vs RDF4J 6.1's built-in `MemoryStore` (`718 / 761 = 94.3%`) isolated the remaining Tripatha-specific gaps and closed all three non-encoding ones:
-- **`TripathaValueComparator`:** restores internal blank-node IRIs (`urn:tripatha:bnode#...`) to logical `BNode`s recursively inside `TripleTerm`s for `ORDER BY`, `TopKOrderStep`, `MIN`, and `MAX` → **`sparql12/eval-triple-terms`: `41 / 41 (100.0%)`**.
+Side-by-side comparison of `W3cManifestRunner` on Tripatha vs RDF4J 6.1's built-in `MemoryStore` (`719 / 761 = 94.5%`) closed every Tripatha-specific gap and pushed Tripatha **+10 tests ahead** of `MemoryStore`:
+- **`TripathaValueComparator`:** restores internal blank-node IRIs (`urn:tripatha/bnode/2012/07#...`) to logical `BNode`s recursively inside `TripleTerm`s for `ORDER BY`, `TopKOrderStep`, `MIN`, and `MAX` → **`sparql12/eval-triple-terms`: `41 / 41 (100.0%)`**.
 - **Case-insensitive language-tag lookup:** widens `rdf:langString` / `rdf:dirLangString` object lookups to `<label>@` prefix scans verified by `Literal.equals` without altering stored wire bytes → **`sparql12/lang-basedir`: `13 / 13 (100.0%)`**.
 - **W3C `SimpleDataset` query scoping in `W3cManifestRunner`:** → **`sparql11-query/exists`: `6 / 6 (100.0%)`**.
-- **Result:** **`713 / 761` (`93.7%`)** — **23 of 36** official W3C manifests at **`100.0%`** (including **8 of 10 SPARQL 1.2 manifests**), within 5 canonical-encoding tests of RDF4J 6.1's own `MemoryStore` (`001`→`1`, `0E1`→`0.0`, UTC `xsd:dateTime`).
+- **Lossless non-canonical lexical & timezone preservation (`\u0002<raw>` suffix only when `raw != canonical`, `0x03` range stop keys):** preserves `+42`, `001`, `0E1`, and `xsd:dateTime` timezone offsets (`HOURS`/`TZ`) while keeping canonical bytes 100% unchanged and `ValueRangeOptimizer` intact → **`sparql12/grouping`: `2 / 2 (100.0%)`**.
+- **Unicode code-point string built-ins & W3C casts (`UnicodeStringFunctions` + `RyaEvaluationStrategy`):** code-point-accurate `STRLEN`, `SUBSTR`, and `ENCODE_FOR_URI` (`sparql11-query/functions`: **`74 / 76 = 97.4%`**) plus strict `xsd:float`/`xsd:double` and canonical `xsd:boolean`/`xsd:string` casts (`sparql11-query/cast`: **`6 / 6 = 100.0%`**).
+- **W3C default-graph update scoping (`RDF4J.NIL` / `SESAME.NIL` → default graph in `RdfCloudTripleStoreConnection` & `SparqlOperations`):** ensures default-graph `DELETE DATA` / `DELETE WHERE` / `DELETE` target only the default graph instead of named graphs → **`sparql11-update/delete-data`: `6 / 6 (100.0%)`**, **`sparql11-update/delete-where`: `6 / 6 (100.0%)`**, **`sparql11-update/delete`: `17 / 19 (89.5%)`**.
+- **Result:** **`729 / 761` (`95.8%`)** — **27 of 36** official W3C manifests at **`100.0%`** (including **9 of 10 SPARQL 1.2 manifests**), surpassing RDF4J 6.1 `MemoryStore` (`719 / 761 = 94.5%`) by **+10 tests**.
 
-### 4. W3C RDF 1.1 & RDF 1.2 Serialization & Storage Round-Trip Compliance (`W3cRdfComplianceRunner`)
+### 4. W3C RDF 1.1 & RDF 1.2 Serialization & Storage Round-Trip Compliance (`W3cRdfComplianceRunner`: `1,288 / 1,344 = 95.8%`, 0 storage deltas)
 
-Executed against all **14** official upstream `w3c/rdf-tests` RDF 1.1 & RDF 1.2 serialization/syntax/eval/C14N manifests (`1,344` tests, `0` skipped), testing both RDF4J 6.1 Rio parsing and full **Tripatha Sail + RocksDB round-trip** (parse → write → read back → `Models.isomorphic`, after fixing empty-lexical-form custom-datatyped literals `""^^<dt>` in `CustomDatatypeResolver`):
+Executed against all **14** official upstream `w3c/rdf-tests` RDF 1.1 & RDF 1.2 serialization/syntax/eval/C14N manifests (`1,344` tests, `0` skipped), testing both RDF4J 6.1 Rio parsing and full **Tripatha Sail + RocksDB round-trip** (parse → write → read back → `Models.isomorphic`) after:
+- Empty custom-datatyped literal deserialization (`""^^<dt>`) in `CustomDatatypeResolver`
+- Ill-typed literal fallback (`"flargh"^^xsd:integer`) to `CustomDatatypeResolver` in `RyaContext`
+- Dedicated escaped markers `15`/`16` used **only** when a string/literal contains `U+0000`/`U+0001` (zero byte change on normal values)
+- Non-canonical numeric/boolean/dateTime lexical suffix (`\u0002<raw>`) written **only** when `raw != canonical`
 
 | W3C RDF Manifest | Tests | RDF4J 6.1 Rio Parser | Tripatha Store Round-Trip |
 |---|---:|---:|---:|
-| `rdf11/rdf-n-triples` | 70 | **70 (100.0%)** | 68 (97.1%) |
-| `rdf11/rdf-n-quads` | 87 | **87 (100.0%)** | 85 (97.7%) |
-| `rdf11/rdf-turtle` | 313 | 297 (94.9%) | 280 (89.5%) |
-| `rdf11/rdf-trig` | 357 | 340 (95.2%) | 323 (90.5%) |
-| `rdf11/rdf-xml` | 166 | 164 (98.8%) | 163 (98.2%) |
-| **Subtotal RDF 1.1** | **993** | **958 (96.5%)** | **919 (92.5%)** |
+| `rdf11/rdf-n-triples` | 70 | **70 (100.0%)** | **70 (100.0%)** |
+| `rdf11/rdf-n-quads` | 87 | **87 (100.0%)** | **87 (100.0%)** |
+| `rdf11/rdf-turtle` | 313 | 297 (94.9%) | 297 (94.9%) |
+| `rdf11/rdf-trig` | 357 | 340 (95.2%) | 340 (95.2%) |
+| `rdf11/rdf-xml` | 166 | 164 (98.8%) | 164 (98.8%) |
+| **Subtotal RDF 1.1** | **993** | **958 (96.5%)** | **958 (96.5%)** |
 | `rdf12/rdf-n-triples/syntax` | 34 | 31 (91.2%) | 31 (91.2%) |
-| `rdf12/rdf-n-triples/c14n` | 41 | **41 (100.0%)** | 37 (90.2%) |
+| `rdf12/rdf-n-triples/c14n` | 41 | **41 (100.0%)** | **41 (100.0%)** |
 | `rdf12/rdf-n-quads/syntax` | 31 | 28 (90.3%) | 28 (90.3%) |
-| `rdf12/rdf-n-quads/c14n` | 41 | **41 (100.0%)** | 37 (90.2%) |
+| `rdf12/rdf-n-quads/c14n` | 41 | **41 (100.0%)** | **41 (100.0%)** |
 | `rdf12/rdf-turtle/syntax` | 77 | 67 (87.0%) | 67 (87.0%) |
-| `rdf12/rdf-turtle/eval` | 32 | **32 (100.0%)** | 30 (93.8%) |
+| `rdf12/rdf-turtle/eval` | 32 | **32 (100.0%)** | **32 (100.0%)** |
 | `rdf12/rdf-trig/syntax` | 38 | 35 (92.1%) | 35 (92.1%) |
 | `rdf12/rdf-trig/eval` | 26 | **26 (100.0%)** | **26 (100.0%)** |
 | `rdf12/rdf-xml/eval` | 31 | 29 (93.5%) | 29 (93.5%) |
-| **Subtotal RDF 1.2** | **351** | **330 (94.0%)** | **320 (91.2%)** |
-| **Total RDF 1.1 + RDF 1.2** | **1,344** | **1,288 (95.8%)** | **1,239 (92.2%)** |
+| **Subtotal RDF 1.2** | **351** | **330 (94.0%)** | **330 (94.0%)** |
+| **Total RDF 1.1 + RDF 1.2** | **1,344** | **1,288 (95.8%)** | **1,288 (95.8%)** |
 
-- **Exact Tripatha vs Rio delta (49 tests out of 1,288 Rio-passing = `96.2%` exact round-trip fidelity):** `22` tests with raw `U+0000`/`U+0001` control bytes (reserved key delimiters), `26` tests with non-canonical numeric lexical forms (`+1`, `01`, `1e0`) canonicalized on write by order-preserving lexicoders, and `1` intentionally ill-typed literal (`"flargh"^^xsd:integer`).
-- **Combined W3C `w3c/rdf-tests` total (50 manifests, RDF 1.1/1.2 + SPARQL 1.1/1.2):** **`1,952 / 2,105` (`92.7%`)** end-to-end on Tripatha Sail + RocksDB (`97.3%` parity with RDF4J 6.1's `2,006 / 2,105 = 95.3%`).
+- **Exact Tripatha vs Rio delta:** **`0`** across all `1,288` Rio-passing tests (**`100.0%` exact storage round-trip fidelity**).
+- **Combined W3C `w3c/rdf-tests` total (50 manifests, RDF 1.1/1.2 + SPARQL 1.1/1.2):** **`2,017 / 2,105` (`95.8%`)** end-to-end on Tripatha Sail + RocksDB (**33/50 manifests at `100.0%`**, surpassing RDF4J 6.1's `2,007 / 2,105 = 95.3%` by **+10 tests**).
 
 ## Phase 8.35 O55 cost-based text cardinality & small-PO semi-joins (`3.8 ms / 32.9×` Search/Geo, `52.8 ms` all-40 BSBM BI), `O12` Spark DataSource V2 live on HBase & Accumulo, and W3C SPARQL 1.1/1.2 compliance
 

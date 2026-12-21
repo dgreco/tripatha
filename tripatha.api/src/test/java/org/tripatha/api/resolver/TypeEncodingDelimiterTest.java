@@ -54,7 +54,7 @@ public class TypeEncodingDelimiterTest {
                 Arguments.of(XMLSchema.ANYURI, "http://example.org/a/b#c?d=e", "http://example.org/a/b#c?d=e"),
                 Arguments.of(XMLSchema.INTEGER, "0", "0"),
                 Arguments.of(XMLSchema.INTEGER, "-1", "-1"),
-                Arguments.of(XMLSchema.INTEGER, "+42", "42"),
+                Arguments.of(XMLSchema.INTEGER, "+42", "+42"),
                 Arguments.of(XMLSchema.INTEGER, "123456789012345678901234567890", "123456789012345678901234567890"),
                 Arguments.of(XMLSchema.INTEGER, "-98765432109876543210", "-98765432109876543210"),
                 Arguments.of(XMLSchema.INT, "0", "0"),
@@ -82,8 +82,8 @@ public class TypeEncodingDelimiterTest {
                 Arguments.of(XMLSchema.FLOAT, "NaN", "NaN"),
                 Arguments.of(XMLSchema.BOOLEAN, "true", "true"),
                 Arguments.of(XMLSchema.BOOLEAN, "false", "false"),
-                Arguments.of(XMLSchema.BOOLEAN, "1", "true"),
-                Arguments.of(XMLSchema.BOOLEAN, "0", "false"),
+                Arguments.of(XMLSchema.BOOLEAN, "1", "1"),
+                Arguments.of(XMLSchema.BOOLEAN, "0", "0"),
                 Arguments.of(XMLSchema.DATETIME, "1970-01-01T00:00:00.000Z", "1970-01-01T00:00:00.000Z"),
                 Arguments.of(XMLSchema.DATETIME, "2026-10-25T12:30:45.123Z", "2026-10-25T12:30:45.123Z"),
                 Arguments.of(CUSTOM, "custom value", "custom value"));
@@ -138,14 +138,26 @@ public class TypeEncodingDelimiterTest {
     }
 
     @Test
-    public void reservedControlCharactersAreRejected() {
+    public void controlCharactersInLiteralsEscapeAndRoundTripWithoutDelimiters() throws Exception {
         final RyaContext context = RyaContext.getInstance();
+        for (final RyaType in : new RyaType[] {
+                new RyaType(XMLSchema.STRING, "bad\u0000value"),
+                new RyaType(XMLSchema.STRING, "bad\u0001value"),
+                new RyaType(XMLSchema.STRING, "mix\u0000\u0001\u0002end"),
+                new RyaType(CUSTOM, "custom\u0000\u0001\u0002val"),
+                new RyaType(RDF.LANGSTRING, "lang\u0000val", "en"),
+                new RyaType(XMLSchema.INTEGER, "flargh")
+        }) {
+            final byte[][] parts = context.serializeType(in);
+            assertNoDelimiter(parts[0], in.toString());
+            final RyaType out = context.deserialize(context.serialize(in));
+            assertEquals(in.getDataType(), out.getDataType());
+            assertEquals(in.getData(), out.getData());
+            assertEquals(in.getLanguage(), out.getLanguage());
+        }
+        // IRIs containing U+0000 or U+0001 are still rejected.
         assertThrows(RyaTypeResolverException.class,
-                () -> context.serializeType(new RyaType(XMLSchema.STRING, "bad\u0000value")));
-        assertThrows(RyaTypeResolverException.class,
-                () -> context.serializeType(new RyaType(XMLSchema.STRING, "bad\u0001value")));
-        assertThrows(RyaTypeResolverException.class,
-                () -> context.serializeType(new RyaType(CUSTOM, "bad\u0000value")));
+                () -> context.serializeType(new RyaType(XMLSchema.ANYURI, "urn:bad\u0000iri")));
     }
 
     private static void assertNoDelimiter(final byte[] bytes, final String what) {
