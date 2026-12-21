@@ -31,6 +31,7 @@ import org.tripatha.store.spi.RowMutation;
 
 /** The spo, po and osp cells of a statement: one row mutation per table. */
 public class RyaTableMutationsFactory {
+    private static final TABLE_LAYOUT[] LAYOUTS = { TABLE_LAYOUT.SPO, TABLE_LAYOUT.PO, TABLE_LAYOUT.OSP };
     private final RyaTripleContext ryaContext;
 
     public RyaTableMutationsFactory(final RyaTripleContext ryaContext) {
@@ -55,7 +56,7 @@ public class RyaTableMutationsFactory {
             throw new IOException(e);
         }
         final Map<TABLE_LAYOUT, RowMutation> out = new EnumMap<>(TABLE_LAYOUT.class);
-        for (final TABLE_LAYOUT layout : new TABLE_LAYOUT[] {TABLE_LAYOUT.SPO, TABLE_LAYOUT.PO, TABLE_LAYOUT.OSP}) {
+        for (final TABLE_LAYOUT layout : LAYOUTS) {
             out.put(layout, delete ? deleteMutation(rows.get(layout)) : createMutation(rows.get(layout)));
         }
         return out;

@@ -1,5 +1,42 @@
 # Tripatha performance review
 
+## Phase 8.37 Single-instance RocksDB insertion acceleration (`O56`): parallel SST bulk loader (`12.4 s` / `886k triples/s` on WatDiv 10.97M) & live parallel HTTP WAL ingestion (`184k–238k triples/s`)
+
+**21 December 2026 · Branch `release/1.2` (`1.2.2-SNAPSHOT`, 12-core Apple Silicon macOS, 24 GB RAM, NVMe)**
+
+**Closed Tripatha's single-instance write-side gap on both offline bulk loading and live HTTP ingestion (`O56`, [ARCH §20.6.12](docs/ARCH.md#20612-single-instance-rocksdb-parallel-sst-bulk-loader--live-parallel-wal-ingestion-o56)). Comparing engines with the exact same ingestion mechanism:**
+
+### 1. Offline Parallel Bulk File Load — WatDiv SF100 (`10,974,325` statements, `compare.sh`)
+
+All four engines load the exact same `data.nt.gz` file using their respective offline parallel bulk loaders (`qlever-index`, `oxigraph load + optimize`, `tdb2.tdbloader --loader=parallel + tdb2.tdbstats`, and Tripatha's new `RocksBulkFileLoader`):
+
+| Engine | Offline bulk mechanism | Load time | Throughput | Store size on disk |
+|---|---|---:|---:|---:|
+| **QLever v0.7.0** | `qlever-index -F nt -f -` | **9 s** | 1,219k triples/s | 0.28 GB |
+| **Oxigraph v0.5.14** | `oxigraph load` + `optimize` (RocksDB SST) | **11 s** | 998k triples/s | 1.22 GB |
+| **Tripatha (`O56a`, `entity=true`)** | `RocksBulkFileLoader` (parallel parse + radix sort + LZ4 `SstFileWriter` + `ingestExternalFile`) | **12.38 s** *(12 s)* | **886k triples/s** | **0.75 GB (`769 MB`)** |
+| **Apache Jena Fuseki 6.4.0** | `tdb2.tdbloader --loader=parallel` + `tdb2.tdbstats` | **19 s** | 578k triples/s | 1.38 GB |
+| *Tripatha baseline (`v1.2.1`)* | *Online `RyaStoreDAO` WAL + sequential compact* | *82–86 s* | *174k triples/s* | *1.00 GB* |
+
+- **6.6×–7.0× faster** than the `v1.2.1` baseline (`82–86 s → 12.38 s`: `parse/partition = 2.76 s`, `sort/sst = 9.62 s`), **23% smaller** on disk (`1.00 GB → 769 MB`, **37% smaller** than Oxigraph's `1.22 GB`), and **1.5× faster than Fuseki**, while writing full uncompressed UTF-8 keys across `spo`, `po`, `osp`, 16-shard `entity`, cardinality counters, datatype markers, and value histograms.
+- Verified with byte-for-byte parity against `RyaStoreDAO` (`RocksBulkFileLoaderTest`, `IndexVerifier`) and all 100 WatDiv queries (`10,890,631` distinct statements, zero mismatches; `L2` `10.5 → 8.1 ms` and `C3` `286 → 229 ms` on the cleaner bottom-level SSTs).
+
+### 2. Live HTTP `POST` Ingestion — 1,000,000 WatDiv N-Triples (`tripatha.loader/live-ingest-bench.sh`)
+
+All three live-writable engines receive the exact same 1,000,000-line (122 MB) N-Triples payload over HTTP `POST` (`Content-Type: application/n-triples`) with full crash durability (RocksDB WAL / TDB2 journal) and exact post-ingest `SELECT (COUNT(*) AS ?c) WHERE { ?s ?p ?o }` verification (QLever is offline-only):
+
+| Engine | HTTP endpoint | `1×1M` POST | `1×` triples/s | `10×100k` POSTs | Batched triples/s |
+|---|---|---:|---:|---:|---:|
+| **Tripatha (`O56b`, `entity=false`, 3 indexes)** | `POST /sparql/data` | **4.21 s** | **237,665** | — | — |
+| **Tripatha (`O56b`, `entity=true`, 4 indexes + stats)** | `POST /sparql/data` | **5.42 s** | **184,472** | **6.01 s** | **166,511** |
+| **Oxigraph v0.5.14 (RocksDB)** | `POST /store?default` | 6.11 s | 163,659 | **6.00 s** | **166,748** |
+| **Apache Jena Fuseki 6.4.0 (TDB2)** | `POST /ds/data?default` | 6.82 s | 146,586 | 7.95 s | 125,769 |
+| *Tripatha baseline (`v1.2.1`, `entity=true`)* | *`POST /sparql/data`* | *10.99 s* | *90,982* | *11.08 s* | *90,284* |
+
+- `RocksLiveIngest` (`FastStreamIngester` SPI) speeds up live HTTP `POST /sparql/data` and W3C Graph Store Protocol uploads by **2.03×** on `1×1M` (`10.99 → 5.42 s`) and **1.84×** on `10×100k` (`11.08 → 6.01 s`), beating both **Oxigraph** and **Apache Jena Fuseki** on single-shot live HTTP ingestion even with the 16-shard entity index and full cardinality/histogram stats enabled (and **1.45×–1.62× faster** with `entity=false`).
+
+---
+
 ## Phase 8.36 Single-node 4-engine benchmark with Apache Jena Fuseki 6.4.0 (TDB2 + `stats.opt`), `O12b` Spark DataSource V2 Writer, W3C SPARQL 1.2 `100%` eval/lang compliance (`713/761 = 93.7%`), and Remote RDF4J 6.1 Client
 
 **21 December 2026 · Client `1.1.18` (12-core macOS, 26 GB RAM, NVMe, one engine at a time, `-Xms6g -Xmx6g` for Tripatha & Fuseki 6.4.0, `-m 6G` for QLever 0.7.0, read-only Oxigraph 0.5.14)**

@@ -234,6 +234,150 @@ public final class EvalStatsMutations {
             slots = new int[capacity * 2];
         }
 
+        private byte[] pairBuf = new byte[256];
+
+        /**
+         * Fast path for live parallel ingestion (O56) that already has raw UTF-8 slices for subject,
+         * predicate, and object and needs all six counters ({@code s}, {@code p}, {@code o},
+         * {@code sp}, {@code po}, {@code so}) without UTF-8 re-encoding.
+         */
+        public void addAllRaw(final byte[] sBuf, final int sOff, final int sLen,
+                final byte[] pBuf, final int pOff, final int pLen,
+                final byte[] oBuf, final int oOff, final int oLen,
+                final byte[] g, final byte[] l, final long delta) {
+            final byte[] vis = l == null ? EMPTY : l;
+            if (label == null || !Arrays.equals(label, vis)) {
+                labels |= added;
+                label = vis.length == 0 ? EMPTY : vis.clone();
+                labelHash = hash(label);
+            }
+            added = true;
+            byte[] gRef = null;
+            if (g != null && g.length > 0) {
+                if (graphBytes == null || !Arrays.equals(graphBytes, g)) {
+                    graph = null;
+                    graphBytes = g.clone();
+                    graphHash = hash(graphBytes);
+                }
+                gRef = graphBytes;
+            }
+            final long sHash = hash(sBuf, sOff, sLen);
+            final long pHash = hash(pBuf, pOff, pLen);
+            final long oHash = hash(oBuf, oOff, oLen);
+            addSlice(sBuf, sOff, sLen, sHash, S, gRef, delta);
+            addSlice(pBuf, pOff, pLen, pHash, P, gRef, delta);
+            addSlice(oBuf, oOff, oLen, oHash, O, gRef, delta);
+
+            final int spLen = sLen + 1 + pLen;
+            ensurePairBuf(spLen);
+            System.arraycopy(sBuf, sOff, pairBuf, 0, sLen);
+            pairBuf[sLen] = DELIMITER;
+            System.arraycopy(pBuf, pOff, pairBuf, sLen + 1, pLen);
+            addSlice(pairBuf, 0, spLen, hash(pairBuf, 0, spLen), SP, gRef, delta);
+
+            final int poLen = pLen + 1 + oLen;
+            ensurePairBuf(poLen);
+            System.arraycopy(pBuf, pOff, pairBuf, 0, pLen);
+            pairBuf[pLen] = DELIMITER;
+            System.arraycopy(oBuf, oOff, pairBuf, pLen + 1, oLen);
+            addSlice(pairBuf, 0, poLen, hash(pairBuf, 0, poLen), PO, gRef, delta);
+
+            final int soLen = sLen + 1 + oLen;
+            ensurePairBuf(soLen);
+            System.arraycopy(sBuf, sOff, pairBuf, 0, sLen);
+            pairBuf[sLen] = DELIMITER;
+            System.arraycopy(oBuf, oOff, pairBuf, sLen + 1, oLen);
+            addSlice(pairBuf, 0, soLen, hash(pairBuf, 0, soLen), SO, gRef, delta);
+        }
+
+        private void ensurePairBuf(final int need) {
+            if (pairBuf.length < need) {
+                pairBuf = new byte[Math.max(need, pairBuf.length * 2)];
+            }
+        }
+
+        /**
+         * Fast path for bulk loaders that emit {@code s}/{@code sp}/{@code so} directly from the
+         * sorted {@code spo} stream and only need {@code p}, {@code o}, and {@code po} counters
+         * accumulated during parsing (O56). Avoids UTF-8 re-encoding and allocates only on misses.
+         */
+        public void addPoOnly(final byte[] pBuf, final int pOff, final int pLen,
+                final byte[] oBuf, final int oOff, final int oLen,
+                final byte[] g, final byte[] l, final long delta) {
+            final byte[] vis = l == null ? EMPTY : l;
+            if (label == null || !Arrays.equals(label, vis)) {
+                labels |= added;
+                label = vis.length == 0 ? EMPTY : vis.clone();
+                labelHash = hash(label);
+            }
+            added = true;
+            byte[] gRef = null;
+            if (g != null && g.length > 0) {
+                if (graphBytes == null || !Arrays.equals(graphBytes, g)) {
+                    graph = null;
+                    graphBytes = g.clone();
+                    graphHash = hash(graphBytes);
+                }
+                gRef = graphBytes;
+            }
+            final long pHash = hash(pBuf, pOff, pLen);
+            final long oHash = hash(oBuf, oOff, oLen);
+            addSlice(pBuf, pOff, pLen, pHash, P, gRef, delta);
+            addSlice(oBuf, oOff, oLen, oHash, O, gRef, delta);
+            final int poLen = pLen + 1 + oLen;
+            if (pairBuf.length < poLen) {
+                pairBuf = new byte[Math.max(poLen, pairBuf.length * 2)];
+            }
+            System.arraycopy(pBuf, pOff, pairBuf, 0, pLen);
+            pairBuf[pLen] = DELIMITER;
+            System.arraycopy(oBuf, oOff, pairBuf, pLen + 1, oLen);
+            addSlice(pairBuf, 0, poLen, hash(pairBuf, 0, poLen), PO, gRef, delta);
+        }
+
+        private void addSlice(final byte[] buf, final int off, final int len, final long rowHash,
+                final int family, final byte[] g, final long delta) {
+            addSlice(buf, off, len, rowHash, family, EMPTY, EMPTY_HASH, delta);
+            if (g != null) {
+                addSlice(buf, off, len, rowHash, family, g, graphHash, delta);
+            }
+        }
+
+        private void addSlice(final byte[] buf, final int off, final int len, final long rowHash,
+                final int family, final byte[] g, final long gHash, final long delta) {
+            final long h = mix(rowHash ^ (family + 1) * 0x9E37_79B9_7F4A_7C15L ^ gHash * 0xC2B2_AE3D_27D4_EB4FL
+                    ^ labelHash * 0x1656_67B1_9E37_79F9L);
+            final int mask = slots.length - 1;
+            int i = (int) h & mask;
+            while (true) {
+                final int at = slots[i];
+                if (at == 0) {
+                    break;
+                }
+                final int c = at - 1;
+                if (hashes[c] == h && families[c] == family
+                        && rows[c].length == len
+                        && Arrays.equals(rows[c], 0, len, buf, off, off + len)
+                        && Arrays.equals(graphs[c], g)
+                        && Arrays.equals(visibilities[c], label)) {
+                    sums[c] += delta;
+                    return;
+                }
+                i = (i + 1) & mask;
+            }
+            final int c = size++;
+            rows[c] = Arrays.copyOfRange(buf, off, off + len);
+            families[c] = (byte) family;
+            graphs[c] = g;
+            visibilities[c] = label;
+            sums[c] = delta;
+            hashes[c] = h;
+            rowHashes[c] = rowHash;
+            slots[i] = c + 1;
+            if (size == rows.length) {
+                grow();
+            }
+        }
+
         public void add(final RyaStatement stmt, final long delta) {
             final byte[] l = stmt.getColumnVisibility() == null ? EMPTY : stmt.getColumnVisibility();
             if (label == null || !Arrays.equals(label, l)) {
@@ -418,6 +562,23 @@ public final class EvalStatsMutations {
             return drain(CounterPolicy.ALL);
         }
 
+        /** Consumer receiving raw byte-encoded counter cells directly without allocating {@link RowMutation}s. */
+        @FunctionalInterface
+        public interface RawCounterConsumer {
+            void accept(byte[] row, byte[] family, byte[] graph, byte[] visibility, long sum);
+        }
+
+        /** Drains all non-zero pending counters directly as raw byte arrays and clears the batch. */
+        public void drainRaw(final RawCounterConsumer consumer) {
+            for (int c = 0; c < size; c++) {
+                final long sum = sums[c];
+                if (sum != 0L) {
+                    consumer.accept(rows[c], FAMILIES[families[c]], graphs[c], visibilities[c], sum);
+                }
+            }
+            clear();
+        }
+
         /**
          * The pending sums as mutations (one per row), without zero sums and without the counters
          * {@code policy} leaves out, and clears them.
@@ -486,15 +647,19 @@ public final class EvalStatsMutations {
     private static final VarHandle LONGS = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
 
     /** The bytes mixed eight at a time, so a difference anywhere reaches every bit of the result. */
-    static long hash(final byte[] bytes) {
-        long h = bytes.length * 0x9E37_79B9_7F4A_7C15L;
+    public static long hash(final byte[] bytes) {
+        return hash(bytes, 0, bytes.length);
+    }
+
+    public static long hash(final byte[] bytes, final int off, final int len) {
+        long h = len * 0x9E37_79B9_7F4A_7C15L;
         int i = 0;
-        for (; i + Long.BYTES <= bytes.length; i += Long.BYTES) {
-            h = mix(h ^ (long) LONGS.get(bytes, i));
+        for (; i + Long.BYTES <= len; i += Long.BYTES) {
+            h = mix(h ^ (long) LONGS.get(bytes, off + i));
         }
         long tail = 0;
-        for (int s = 0; i < bytes.length; i++, s += 8) {
-            tail |= (bytes[i] & 0xFFL) << s;
+        for (int s = 0; i < len; i++, s += 8) {
+            tail |= (bytes[off + i] & 0xFFL) << s;
         }
         return mix(h ^ tail);
     }

@@ -17,6 +17,7 @@ package org.tripatha.loader.bench;
 
 import java.io.BufferedInputStream;
 import java.io.InputStream;
+import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -26,6 +27,7 @@ import java.util.Locale;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import java.util.zip.GZIPInputStream;
 
 import org.eclipse.rdf4j.model.Statement;
@@ -36,6 +38,7 @@ import org.eclipse.rdf4j.rio.helpers.AbstractRDFHandler;
 import org.tripatha.api.domain.RyaStatement;
 import org.tripatha.api.layout.TableLayoutStrategy;
 import org.tripatha.api.resolver.RdfToRyaConversions;
+import org.tripatha.rocksdb.RocksBulkFileLoader;
 import org.tripatha.rocksdb.RocksStore;
 import org.tripatha.store.RyaStoreDAO;
 import org.tripatha.store.StoreRdfConfiguration;
@@ -49,14 +52,15 @@ import org.tripatha.store.spi.TableKind;
 import org.tripatha.store.spi.WriterOptions;
 
 /**
- * Loads an N-Triples file into a RocksDB store, for the engine comparison on WatDiv
- * ({@code compare.sh}), gzipped if the name ends with {@code .gz}. The statements go through the DAO, as the endpoint would write them, with their
- * counters and the entity index; then every table is compacted.
+ * Loads an N-Triples or N-Quads file into a RocksDB store, for the engine comparison on WatDiv
+ * ({@code compare.sh}), gzipped if the name ends with {@code .gz}.
  *
- * <p>The file is parsed on one thread and written in batches by several, each with a DAO of its
- * own. Like {@code JoinBench}, it records a finished load in the store (the table
- * {@code <prefix>loaded} holds {@code --id}), and does nothing if the store holds that record. A
- * store without it loses its tables of that prefix first.
+ * <p>By default ({@code --mode bulk}) uses {@link RocksBulkFileLoader} (O56: parallel
+ * {@code FastNTriplesParser} + quantile-partitioned flat-arena MSD radix sort + direct LZ4
+ * {@code SstFileWriter} + {@code ingestExternalFile}) to produce an exact, already-compacted store
+ * with all three statement tables ({@code spo}, {@code po}, {@code osp}), the 16-shard entity
+ * index, cardinality counters, datatype markers, and value histograms. Pass {@code --mode online}
+ * to route through the multi-threaded {@link RyaStoreDAO} write path instead.
  */
 public final class RdfFileLoad {
     private static final int BATCH = 10_000;
@@ -73,7 +77,8 @@ public final class RdfFileLoad {
         Path file = null;
         String id = null;
         String prefix = "watdiv_";
-        int threads = 8;
+        int threads = Math.max(4, Math.min(12, Runtime.getRuntime().availableProcessors()));
+        String mode = "bulk";
         for (int i = 0; i + 1 < args.length; i += 2) {
             switch (args[i]) {
                 case "--rocksdb-path" -> directory = Path.of(args[i + 1]);
@@ -81,21 +86,85 @@ public final class RdfFileLoad {
                 case "--id" -> id = args[i + 1];
                 case "--table-prefix" -> prefix = args[i + 1];
                 case "--threads" -> threads = Integer.parseInt(args[i + 1]);
+                case "--mode" -> mode = args[i + 1];
                 default -> throw new IllegalArgumentException("unknown option " + args[i]);
             }
         }
         if (directory == null || file == null || id == null || args.length % 2 != 0) {
-            System.err.println("Usage: RdfFileLoad --rocksdb-path DIR --file FILE.nt[.gz] --id ID [--table-prefix watdiv_] [--threads 8]");
+            System.err.println("Usage: RdfFileLoad --rocksdb-path DIR --file FILE.nt[.gz] --id ID "
+                    + "[--table-prefix watdiv_] [--threads N] [--mode bulk|online]");
             System.exit(2);
         }
         Files.createDirectories(directory);
         try (RocksStore store = RocksStore.open(directory)) {
-            load(store, file, id, prefix, threads);
+            if ("online".equalsIgnoreCase(mode)) {
+                loadOnline(store, file, id, prefix, threads);
+            } else if ("bulk".equalsIgnoreCase(mode)) {
+                loadBulk(store, file, id, prefix, threads);
+            } else {
+                throw new IllegalArgumentException("--mode must be bulk or online, not " + mode);
+            }
         }
     }
 
-    private static void load(final RocksStore store, final Path file, final String id, final String prefix, final int threads)
-            throws Exception {
+    private static void loadBulk(final RocksStore store, final Path file, final String id, final String prefix,
+            final int threads) throws Exception {
+        final String loaded = prefix + "loaded";
+        if (id.equals(loadedId(store, loaded))) {
+            System.out.println("Store already loaded with " + id + "; reusing it.");
+            return;
+        }
+        for (final String table : store.tables().list()) {
+            if (table.startsWith(prefix)) {
+                store.tables().delete(table);
+            }
+        }
+        final StoreRdfConfiguration conf = new StoreRdfConfiguration();
+        conf.setTablePrefix(prefix);
+        conf.setEntityIndex(true);
+        conf.setMaintainStats(true);
+        conf.setUseStats(true);
+        conf.setFlush(false);
+
+        final boolean nquads = file.getFileName().toString().contains(".nq");
+        final Function<String, RyaStatement> rioFallback = rioLineFallback(nquads ? RDFFormat.NQUADS : RDFFormat.NTRIPLES);
+        final RocksBulkFileLoader.LoadStats stats = RocksBulkFileLoader.load(store, conf, file, null, false, null,
+                threads, rioFallback);
+
+        store.tables().create(loaded, TableKind.METADATA);
+        try (CellWriter writer = store.newWriter(WriterOptions.DEFAULT)) {
+            writer.table(loaded).write(new RowMutation(LOADED_ROW).put(ID, EMPTY, EMPTY, id.getBytes(StandardCharsets.UTF_8)));
+            writer.flush();
+        }
+        System.out.printf(Locale.ROOT,
+                "Loaded %,d statements via bulk SST in %.2f s (%,.0f statements/s; parse/partition=%.2fs, sort/sst=%.2fs, ingest=%.2fs).%n",
+                stats.statements(), stats.totalSeconds(), stats.statements() / Math.max(0.001, stats.totalSeconds()),
+                stats.parseAndPartitionSeconds(), stats.sortAndSstSeconds(), stats.ingestSeconds());
+        System.out.printf(Locale.ROOT, "Loaded and compacted in %.0f s.%n", stats.totalSeconds());
+    }
+
+    private static Function<String, RyaStatement> rioLineFallback(final RDFFormat format) {
+        final ThreadLocal<RDFParser> parsers = ThreadLocal.withInitial(() -> Rio.createParser(format));
+        return line -> {
+            final RyaStatement[] out = { null };
+            final RDFParser parser = parsers.get();
+            parser.setRDFHandler(new AbstractRDFHandler() {
+                @Override
+                public void handleStatement(final Statement st) {
+                    out[0] = RdfToRyaConversions.convertStatement(st);
+                }
+            });
+            try {
+                parser.parse(new StringReader(line), "");
+            } catch (final Exception e) {
+                throw new IllegalArgumentException("Malformed RDF line: " + line, e);
+            }
+            return out[0];
+        };
+    }
+
+    private static void loadOnline(final RocksStore store, final Path file, final String id, final String prefix,
+            final int threads) throws Exception {
         final String loaded = prefix + "loaded";
         if (id.equals(loadedId(store, loaded))) {
             System.out.println("Store already loaded with " + id + "; reusing it.");
@@ -206,7 +275,6 @@ public final class RdfFileLoad {
             dao.flush();
         } catch (final Throwable e) {
             failure.compareAndSet(null, e);
-            // Keep taking, so the parser never blocks on a full queue.
             try {
                 while (queue.take() != END) {
                     // drop it
