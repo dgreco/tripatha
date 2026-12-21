@@ -880,6 +880,59 @@ public class TransactionIT extends RyaSailITBase {
         }
     }
 
+    /**
+     * Regression test for {@code tx.journal=false}: even when journaling is disabled, once a commit
+     * starts applying writes, losing the lease mid-apply (e.g. after apply succeeded and before
+     * {@code bumpVersions}) MUST throw {@code TxOutcomeUnknownException} (never
+     * {@code TxConflictException}) so HTTP conflict retries never re-apply a non-idempotent update.
+     */
+    @Test
+    public void leaseLossAfterApplyStartsWithJournalDisabledThrowsOutcomeUnknown() throws Exception {
+        final StoreRdfConfiguration conf = txConf("graph");
+        conf.setTxJournal(false);
+        conf.setTxLockLeaseMs(1_000L);
+        conf.setTxRecoveryIntervalMs(0L);
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail = RyaSailFactory.createSail(getStore(), conf);
+        final SailRepository repo = new SailRepository(sail);
+        repo.init();
+        try {
+            final RyaStoreDAO dao = (RyaStoreDAO) sail.getRyaDAO();
+            final String g1Scope = TxLockManager.graphScope(new RyaIRI(G1.stringValue()), "");
+            final RyaStatement add = new RyaStatement(new RyaIRI(ALICE.stringValue()),
+                    new RyaIRI(STATE.stringValue()), new RyaType("applied-no-journal"),
+                    new RyaIRI(G1.stringValue()), null, null, null, System.currentTimeMillis());
+
+            final RuntimeException err = assertThrows(RuntimeException.class, () -> dao.txCoordinator().commit(
+                    "no-journal-tx1", conf, Set.of(g1Scope), java.util.Map.of(g1Scope, 0L), List.of(g1Scope),
+                    () -> new TxBatch("no-journal-tx1", "", List.of(new TxBatch.Add(add))),
+                    batch -> {
+                        // Apply succeeds, then simulate a pause past the 1s lease before bumpVersions.
+                        dao.applyTxBatch(batch, conf, true);
+                        org.tripatha.store.tx.TxLeaseFence.current().stopRenewal();
+                        try {
+                            Thread.sleep(1_250L);
+                        } catch (final InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new RuntimeException(e);
+                        }
+                    },
+                    dao::replayTxBatch));
+
+            assertTrue(err instanceof org.tripatha.store.tx.TxOutcomeUnknownException,
+                    () -> "Expected TxOutcomeUnknownException with journal=false, got: " + err);
+            assertFalse(hasCause(err, org.tripatha.store.tx.TxConflictException.class),
+                    "Must not carry TxConflictException cause");
+            assertFalse(hasCause(err, SailConflictException.class),
+                    "Must not carry SailConflictException cause");
+            // The write actually landed in storage, which is why automatic retry would be unsafe.
+            try (SailRepositoryConnection verify = repo.getConnection()) {
+                assertEquals(Set.of("applied-no-journal"), selectStates(verify));
+            }
+        } finally {
+            repo.shutDown();
+        }
+    }
+
     private static Set<String> selectStates(final SailRepositoryConnection conn) {
         final Set<String> values = new HashSet<>();
         try (TupleQueryResult res = conn.prepareTupleQuery("SELECT ?v WHERE { ?s <urn:state> ?v }").evaluate()) {
