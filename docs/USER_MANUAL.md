@@ -79,17 +79,18 @@ docker run --rm -p 8080:8080 -v tripatha-data:/data/tripatha \
 
 ### 1.3 Install with Homebrew (macOS / Linux) & Language Quickstarts
 
-A ready-to-tap Homebrew formula ships at [`deploy/homebrew/tripatha.rb`](../deploy/homebrew/tripatha.rb):
+A ready-to-tap Homebrew formula ships at [`deploy/homebrew/tripatha.rb`](../deploy/homebrew/tripatha.rb) (and each GitHub Release attaches a checksum-pinned `tripatha.rb`):
 
 ```bash
 brew install --formula ./deploy/homebrew/tripatha.rb
 tripatha -Xms1g -Xmx1g --tripatha.rocksdb.path=./store
 ```
 
-Runnable client examples with zero runtime dependencies are under [`examples/`](../examples/):
-- **Python 3 + RDF 1.2 GraphRAG provenance:** [`examples/python/tripatha_quickstart.py`](../examples/python/tripatha_quickstart.py) and [`examples/python/graphrag_provenance.py`](../examples/python/graphrag_provenance.py)
-- **TypeScript (Node 22+ native `fetch`):** [`examples/typescript/quickstart.ts`](../examples/typescript/quickstart.ts)
+Runnable client examples in [`examples/`](../examples/):
+- **Remote Java 25 + RDF4J 6.1 (`SPARQLRepository`):** [`examples/rdf4j-remote/`](../examples/rdf4j-remote/) (zero Tripatha client jars; connects remotely to a standalone Tripatha instance with Bearer auth, SPARQL 1.2 updates/queries, RDF 1.2 provenance, hybrid text+geo, and `stats:approxInstances`)
 - **Embedded Java 25 Sail + RocksDB:** [`examples/embedded-rocksdb/`](../examples/embedded-rocksdb/)
+- **Python 3 + RDF 1.2 GraphRAG + PySpark (`O12`):** [`examples/python/tripatha_quickstart.py`](../examples/python/tripatha_quickstart.py), [`examples/python/graphrag_provenance.py`](../examples/python/graphrag_provenance.py), and [`examples/python/pyspark_graph_analytics.py`](../examples/python/pyspark_graph_analytics.py)
+- **TypeScript (Node 22+ native `fetch`):** [`examples/typescript/quickstart.ts`](../examples/typescript/quickstart.ts)
 
 ### 1.4 Deploy on Kubernetes with Helm
 
@@ -449,9 +450,9 @@ Pass `?wait=false` to trigger asynchronous compaction and return immediately.
 - **Distributed Spark 4.2 bulk build (`tripatha.spark`)**: Generates and imports Accumulo RFiles or HBase HFiles across a Spark cluster (tested to 1B triples on Accumulo and 100M labeled triples on HBase). See [tripatha.spark/README.md](../tripatha.spark/README.md).
 - **Resumable index rebuild (`tripatha.loader/run.sh rebuild`)**: Adds full-text, GeoSPARQL, or entity indexes to an existing store offline or while serving reads, with delete-log replay (`RebuildLog`) on finish.
 
-### 8.1 Distributed Spark SQL Analytics (`format("tripatha")`, O12)
+### 8.1 Distributed Spark SQL Analytics & Writes (`format("tripatha")`, O12 / O12b)
 
-`tripatha.spark-<version>-job.jar` also registers a read-only **Spark 4.2 DataSource V2** provider (`shortName = "tripatha"`) that reads HBase, Accumulo, or RocksDB tables directly in parallel across region/tablet split boundaries with predicate pushdown (`subject`, `predicate`, `object`+`datatype`, `graph`), column projection pruning, and native cell-level visibility enforcement:
+`tripatha.spark-<version>-job.jar` registers a bidirectional **Spark 4.2 DataSource V2** provider (`shortName = "tripatha"`) that reads HBase, Accumulo, or RocksDB tables directly in parallel across region/tablet split boundaries with predicate pushdown (`subject`, `predicate`, `object`+`datatype`, `graph`), column projection pruning, and native cell-level visibility enforcement — and writes (or deletes) derived RDF 1.1/1.2 quads + visibility labels directly back into Tripatha:
 
 ```python
 df = (spark.read.format("tripatha")
@@ -470,9 +471,20 @@ spark.sql("""
   ORDER BY cnt DESC
   LIMIT 10
 """).show()
+
+# Write derived quads back (accepts 3-to-7 string columns: subject, predicate, object, [datatype, language, graph, visibility])
+(derived_df.write.format("tripatha")
+      .mode("append")
+      .option("backend", "hbase")
+      .option("tablePrefix", "tripatha_")
+      .option("defaultGraph", "urn:graph:spark-analytics")
+      .option("defaultVisibility", "PUBLIC")
+      .option("hbase.site", "/etc/hbase/hbase-site.xml")
+      .option("hbase.user", "tripatha")
+      .save())
 ```
 
-Fixed schema: `(subject STRING, predicate STRING, object STRING, datatype STRING, language STRING, graph STRING, visibility STRING)`. Pushing `WHERE predicate = '...'` automatically switches from `spo` to `po` and prunes non-overlapping regions/tablets.
+Read schema: `(subject STRING, predicate STRING, object STRING, datatype STRING, language STRING, graph STRING, visibility STRING)`. Pushing `WHERE predicate = '...'` automatically switches from `spo` to `po` and prunes non-overlapping regions/tablets. Pass `.option("writeMode", "delete")` with `.option("auths", ...)` to delete matching quads. See [`examples/python/pyspark_graph_analytics.py`](../examples/python/pyspark_graph_analytics.py) for a complete runnable job.
 
 ---
 

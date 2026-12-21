@@ -14,26 +14,25 @@
 
 class Tripatha < Formula
   desc "High-performance RDF 1.1/1.2 & SPARQL 1.1/1.2 triple store (native standalone executable)"
-  homepage "https://dgreco.github.io/tripatha/"
-  version "1.1.16"
+  homepage "https://tripatha.org/"
+  version "1.1.17"
   license "Apache-2.0"
 
   on_macos do
     on_arm do
-      url "https://github.com/dgreco/tripatha/releases/download/v#{version}/tripatha-#{version}-macos-arm64.tar.gz"
-      # Replace with the release SHA-256 from GitHub Releases checksums.txt when tapping
-      sha256 :no_check
+      url "https://github.com/dgreco/tripatha/releases/download/v#{version}/tripatha-v#{version}-macos-arm64.tar.gz"
+      sha256 "3ed988c6ea300e6c5226adc2b10bd4e3172beb20ee448e32315e2ff152a72ca4"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/dgreco/tripatha/releases/download/v#{version}/tripatha-#{version}-linux-arm64.tar.gz"
-      sha256 :no_check
+      url "https://github.com/dgreco/tripatha/releases/download/v#{version}/tripatha-v#{version}-linux-arm64.tar.gz"
+      sha256 "5026376e88a3f2bf477b8d87013e6491016322829696ef47ed325bf4f0a7fd23"
     end
     on_intel do
-      url "https://github.com/dgreco/tripatha/releases/download/v#{version}/tripatha-#{version}-linux-x86_64.tar.gz"
-      sha256 :no_check
+      url "https://github.com/dgreco/tripatha/releases/download/v#{version}/tripatha-v#{version}-linux-x64.tar.gz"
+      sha256 "bb2281621cafaa2e617aa3d06df82b0ee4147ff831fb21439d1b441a1b87524a"
     end
   end
 

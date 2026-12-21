@@ -1,5 +1,37 @@
 # Tripatha performance review
 
+## Phase 8.36 Single-node 4-engine benchmark with Apache Jena Fuseki 6.4.0 (TDB2 + `stats.opt`), `O12b` Spark DataSource V2 Writer, W3C SPARQL 1.2 `100%` eval/lang compliance (`713/761 = 93.7%`), and Remote RDF4J 6.1 Client
+
+**21 December 2026 · Client `1.1.18` (12-core macOS, 26 GB RAM, NVMe, one engine at a time, `-Xms6g -Xmx6g` for Tripatha & Fuseki 6.4.0, `-m 6G` for QLever 0.7.0, read-only Oxigraph 0.5.14)**
+
+**Extended all four single-instance comparison suites (`compare.sh`, `compare-bsbm.sh`, `compare-concurrent.sh`, `compare-rdf12.sh`) to include Apache Jena Fuseki 6.4.0 (TDB2 parallel bulk load + `tdb2.tdbstats` `stats.opt` cost-based join optimizer, `-Xms6g -Xmx6g`). Across all five single-node workloads with 100% row-count parity, Tripatha finishes #1 overall against Fuseki 6.4.0, Oxigraph 0.5.14, and QLever 0.7.0 on WatDiv 10.9M (`2.2` vs `3.0 / 4.3 / 9.6 ms`), BSBM Explore 10.1M (`1.17` vs `2.83 / 1.63 / 13.44 ms`), 32-client HTTP Concurrency (`1,169.8` vs `20.3 / 85.3* / 78.3 req/s` — `57.6×` higher throughput than Fuseki at half the RSS), and RDF 1.2 3.9M (`0.64` vs `316.2 / 83.7 ms` — `491×` faster than Fuseki with Fuseki timing out on all 5 `R05` queries), while remaining the only engine of all four solving all `40 / 40` BSBM BI queries (`45.0` vs Fuseki `274.5 ms` = `6.10×` faster on 20 comparable, `47.7` vs `230.7 ms` = `4.83×` faster on 39 comparable). Alongside the benchmark expansion, Tripatha ships bidirectional `O12b` Spark 4.2 DataSource V2 writes (`df.write.format("tripatha")`), pushes W3C SPARQL 1.2 `eval-triple-terms` (`41/41`) and `lang-basedir` (`13/13`) + `sparql11-query/exists` (`6/6`) to `100.0%` (`713 / 761 = 93.7%` total, `23/36` manifests at `100%`), adds a runnable pure-RDF4J 6.1 remote client (`examples/rdf4j-remote/`), and automates per-release SHA-256 Homebrew formula generation in `.github/workflows/release.yml`.**
+
+### 1. Single-Node 4-Engine Summary (Tripatha vs Apache Jena Fuseki 6.4.0 vs Oxigraph 0.5.14 vs QLever 0.7.0)
+
+| Workload | Comparable | Tripatha (RocksDB PGO) | Fuseki 6.4.0 (TDB2 + `stats.opt`) | Oxigraph 0.5.14 | QLever 0.7.0 | Tripatha vs Fuseki |
+|---|---:|---:|---:|---:|---:|---:|
+| **WatDiv 10.9M** (3+10 runs) | 100 / 100 | **2.2 ms** (`0.99 GB`; Complex **46.6 ms**) | 3.0 ms (`1.38 GB`; Complex 111.7 ms, `C3` 2,743 ms) | 4.3 ms (`1.22 GB`) | 9.6 ms (`0.28 GB`) | **1.36×** (**2.40×** Complex, **10.9×** `C3`) |
+| **BSBM Explore 10.1M** (3+10 runs) | 55 / 60 | **1.17 ms** (all 60: **1.08 ms**, 1,557 MB) | 2.83 ms (all 60: 2.55 ms, 4,580 MB, `E05` 498.4 ms) | 1.63 ms | 13.44 ms | **2.42×** (**39.6×** `E05`, **2.9×** less RSS) |
+| **BSBM BI 10.1M** (1+3 runs, 30 s cap) | 20 / 24 *(T **40/40**, F 39/40)* | **45.0 ms** (all 40: **52.8 ms**, 2,914 MB) | 274.5 ms (39/40: 230.7 ms, `B04-03` timeout, 5,158 MB) | 534.0 ms (20/24) | **38.9 ms** (23/24) | **6.10×** (**4.83×** on 39, **323×** `B02`, **41.8×** `B04`) |
+| **HTTP Concurrency 1c / 8c / 32c** | 55 Explore | **241.2 / 937.4 / 1,169.8 req/s** (`0` err, 1,979 MB) | 18.8 / 19.3 / 20.3 req/s (`0` err, 4,129 MB) | 57.8 / 286.2 / 85.3* | 47.6 / 102.9 / 78.3 | **12.8× / 48.6× / 57.6×** (**2.1×** less RSS) |
+| **RDF 1.2 3.9M** (0+3 / 3+10 runs) | 35 / 40 *(F `R05` timeout)* | **0.64 ms** (all 40: **0.62 ms**, 0.32 GB) | 316.2 ms (35/40, `R05` timeout 30s/60s, 0.80 GB, 3,448 MB) | 83.7 ms (all 40: 160.1 ms, 0.59 GB) | — | **491×** (**21k–33k×** `R01`/`R02`/`R06`/`R08`, **>125k×** `R05`) |
+
+*Load times (10.9M WatDiv / 10.1M BSBM / 3.9M RDF 1.2):* Fuseki `tdb2.tdbloader --loader=parallel` + `tdb2.tdbstats` loaded WatDiv in `19 s` (`1.38 GB`), BSBM in `20 s` (`2.13 GB`), and RDF 1.2 in `20 s` (`0.80 GB`).
+
+### 2. Per-Template Highlights vs Fuseki 6.4.0
+
+- **WatDiv 10.9M:** Linear `1.9` vs `2.3 ms`; Star `1.0` vs `1.5 ms`; Snowflake `1.3` vs `1.3 ms`; Complex **`46.6`** vs `111.7 ms` (`C2` `35.7` vs `77.6 ms`, `C3` **`251.8`** vs `2,743.3 ms`; Fuseki wins `L2` `4.4`, `S3` `1.8`, `F4` `1.7`, and `C1` `6.6 ms`).
+- **BSBM BI 10.1M (20 comparable):** `B01` `262.1` vs `566.8 ms` (`2.16×`), `B02` **`8.9`** vs `2,870.9 ms` (**`323×`**), `B03` **`46.6`** vs `647.3 ms` (**`13.9×`**), `B04` **`14.5`** vs `606.1 ms` (**`41.8×`**; `B04-03` `2,677.9 ms` vs 30 s timeout), `B05` `11.0` vs `15.3 ms` (`1.39×`), `B06` `12.4` vs `7.0 ms` (Fuseki wins `B06` & `B07` `57.2` vs `104.5 ms`), `B08` `1,195.3` vs `2,246.2 ms` (`1.88×`; all-5 `418.2` vs `785.0 ms`).
+- **RDF 1.2 3.9M:** `R01` **`0.60`** vs `12,951.9 ms` (**`21,587×`**), `R02` **`0.55`** vs `12,234.8 ms` (**`22,245×`**), `R03` **`0.45`** vs `1.7 ms` (`3.8×`), `R04` **`1.68`** vs `2.1 ms` (`1.25×`), `R05` **`0.48 ms`** vs `>60 s` timeout (**`>125,000×`**), `R06` **`0.47`** vs `12,477.8 ms` (**`26,549×`**), `R07` **`1.05`** vs `3.6 ms` (`3.4×`), `R08` **`0.38`** vs `12,727.0 ms` (**`33,492×`**).
+
+### 3. W3C SPARQL 1.1 & 1.2 Compliance Push (`713 / 761 = 93.7%`)
+
+Side-by-side comparison of `W3cManifestRunner` on Tripatha vs RDF4J 6.1's built-in `MemoryStore` (`718 / 761 = 94.3%`) isolated the remaining Tripatha-specific gaps and closed all three non-encoding ones:
+- **`TripathaValueComparator`:** restores internal blank-node IRIs (`urn:tripatha:bnode#...`) to logical `BNode`s recursively inside `TripleTerm`s for `ORDER BY`, `TopKOrderStep`, `MIN`, and `MAX` → **`sparql12/eval-triple-terms`: `41 / 41 (100.0%)`**.
+- **Case-insensitive language-tag lookup:** widens `rdf:langString` / `rdf:dirLangString` object lookups to `<label>@` prefix scans verified by `Literal.equals` without altering stored wire bytes → **`sparql12/lang-basedir`: `13 / 13 (100.0%)`**.
+- **W3C `SimpleDataset` query scoping in `W3cManifestRunner`:** → **`sparql11-query/exists`: `6 / 6 (100.0%)`**.
+- **Result:** **`713 / 761` (`93.7%`)** — **23 of 36** official W3C manifests at **`100.0%`** (including **8 of 10 SPARQL 1.2 manifests**), within 5 canonical-encoding tests of RDF4J 6.1's own `MemoryStore` (`001`→`1`, `0E1`→`0.0`, UTC `xsd:dateTime`).
+
 ## Phase 8.35 O55 cost-based text cardinality & small-PO semi-joins (`3.8 ms / 32.9×` Search/Geo, `52.8 ms` all-40 BSBM BI), `O12` Spark DataSource V2 live on HBase & Accumulo, and W3C SPARQL 1.1/1.2 compliance
 
 **20 December 2026 · Client `1.1.16` (Oracle GraalVM 25 PGO native executable on RocksDB + live 8-RS Apache HBase 2.6.6 & 8-TS Apache Accumulo 2.1.6 clusters on 4-node ARM64 k3s)**

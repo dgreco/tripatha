@@ -17,7 +17,7 @@
 # Compares Tripatha's endpoint on RocksDB with QLever and Oxigraph on a standard benchmark, WatDiv
 # (ARCH.md 20.1). See tripatha.loader/README.md for the installation on macOS and Linux.
 #
-#   tripatha.loader/compare.sh [--check] [--build] [--scale 100] [--per-template 5] [--engines tripatha,qlever,oxigraph]
+#   tripatha.loader/compare.sh [--check] [--build] [--scale 100] [--per-template 5] [--engines tripatha,qlever,oxigraph,fuseki]
 #                              [--only a,b] [--warmup 3] [--runs 10] [--timeout 120] [--out DIR]
 #
 # --check only checks that everything it needs is installed, and says how to install what isn't;
@@ -70,12 +70,13 @@ WATDIV_TEMPLATES="L1 L2 L3 L4 L5 S1 S2 S3 S4 S5 S6 S7 F1 F2 F3 F4 F5 C1 C2 C3"
 PORT_TRIPATHA=7101
 PORT_QLEVER=7102
 PORT_OXIGRAPH=7103
+PORT_FUSEKI=7104
 
 build=false
 check_only=false
 scale=100
 per_template=5
-engines=tripatha,qlever,oxigraph
+engines=tripatha,qlever,oxigraph,fuseki
 only=""
 warmup=3
 runs=10
@@ -117,14 +118,10 @@ has() {
 }
 for e in $(printf '%s' "$engines" | tr ',' ' '); do
   case "$e" in
-    tripatha|qlever|oxigraph) ;;
-    *) echo "unknown engine $e: tripatha, qlever or oxigraph" >&2; exit 2 ;;
+    tripatha|qlever|oxigraph|fuseki) ;;
+    *) echo "unknown engine $e: tripatha, qlever, oxigraph or fuseki" >&2; exit 2 ;;
   esac
 done
-if ! has tripatha; then
-  echo "--engines must include tripatha: the others are compared with it" >&2
-  exit 2
-fi
 
 work="$(absolute "${COMPARE_DIR:-$HERE/target/compare}")"
 cache="$HOME/.m2/repository/.cache/tripatha-compare"
@@ -191,6 +188,26 @@ qlever_tool() { # NAME: its path, or nothing (and a failure) if it isn't install
   fi
 }
 
+fuseki_jar() { # path to fuseki-server.jar, or non-zero if Apache Jena Fuseki isn't installed
+  if [ -n "${FUSEKI_JAR:-}" ] && [ -f "$FUSEKI_JAR" ]; then
+    printf '%s' "$FUSEKI_JAR"; return 0
+  fi
+  if [ -n "${FUSEKI_HOME:-}" ] && [ -f "$FUSEKI_HOME/fuseki-server.jar" ]; then
+    printf '%s' "$FUSEKI_HOME/fuseki-server.jar"; return 0
+  fi
+  local p
+  for p in /opt/homebrew/opt/fuseki/libexec/fuseki-server.jar /usr/local/opt/fuseki/libexec/fuseki-server.jar; do
+    if [ -f "$p" ]; then printf '%s' "$p"; return 0; fi
+  done
+  if command -v fuseki-server >/dev/null 2>&1; then
+    local bin dir
+    bin="$(command -v fuseki-server)"
+    dir="$(cd "$(dirname "$bin")" && pwd)"
+    if [ -f "$dir/fuseki-server.jar" ]; then printf '%s' "$dir/fuseki-server.jar"; return 0; fi
+  fi
+  return 1
+}
+
 boost_prefix() { # BOOST_HOME, else Homebrew's on macOS, else nothing (the system's paths)
   if [ -n "${BOOST_HOME:-}" ]; then
     printf '%s' "$BOOST_HOME"
@@ -202,6 +219,15 @@ boost_prefix() { # BOOST_HOME, else Homebrew's on macOS, else nothing (the syste
 # WatDiv publishes no license, so it is never part of this repository: it is downloaded from its
 # publisher and built here. It reads the dictionary /usr/share/dict/words.
 watdiv_binary() {
+  if has fuseki; then
+    if ! fuseki_jar >/dev/null 2>&1; then
+      if $mac; then
+        missing+=("Apache Jena Fuseki: brew install fuseki (or set FUSEKI_JAR, or omit fuseki from --engines)")
+      else
+        missing+=("Apache Jena Fuseki: download apache-jena-fuseki and set FUSEKI_JAR=.../fuseki-server.jar (or omit fuseki from --engines)")
+      fi
+    fi
+  fi
   local tree="$cache/watdiv-v06"
   local bin="$tree/watdiv/bin/Release/watdiv"
   if [ -x "$bin" ]; then
@@ -293,7 +319,16 @@ preflight() {
     fi
   fi
   if has qlever; then
-    local t
+    if has fuseki; then
+    if ! fuseki_jar >/dev/null 2>&1; then
+      if $mac; then
+        missing+=("Apache Jena Fuseki: brew install fuseki (or set FUSEKI_JAR, or omit fuseki from --engines)")
+      else
+        missing+=("Apache Jena Fuseki: download apache-jena-fuseki and set FUSEKI_JAR=.../fuseki-server.jar (or omit fuseki from --engines)")
+      fi
+    fi
+  fi
+  local t
     for t in qlever-index qlever-server; do
       if ! qlever_tool "$t" >/dev/null 2>&1; then
         if $mac; then
@@ -303,6 +338,15 @@ preflight() {
         fi
       fi
     done
+  fi
+  if has fuseki; then
+    if ! fuseki_jar >/dev/null 2>&1; then
+      if $mac; then
+        missing+=("Apache Jena Fuseki: brew install fuseki (or set FUSEKI_JAR, or omit fuseki from --engines)")
+      else
+        missing+=("Apache Jena Fuseki: download apache-jena-fuseki and set FUSEKI_JAR=.../fuseki-server.jar (or omit fuseki from --engines)")
+      fi
+    fi
   fi
   local t
   for t in curl gzip awk; do
@@ -333,6 +377,9 @@ if has qlever; then
 fi
 if has oxigraph; then
   oxigraph="$(oxigraph_binary)"
+fi
+if has fuseki; then
+  fjar="$(fuseki_jar)"
 fi
 
 # ---- the programs of this repository ----
@@ -395,14 +442,16 @@ fi
 
 store="$dir/tripatha"
 prefix=watdiv_
-echo "Loading Tripatha's store..." >&2
-start=$(date +%s)
-"$java_bin" --sun-misc-unsafe-memory-access=allow --enable-native-access=ALL-UNNAMED "-Xmx${TRIPATHA_HEAP:-6g}" \
-  -Dorg.slf4j.simpleLogger.defaultLogLevel=warn -cp "$bench_cp" org.tripatha.loader.bench.RdfFileLoad \
-  --rocksdb-path "$store" --file "$data" --id "$(cat "$dir/data.sha256")" --table-prefix "$prefix" > "$dir/tripatha-load.log" 2>&1 ||
-  { echo "Tripatha's load failed: see $dir/tripatha-load.log" >&2; exit 1; }
-if grep -q "Loaded and compacted" "$dir/tripatha-load.log"; then
-  echo $(( $(date +%s) - start )) > "$dir/tripatha-load-seconds"
+if has tripatha; then
+  echo "Loading Tripatha's store..." >&2
+  start=$(date +%s)
+  "$java_bin" --sun-misc-unsafe-memory-access=allow --enable-native-access=ALL-UNNAMED "-Xmx${TRIPATHA_HEAP:-6g}" \
+    -Dorg.slf4j.simpleLogger.defaultLogLevel=warn -cp "$bench_cp" org.tripatha.loader.bench.RdfFileLoad \
+    --rocksdb-path "$store" --file "$data" --id "$(cat "$dir/data.sha256")" --table-prefix "$prefix" > "$dir/tripatha-load.log" 2>&1 ||
+    { echo "Tripatha's load failed: see $dir/tripatha-load.log" >&2; exit 1; }
+  if grep -q "Loaded and compacted" "$dir/tripatha-load.log"; then
+    echo $(( $(date +%s) - start )) > "$dir/tripatha-load-seconds"
+  fi
 fi
 
 qdir="$dir/qlever"
@@ -431,6 +480,22 @@ if has oxigraph && [ ! -f "$odir/ready" ]; then
   touch "$odir/ready"
 fi
 
+fdir="$dir/fuseki"
+if has fuseki && [ ! -f "$fdir/ready" ]; then
+  echo "Loading Apache Jena Fuseki (TDB2 parallel + stats.opt)..." >&2
+  rm -rf "$fdir"
+  mkdir -p "$fdir"
+  start=$(date +%s)
+  "$java_bin" -Xms4g -Xmx4g -cp "$fjar" tdb2.tdbloader --loader=parallel --loc="$fdir/store" "$data" > "$fdir/load.log" 2>&1 ||
+    { echo "Fuseki TDB2 load failed: see $fdir/load.log" >&2; exit 1; }
+  if [ -d "$fdir/store/Data-0001" ]; then
+    "$java_bin" -Xms2g -Xmx2g -cp "$fjar" tdb2.tdbstats --loc="$fdir/store" > "$fdir/store/Data-0001/stats.opt.tmp" 2>> "$fdir/load.log" &&
+      mv "$fdir/store/Data-0001/stats.opt.tmp" "$fdir/store/Data-0001/stats.opt"
+  fi
+  echo $(( $(date +%s) - start )) > "$fdir/load-seconds"
+  touch "$fdir/ready"
+fi
+
 # ---- the engines, one at a time ----
 
 clone="$work/tripatha-store"
@@ -444,7 +509,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-for port in $PORT_TRIPATHA $PORT_QLEVER $PORT_OXIGRAPH; do
+for port in $PORT_TRIPATHA $PORT_QLEVER $PORT_OXIGRAPH $PORT_FUSEKI; do
   if curl -s -o /dev/null "http://127.0.0.1:$port/"; then
     echo "port $port is already in use" >&2
     exit 1
@@ -495,36 +560,38 @@ systems, ISWC 2014), scale factor $scale: $(cat "$dir/statements") statements ge
 $per_template queries from each of its 20 basic templates.")
 reports=()
 
-# Tripatha. A clone shares the store's blocks until something writes (APFS, or a reflink elsewhere).
-rm -rf "$clone"
-if [ "$(uname -s)" = Darwin ]; then
-  cp -cR "$store" "$clone"
-else
-  cp -R --reflink=auto "$store" "$clone"
-fi
-heap="${TRIPATHA_HEAP:-6g}"
-min_heap="${TRIPATHA_MIN_HEAP-$heap}"
-textra=()
-read -r -a textra <<< "${TRIPATHA_ARGS:-}"
-"$native" "-Xmx$heap" ${min_heap:+"-Xms$min_heap"} --server.address=127.0.0.1 --server.port=$PORT_TRIPATHA --logging.level.root=warn \
-  --tripatha.backend=rocksdb "--tripatha.rocksdb.path=$clone" "--tripatha.table-prefix=$prefix" --tripatha.entity-index=true \
-  "--tripatha.sparql.query-timeout=${timeout}s" ${textra[@]+"${textra[@]}"} > "$work/logs/tripatha.log" 2>&1 &
-pid=$!
-measure tripatha "http://127.0.0.1:$PORT_TRIPATHA/sparql"
-rm -rf "$clone"
-reports+=(--result "$results/tripatha.tsv")
-# build-optimized.sh describes its build, with the executable's SHA-256: another build since then isn't that one.
-marker="$ROOT/tripatha.standalone/target/tripatha.build"
-if $own_native && [ -f "$marker" ] && [ "$(cut -d' ' -f1 "$marker")" = "$(sha256_of "$native")" ]; then
-  built="the native executable of tripatha.standalone, $(cut -d' ' -f2- "$marker")"
-elif $own_native; then
-  built="the native executable of tripatha.standalone (mvn -Pnative), $(if [ -n "$native_image" ]; then "$native_image" --version 2>/dev/null | sed -n 2p; else echo "native-image"; fi)"
-else
-  built="$native (TRIPATHA_NATIVE)"
-fi
-info+=(--info "Tripatha $(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo "(no git)"): $built, \
+if has tripatha; then
+  # Tripatha. A clone shares the store's blocks until something writes (APFS, or a reflink elsewhere).
+  rm -rf "$clone"
+  if [ "$(uname -s)" = Darwin ]; then
+    cp -cR "$store" "$clone"
+  else
+    cp -R --reflink=auto "$store" "$clone"
+  fi
+  heap="${TRIPATHA_HEAP:-6g}"
+  min_heap="${TRIPATHA_MIN_HEAP-$heap}"
+  textra=()
+  read -r -a textra <<< "${TRIPATHA_ARGS:-}"
+  "$native" "-Xmx$heap" ${min_heap:+"-Xms$min_heap"} --server.address=127.0.0.1 --server.port=$PORT_TRIPATHA --logging.level.root=warn \
+    --tripatha.backend=rocksdb "--tripatha.rocksdb.path=$clone" "--tripatha.table-prefix=$prefix" --tripatha.entity-index=true \
+    "--tripatha.sparql.query-timeout=${timeout}s" ${textra[@]+"${textra[@]}"} > "$work/logs/tripatha.log" 2>&1 &
+  pid=$!
+  measure tripatha "http://127.0.0.1:$PORT_TRIPATHA/sparql"
+  rm -rf "$clone"
+  reports+=(--result "$results/tripatha.tsv")
+  # build-optimized.sh describes its build, with the executable's SHA-256: another build since then isn't that one.
+  marker="$ROOT/tripatha.standalone/target/tripatha.build"
+  if $own_native && [ -f "$marker" ] && [ "$(cut -d' ' -f1 "$marker")" = "$(sha256_of "$native")" ]; then
+    built="the native executable of tripatha.standalone, $(cut -d' ' -f2- "$marker")"
+  elif $own_native; then
+    built="the native executable of tripatha.standalone (mvn -Pnative), $(if [ -n "$native_image" ]; then "$native_image" --version 2>/dev/null | sed -n 2p; else echo "native-image"; fi)"
+  else
+    built="$native (TRIPATHA_NATIVE)"
+  fi
+  info+=(--info "Tripatha $(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo "(no git)"): $built, \
 -Xmx$heap${min_heap:+ -Xms$min_heap}${TRIPATHA_ARGS:+ $TRIPATHA_ARGS}, over a clone of its store with the entity index, loaded in $(cat "$dir/tripatha-load-seconds" 2>/dev/null || echo "?") s \
 ($(gigabytes "$store") on disk, counters and index included).")
+fi
 
 if has qlever; then
   qmemory="${QLEVER_MEMORY:-6G}"
@@ -547,6 +614,18 @@ if has oxigraph; then
   reports+=(--result "$results/oxigraph.tsv")
   info+=(--info "Oxigraph $OXIGRAPH_VERSION: serve-read-only --union-default-graph; loaded and optimized in \
 $(cat "$odir/load-seconds") s ($(gigabytes "$odir/store") on disk).")
+fi
+
+if has fuseki; then
+  fheap="${FUSEKI_HEAP:-6g}"
+  fver="$("$java_bin" -jar "$fjar" --version 2>&1 | head -1 | awk '{ print $NF }')"
+  FUSEKI_BASE="$fdir/run" "$java_bin" "-Xmx$fheap" "-Xms$fheap" -jar "$fjar" --tdb2 --loc="$fdir/store" \
+    --port "$PORT_FUSEKI" --localhost --timeout="$((timeout * 1000))" /ds > "$work/logs/fuseki.log" 2>&1 &
+  pid=$!
+  measure fuseki "http://127.0.0.1:$PORT_FUSEKI/ds/query"
+  reports+=(--result "$results/fuseki.tsv")
+  info+=(--info "Apache Jena Fuseki $fver (TDB2 + stats.opt): -Xmx$fheap -Xms$fheap; loaded in \
+$(cat "$fdir/load-seconds") s ($(gigabytes "$fdir/store") on disk).")
 fi
 
 cd "$HERE"

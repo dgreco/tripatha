@@ -4,7 +4,9 @@ Runnable examples for embedding Tripatha, querying it from Python/TypeScript/cur
 
 | Example | Path | Description |
 |---|---|---|
+| **Remote Java 25 + RDF4J Client** | [`rdf4j-remote/`](rdf4j-remote/) | Pure RDF4J 6.1 `SPARQLRepository` remote HTTP client against standalone Tripatha (SPARQL 1.2 updates/queries, RDF 1.2 provenance, `text:matches`, `geof:distance`, `stats:approxInstances`, Bearer auth). |
 | **Embedded Java 25 + RocksDB** | [`embedded-rocksdb/`](embedded-rocksdb/) | Zero-server embedded RDF 1.2 triple store via `RocksStore` + `RyaSailFactory`. |
+| **PySpark Graph Analytics (O12)** | [`python/pyspark_graph_analytics.py`](python/pyspark_graph_analytics.py) | Bidirectional Spark 4.2 DataSource V2 (`format("tripatha")`) reading visible quads, computing out-degree analytics, and writing derived quads back with visibility labels. |
 | **Python Quickstart** | [`python/tripatha_quickstart.py`](python/tripatha_quickstart.py) | Zero-dependency Python 3 SPARQL 1.1/1.2 client with bulk ingest, Bearer API-key/JWT auth, and visibility labels. |
 | **GraphRAG RDF 1.2 Provenance** | [`python/graphrag_provenance.py`](python/graphrag_provenance.py) | Stores LLM-extracted facts with RDF 1.2 reifier annotations (`{\| ... \|}`) and runs confidence-filtered provenance retrieval. |
 | **TypeScript Quickstart** | [`typescript/quickstart.ts`](typescript/quickstart.ts) | Node 22+ native `fetch` typed SPARQL 1.2 client with directional language tags (`its:dir`) and cache status headers. |

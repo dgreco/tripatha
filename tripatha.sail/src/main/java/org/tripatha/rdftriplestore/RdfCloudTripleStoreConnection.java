@@ -86,11 +86,13 @@ import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
 import org.eclipse.rdf4j.common.iteration.ConvertingIteration;
 import org.eclipse.rdf4j.common.iteration.FilterIteration;
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Namespace;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.query.Binding;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
@@ -1160,6 +1162,30 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
                 }
             }
             storeLookups++;
+            if (object instanceof Literal lit
+                    && (RDF.LANGSTRING.equals(lit.getDatatype()) || RDF.DIRLANGSTRING.equals(lit.getDatatype()))) {
+                // Language tags are case-insensitive in RDF 1.1/1.2 ("abc"@EN == "abc"@en), while stored
+                // rows preserve original tag case for compatibility. Widen the prefix to "<label>@" and
+                // verify equality via RDF4J's Literal.equals (exact label + case-insensitive tag + dir).
+                final CloseableIteration<Statement> base = subject != null
+                        ? inGraphs(contexts, graph -> pattern(subject, predicate, null, graph))
+                        : inGraphs(contexts, graph -> new RyaStatement(
+                                null,
+                                predicate == null ? null : RdfToRyaConversions.convertIRI(predicate),
+                                RyaAnyTypeRange.startingWith(lit.getLabel() + "@"),
+                                RdfToRyaConversions.convertResource(graph)));
+                return new FilterIteration<>(base) {
+                    @Override
+                    protected boolean accept(final Statement st) {
+                        return lit.equals(st.getObject());
+                    }
+
+                    @Override
+                    protected void handleClose() {
+                        base.close();
+                    }
+                };
+            }
             return inGraphs(contexts, graph -> pattern(subject, predicate, object, graph));
         }
 

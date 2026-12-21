@@ -73,6 +73,8 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.LeftJoinQueryEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.iterator.OrderIterator;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.OrderComparator;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.ProjectionQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.StatementPatternQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.JoinIterator;
@@ -569,6 +571,15 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
     protected QueryEvaluationStep prepare(final TripleRef node, final QueryEvaluationContext context) {
         return tripleSource instanceof StoreTripleSource<?> source ? new TripleRefStep(node, source, context)
                 : super.prepare(node, context);
+    }
+
+    /** Ensures {@code ORDER BY} sorts Tripatha blank-node IRIs as blank nodes before IRIs (SPARQL 1.1/1.2). */
+    @Override
+    protected QueryEvaluationStep prepare(final Order node, final QueryEvaluationContext context)
+            throws QueryEvaluationException {
+        final QueryEvaluationStep arg = precompile(node.getArg(), context);
+        final OrderComparator cmp = new OrderComparator(this, node, new TripathaValueComparator(), context);
+        return bindings -> new OrderIterator(arg.evaluate(bindings), cmp);
     }
 
     /** Bounded top-K heap for {@code ORDER BY ... LIMIT K [OFFSET M]} (ARCH.md 20.3.18, O50a). */
