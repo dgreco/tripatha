@@ -136,6 +136,8 @@ public abstract class RdfCloudTripleStoreConfiguration extends Configuration {
     public static final String CONF_TX_CONSISTENT_READS = "tx.consistentreads";
     /** Maximum retry attempts for a consistent read when an overlapping commit is in progress (default 5). */
     public static final String CONF_TX_CONSISTENT_READ_RETRIES = "tx.consistentreadretries";
+    /** Maximum time in milliseconds a consistent read waits/retries for an active commit (default 5,000). */
+    public static final String CONF_TX_CONSISTENT_READ_WAIT_MS = "tx.consistentreadwaitms";
     /** Maximum rows/statements buffered per consistent read before failing fast (default 100,000; 0 = unlimited). */
     public static final String CONF_TX_CONSISTENT_READ_MAX_ROWS = "tx.consistentreadmaxrows";
     /**
@@ -1125,6 +1127,15 @@ public abstract class RdfCloudTripleStoreConfiguration extends Configuration {
 
     public void setTxConsistentReadRetries(final int retries) {
         setInt(CONF_TX_CONSISTENT_READ_RETRIES, retries);
+    }
+
+    /** Maximum wait budget in milliseconds for consistent reads while an overlapping commit applies (default 5,000). */
+    public long getTxConsistentReadWaitMs() {
+        return Math.max(0L, getLong(CONF_TX_CONSISTENT_READ_WAIT_MS, 5_000L));
+    }
+
+    public void setTxConsistentReadWaitMs(final long waitMs) {
+        setLong(CONF_TX_CONSISTENT_READ_WAIT_MS, waitMs);
     }
 
     /** Maximum buffered rows/statements per consistent read (default 100,000; 0 = unlimited). */

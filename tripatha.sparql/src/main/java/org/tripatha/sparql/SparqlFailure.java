@@ -29,7 +29,9 @@ import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.ErrorResponse;
 import org.tripatha.api.resolver.UnsupportedValueException;
 import org.tripatha.store.tx.TxConflictException;
+import org.tripatha.store.tx.TxConsistentReadLimitException;
 import org.tripatha.store.tx.TxOutcomeUnknownException;
+import org.tripatha.store.tx.TxReadBusyException;
 
 /** One interpretation of a failure for the HTTP response and the end of a trace. */
 record SparqlFailure(HttpStatusCode status, String message, HttpHeaders headers, String traceStatus) {
@@ -38,6 +40,17 @@ record SparqlFailure(HttpStatusCode status, String message, HttpHeaders headers,
     }
 
     static SparqlFailure classify(final Throwable failure) {
+        // Check more-specific transactional causes first even when wrapped in SailConflictException / SailException.
+        final TxReadBusyException busy = findCause(failure, TxReadBusyException.class);
+        if (busy != null) {
+            final HttpHeaders headers = new HttpHeaders();
+            headers.set(HttpHeaders.RETRY_AFTER, Integer.toString(busy.retryAfterSeconds()));
+            return new SparqlFailure(HttpStatus.SERVICE_UNAVAILABLE, busy.getMessage(), headers, "error");
+        }
+        final TxConsistentReadLimitException readLimit = findCause(failure, TxConsistentReadLimitException.class);
+        if (readLimit != null) {
+            return new SparqlFailure(HttpStatus.valueOf(413), readLimit.getMessage(), HttpHeaders.EMPTY, "error");
+        }
         // A wrapper can link back to a previous cause. Still complete the HTTP response and trace.
         final Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
         for (Throwable cause = failure; cause != null && visited.add(cause); cause = cause.getCause()) {
@@ -74,5 +87,15 @@ record SparqlFailure(HttpStatusCode status, String message, HttpHeaders headers,
             }
         }
         return new SparqlFailure(HttpStatus.INTERNAL_SERVER_ERROR, "Request failed");
+    }
+
+    private static <T extends Throwable> T findCause(final Throwable failure, final Class<T> type) {
+        final Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Throwable cause = failure; cause != null && visited.add(cause); cause = cause.getCause()) {
+            if (type.isInstance(cause)) {
+                return type.cast(cause);
+            }
+        }
+        return null;
     }
 }
