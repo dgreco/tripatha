@@ -933,6 +933,102 @@ public class TransactionIT extends RyaSailITBase {
         }
     }
 
+    /**
+     * Regression test for leftover buffered writes on Accumulo, HBase, and RocksDB:
+     * Tx1 ({@code tx.journal=false}) buffers writes in {@code CellWriter} and freezes right BEFORE
+     * {@code writer.flush()}. Its lease expires, a second server/DAO replaces {@code G1} with
+     * {@code "from-tx2"}, Tx1 resumes and fails with {@code TxOutcomeUnknownException}, and a
+     * follow-up commit Tx3 flushes on the SAME DAO/{@code CellWriter}. Tx1's abandoned buffered
+     * writes MUST have been discarded and MUST NOT appear in {@code G1} after Tx3 flushes.
+     */
+    @Test
+    public void abandonedBufferedWritesAreDiscardedAndNeverFlushedByNextCommit() throws Exception {
+        final StoreRdfConfiguration conf1 = txConf("graph");
+        conf1.setTxJournal(false);
+        conf1.setTxLockLeaseMs(1_000L);
+        conf1.setTxRecoveryIntervalMs(0L);
+        final StoreRdfConfiguration conf2 = new StoreRdfConfiguration(conf1);
+
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail1 = RyaSailFactory.createSail(getStore(), conf1);
+        final SailRepository repo1 = new SailRepository(sail1);
+        repo1.init();
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail2 = RyaSailFactory.createSail(getStore(), conf2);
+        final SailRepository repo2 = new SailRepository(sail2);
+        repo2.init();
+        try {
+            final RyaStoreDAO dao1 = (RyaStoreDAO) sail1.getRyaDAO();
+            try (SailRepositoryConnection seed = repo1.getConnection()) {
+                seed.begin();
+                seed.add(ALICE, STATE, VF.createLiteral("seed"), G1);
+                seed.commit();
+            }
+
+            final java.util.concurrent.CountDownLatch bufferedBeforeFlush = new java.util.concurrent.CountDownLatch(1);
+            final java.util.concurrent.CountDownLatch resumeTx1 = new java.util.concurrent.CountDownLatch(1);
+            final java.util.concurrent.atomic.AtomicReference<Throwable> tx1Error =
+                    new java.util.concurrent.atomic.AtomicReference<>();
+
+            dao1.setBeforeTxFlushHookForTest(() -> {
+                dao1.setBeforeTxFlushHookForTest(null);
+                // Writes are NOW buffered in CellWriter (RocksDB/Accumulo/HBase) and NOT yet flushed.
+                org.tripatha.store.tx.TxLeaseFence.current().stopRenewal();
+                bufferedBeforeFlush.countDown();
+                try {
+                    assertTrue(resumeTx1.await(10, java.util.concurrent.TimeUnit.SECONDS));
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException(e);
+                }
+            });
+
+            final Thread tx1Thread = new Thread(() -> {
+                try (SailRepositoryConnection tx1 = repo1.getConnection()) {
+                    tx1.begin();
+                    tx1.add(ALICE, STATE, VF.createLiteral("abandoned-buffered"), G1);
+                    tx1.commit();
+                } catch (final Throwable t) {
+                    tx1Error.set(t);
+                }
+            });
+            tx1Thread.start();
+            assertTrue(bufferedBeforeFlush.await(10, java.util.concurrent.TimeUnit.SECONDS));
+
+            // Wait for Tx1's 1s lease to expire while Tx1 is frozen with buffered writes.
+            Thread.sleep(1_250L);
+
+            // Second DAO/node replaces G1 with "from-tx2" and commits cleanly.
+            try (SailRepositoryConnection tx2 = repo2.getConnection()) {
+                tx2.begin();
+                tx2.clear(G1);
+                tx2.add(ALICE, STATE, VF.createLiteral("from-tx2"), G1);
+                tx2.commit();
+            }
+
+            // Unfreeze Tx1: it MUST abort before flushing and discard its buffered writes.
+            resumeTx1.countDown();
+            tx1Thread.join(10_000L);
+            assertTrue(hasCause(tx1Error.get(), org.tripatha.store.tx.TxOutcomeUnknownException.class),
+                    () -> "Expected TxOutcomeUnknownException, got: " + tx1Error.get());
+
+            // Now commit Tx3 on the EXACT SAME repo1/dao1/CellWriter to force a flush on that writer!
+            try (SailRepositoryConnection tx3 = repo1.getConnection()) {
+                tx3.begin();
+                tx3.add(BOB, STATE, VF.createLiteral("from-tx3"), G2);
+                tx3.commit();
+            }
+
+            // G1 MUST contain ONLY "from-tx2" — "abandoned-buffered" MUST NOT have leaked from the buffer!
+            try (SailRepositoryConnection verify = repo2.getConnection()) {
+                assertEquals(Set.of("from-tx2", "from-tx3"), selectStates(verify));
+                assertFalse(verify.hasStatement(ALICE, STATE, VF.createLiteral("abandoned-buffered"), false, G1),
+                        "Abandoned buffered write leaked into G1 after next flush!");
+            }
+        } finally {
+            repo2.shutDown();
+            repo1.shutDown();
+        }
+    }
+
     private static Set<String> selectStates(final SailRepositoryConnection conn) {
         final Set<String> values = new HashSet<>();
         try (TupleQueryResult res = conn.prepareTupleQuery("SELECT ?v WHERE { ?s <urn:state> ?v }").evaluate()) {

@@ -132,6 +132,8 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
     private IndexManager indexes;
     private volatile TxCoordinator txCoordinator;
     private java.util.concurrent.ScheduledExecutorService txRecoveryScheduler;
+    /** Optional test-only hook invoked after buffering mutations in {@link #applyTxBatch} and before flush. */
+    private volatile Runnable beforeTxFlushHook;
     /** Whether the store's datatype markers are complete: it was created by code that writes them. */
     private volatile boolean datatypeMarkers;
     /** Whether the store's value histograms match {@link ValueHistograms#DEFINITION} and are complete. */
@@ -775,6 +777,10 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
                 histograms.writeTo(bwEval);
             }
             indexes.flushCounts();
+            final Runnable hook = beforeTxFlushHook;
+            if (hook != null) {
+                hook.run();
+            }
             org.tripatha.store.tx.TxLeaseFence.checkBeforeWrite();
             writer.flush();
         } catch (final org.tripatha.store.tx.TxConflictException e) {
@@ -820,6 +826,11 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
             return List.of();
         }
         return txCoordinator().journal().listPending(onlyExpired, System.currentTimeMillis());
+    }
+
+    /** Test-only hook invoked inside {@link #applyTxBatch} after writes are buffered and before flush. */
+    public void setBeforeTxFlushHookForTest(final Runnable hook) {
+        this.beforeTxFlushHook = hook;
     }
 
     /** Coordinator for Level 2 commit journal and Level 3 optimistic locks on {@code <prefix>txlog}. */
