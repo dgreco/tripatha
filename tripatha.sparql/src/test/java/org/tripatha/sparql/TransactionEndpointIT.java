@@ -162,4 +162,21 @@ class TransactionEndpointIT {
         assertEquals(200, askRes.statusCode(), askRes.body());
         assertTrue(askRes.body().contains("true"), askRes.body());
     }
+
+    @Test
+    void outcomeUnknownAfterJournalCommitIsNeverClassifiedAsRetryableConflict() {
+        final var unknown = new org.tripatha.store.tx.TxOutcomeUnknownException("tx-99",
+                "commit was durably journaled before lease loss");
+        final var wrapped = new org.eclipse.rdf4j.repository.RepositoryException(
+                new org.eclipse.rdf4j.sail.SailException(unknown));
+
+        // Must never trigger automatic conflict retries in SparqlOperations.
+        assertEquals(false, SparqlOperations.isConflict(unknown));
+        assertEquals(false, SparqlOperations.isConflict(wrapped));
+
+        // HTTP classification must be 503 Service Unavailable, NOT 409 Conflict.
+        final SparqlFailure failure = SparqlFailure.classify(wrapped);
+        assertEquals(org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE, failure.status());
+        assertTrue(failure.message().contains("journaled"), failure.message());
+    }
 }

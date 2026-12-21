@@ -795,7 +795,7 @@ On RocksDB, open the directory: `RocksStore.open(Path.of("/var/lib/tripatha"))` 
 
 ## Notes
 
-- Writes are not transactional. Each update is applied immediately, and rollback does not undo it.
+- By default (`tripatha.tx.enabled=false`), writes stream directly to the store for maximum bulk throughput (rollback is a no-op). Enable `tripatha.tx.enabled=true` for connection-buffered `rollback()`, read-your-own-writes, crash-safe `<prefix>txlog` commit journaling with lease renewal and mid-apply fencing, visibility-scoped OCC (`graph`/`subject`), and native RocksDB Snapshot Isolation (see [User Manual §7.5](docs/USER_MANUAL.md#75-transactions-crash-recovery--optimistic-concurrency-tripathatx)).
 - `xsd:dateTime` values are stored as UTC milliseconds, so the original time-zone offset is not kept.
 - Literals with the datatype `urn:tripatha/2012/05#tripleTerm` are refused: Tripatha uses that IRI inside its row keys for triple terms.
 - Literals containing the control characters U+0000 or U+0001 are rejected, because those bytes separate the parts of a row key. Graph IRIs and statement qualifiers containing U+0000 are rejected too: on HBase that byte separates the column names.

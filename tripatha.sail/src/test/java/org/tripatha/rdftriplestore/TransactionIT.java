@@ -852,11 +852,17 @@ public class TransactionIT extends RyaSailITBase {
                 assertEquals(Set.of("from-tx2"), selectStates(midVerify));
             }
 
-            // Now unfreeze Tx1: it MUST abort with TxConflictException and NOT overwrite Tx2!
+            // Now unfreeze Tx1: since Tx1 already wrote COMMITTED to txlog, it MUST fail with
+            // TxOutcomeUnknownException (NEVER TxConflictException, so callers never auto-retry
+            // a non-idempotent update twice) and MUST NOT overwrite Tx2!
             resumeTx1.countDown();
             tx1Thread.join(10_000L);
-            assertTrue(tx1Error.get() instanceof org.tripatha.store.tx.TxConflictException,
-                    () -> "Expected stalled Tx1 to fail with TxConflictException, got: " + tx1Error.get());
+            assertTrue(tx1Error.get() instanceof org.tripatha.store.tx.TxOutcomeUnknownException,
+                    () -> "Expected stalled Tx1 to fail with TxOutcomeUnknownException, got: " + tx1Error.get());
+            assertFalse(hasCause(tx1Error.get(), org.tripatha.store.tx.TxConflictException.class),
+                    "Post-journal lease loss must not carry TxConflictException cause");
+            assertFalse(hasCause(tx1Error.get(), SailConflictException.class),
+                    "Post-journal lease loss must not carry SailConflictException cause");
 
             // Tx2's committed data MUST still be intact, and a follow-up commit must flush no leaked Tx1 writes.
             try (SailRepositoryConnection tx3 = repo.getConnection()) {
