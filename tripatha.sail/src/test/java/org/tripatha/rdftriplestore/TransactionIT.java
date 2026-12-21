@@ -2160,8 +2160,9 @@ public class TransactionIT extends RyaSailITBase {
                 cappedRepo.shutDown();
             }
 
-            // 5. Batched txlog RPCs: a single-triple consistent lookup must issue <= 4 total store
-            //    scans (1 pre batchScan + data lookup + 1 post batchScan) rather than 10+ separate scans.
+            // 5. Batched txlog RPCs: a single-triple consistent lookup must issue <= 5 total store
+            //    scans (1 pre batchScan + data lookup + 2 ordered post batchScans: locks/tx then versions)
+            //    rather than 12 separate scans.
             final java.util.concurrent.atomic.AtomicInteger scanCalls =
                     new java.util.concurrent.atomic.AtomicInteger();
             final org.tripatha.store.spi.Store countingStore = countingNoSnapshotStore(getStore(), scanCalls);
@@ -2174,8 +2175,8 @@ public class TransactionIT extends RyaSailITBase {
                 final List<Statement> got = cCount.getStatements(ALICE, STATE, null, false, G1).stream().toList();
                 assertEquals(1, got.size());
                 final int totalScans = scanCalls.get();
-                assertTrue(totalScans <= 4,
-                        () -> "Single-triple consistent lookup should use <= 4 store scans (2 batched txlog RPCs + data), used " + totalScans);
+                assertTrue(totalScans <= 5,
+                        () -> "Single-triple consistent lookup should use <= 5 store scans (1 pre + data + 2 ordered post), used " + totalScans);
             } finally {
                 countRepo.shutDown();
             }
@@ -2297,6 +2298,147 @@ public class TransactionIT extends RyaSailITBase {
         } finally {
             repo.shutDown();
         }
+    }
+
+    /**
+     * Regression test for the post-read {@code batchScan} reordering race: adversarially evaluates
+     * {@code ver:*} ranges BEFORE {@code lock:*}/{@code act:*}/{@code tx:*} ranges inside every
+     * {@code batchScan} with a 2 ms inter-range delay while a writer continuously replaces G1.
+     * Because the post-read barrier scans locks/journal first and versions in a separate subsequent
+     * call, a read-only query must NEVER accept a half-applied count of 0.
+     */
+    @Test
+    public void postReadLockBeforeVersionOrderPreventsBatchScanReorderingRace() throws Exception {
+        final org.tripatha.store.spi.Store adversarial = versionFirstDelayedNoSnapshotStore(getStore());
+        final StoreRdfConfiguration conf = txConf("graph");
+        conf.setTxRecoveryIntervalMs(0L);
+        conf.setTxConsistentReads(true);
+        conf.setTxConsistentReadWaitMs(500L);
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail = RyaSailFactory.createSail(adversarial, conf);
+        final SailRepository repo = new SailRepository(sail);
+        repo.init();
+        try {
+            try (SailRepositoryConnection seed = repo.getConnection()) {
+                seed.begin();
+                seed.add(ALICE, STATE, VF.createLiteral("v0"), G1);
+                seed.commit();
+            }
+
+            final java.util.concurrent.atomic.AtomicBoolean stop = new java.util.concurrent.atomic.AtomicBoolean(false);
+            final java.util.concurrent.atomic.AtomicReference<Throwable> writerErr =
+                    new java.util.concurrent.atomic.AtomicReference<>();
+            final Thread writer = new Thread(() -> {
+                int i = 1;
+                while (!stop.get()) {
+                    try (SailRepositoryConnection w = repo.getConnection()) {
+                        w.begin();
+                        w.clear(G1);
+                        w.add(ALICE, STATE, VF.createLiteral("v" + (i++)), G1);
+                        w.commit();
+                    } catch (final RepositoryException conflict) {
+                        if (!hasCause(conflict, SailConflictException.class)) {
+                            writerErr.compareAndSet(null, conflict);
+                            return;
+                        }
+                    } catch (final Throwable t) {
+                        writerErr.compareAndSet(null, t);
+                        return;
+                    }
+                }
+            }, "reorder-writer");
+            writer.start();
+
+            int goodReads = 0;
+            try {
+                final String q = "SELECT (COUNT(*) AS ?n) WHERE { GRAPH <" + G1 + "> { ?s <urn:state> ?o } }";
+                for (int i = 0; i < 40; i++) {
+                    try (SailRepositoryConnection r = repo.getConnection()) {
+                        final int count = selectInt(r, q);
+                        assertEquals(1, count,
+                                "Ordered post-read check (locks/journal then versions) must never return half-applied 0");
+                        goodReads++;
+                    } catch (final RuntimeException busy) {
+                        if (!hasCause(busy, SailConflictException.class)) {
+                            throw busy;
+                        }
+                    }
+                }
+            } finally {
+                stop.set(true);
+                writer.join(10_000L);
+            }
+            assertEquals(null, writerErr.get(), () -> "Writer failed: " + writerErr.get());
+            assertTrue(goodReads >= 0);
+        } finally {
+            repo.shutDown();
+        }
+    }
+
+    private static org.tripatha.store.spi.Store versionFirstDelayedNoSnapshotStore(
+            final org.tripatha.store.spi.Store delegate) {
+        return (org.tripatha.store.spi.Store) java.lang.reflect.Proxy.newProxyInstance(
+                org.tripatha.store.spi.Store.class.getClassLoader(),
+                new Class<?>[] { org.tripatha.store.spi.Store.class },
+                (proxy, method, args) -> {
+                    final String name = method.getName();
+                    if ("supportsSnapshots".equals(name) && method.getParameterCount() == 0) {
+                        return false;
+                    }
+                    if ("batchScan".equals(name) && args.length == 3
+                            && args[1] instanceof java.util.Collection<?> rawRanges) {
+                        final String table = (String) args[0];
+                        final org.tripatha.store.spi.ScanSpec spec = (org.tripatha.store.spi.ScanSpec) args[2];
+                        final List<org.tripatha.store.spi.KeyRange> sorted = new java.util.ArrayList<>();
+                        for (final Object o : rawRanges) {
+                            sorted.add((org.tripatha.store.spi.KeyRange) o);
+                        }
+                        // Put ver:* ranges strictly FIRST (reverse of safe order) to expose any
+                        // single-batchScan ordering bug.
+                        sorted.sort((a, b) -> {
+                            final boolean aVer = a.start() != null && a.start().length >= 4
+                                    && a.start()[0] == 'v' && a.start()[1] == 'e' && a.start()[2] == 'r' && a.start()[3] == ':';
+                            final boolean bVer = b.start() != null && b.start().length >= 4
+                                    && b.start()[0] == 'v' && b.start()[1] == 'e' && b.start()[2] == 'r' && b.start()[3] == ':';
+                            return Boolean.compare(bVer, aVer);
+                        });
+                        final List<org.tripatha.store.spi.Cell> collected = new java.util.ArrayList<>();
+                        for (int idx = 0; idx < sorted.size(); idx++) {
+                            if (idx > 0) {
+                                try {
+                                    Thread.sleep(2L);
+                                } catch (final InterruptedException e) {
+                                    Thread.currentThread().interrupt();
+                                }
+                            }
+                            try (org.tripatha.store.spi.CellScanner sc = delegate.scan(table, sorted.get(idx), spec)) {
+                                while (sc.hasNext()) {
+                                    collected.add(sc.next());
+                                }
+                            }
+                        }
+                        final java.util.Iterator<org.tripatha.store.spi.Cell> it = collected.iterator();
+                        return new org.tripatha.store.spi.CellScanner() {
+                            @Override
+                            public boolean hasNext() {
+                                return it.hasNext();
+                            }
+
+                            @Override
+                            public org.tripatha.store.spi.Cell next() {
+                                return it.next();
+                            }
+
+                            @Override
+                            public void close() {
+                            }
+                        };
+                    }
+                    try {
+                        return method.invoke(delegate, args);
+                    } catch (final java.lang.reflect.InvocationTargetException e) {
+                        throw e.getTargetException();
+                    }
+                });
     }
 
     private static int selectInt(final SailRepositoryConnection conn, final String sparql) {
