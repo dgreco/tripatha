@@ -2512,6 +2512,7 @@ Each optimization has a short tag, such as `O26`, by which the code, the commit 
 | 20.6.10 | The DAO's counter sums keyed by bytes | O35 | [9.3](#93-counters-are-summed-before-they-are-written) |
 | 20.6.11 | File compression | O34 | `TableAdmin.setCompression` |
 | 20.6.12 | Single-instance RocksDB parallel SST bulk loader & live parallel WAL ingestion (`RocksBulkFileLoader`, `RocksLiveIngest`, `FastNTriplesParser`) | O56 | [18.5](#185-build-the-bulk-build) |
+| 20.6.13 | Compact RocksDB storage: bottommost/bulk ZSTD + 16 KB trained dictionary on 4 KB blocks, 256 MB LRU block cache, `o`/`po` singleton counter omission, and compact 0-byte values | O57 | [BACKENDS-STUDY.md 10](../BACKENDS-STUDY.md#10-rocksdb-as-a-third-backend) |
 | **20.7** | **10^12 triples: the work goes to the servers** (a summary across the entries) | | |
 | **20.8** | **Not done, and why** *(plus `O12` Spark DataSource V2, implemented in `v1.1.16`)* | O4, O9, O11, O12, O18, O31 | |
 
@@ -3754,6 +3755,21 @@ The loader's `prepare` and `SparkBuild` accept `--file-compression CODEC` throug
 - **Live HTTP `POST` (`application/n-triples`, `1,000,000` WatDiv triples, `tripatha.loader/live-ingest-bench.sh`, same HTTP mechanism across all 3 live-writable engines, full WAL durability):**
   - `1×1M` single POST: **Tripatha (`entity=true`) `5.42 s` (`184,472 triples/s`)** — **2.03× faster** than `v1.2.1` (`10.99 s`), **1.13× faster than Oxigraph (`6.11 s`)**, and **1.26× faster than Fuseki (`6.82 s`)**. With `entity=false` (3 indexes, matching Oxigraph/Fuseki): **`4.21 s` (`237,665 triples/s`)**.
   - `10×100k` batched POSTs: **Tripatha (`entity=true`) `6.01 s` (`166,511 triples/s`)** (vs `11.08 s` baseline, **1.84× faster**), matching Oxigraph (`6.00 s`) and beating Fuseki (`7.95 s`, **1.32× faster**).
+
+#### 20.6.13 Compact RocksDB storage: bottommost ZSTD + trained dictionary, LRU block cache, and `o`/`po` singleton pruning (O57)
+
+**The problem.** Under LZ4 4 KB SSTs, WatDiv SF100 (`10,974,325` statements) occupied `1,011 MB` (`v1.2.1`) / `767 MB` (`v1.2.2`, after omitting subject 1-counters). Meanwhile, `watdiv_eval` still held `3.07M` singleton `o`/`po` counters (`92 MB`) even though `RdfCloudTripleStoreEvaluationStatistics` already treats missing counters as `1`, and LZ4 left repeating IRI prefixes compressed at ~17 B/entry vs ZSTD's ~8–9 B/entry.
+
+**How it works (`O57a`–`O57c`):**
+- **`O57a` (Tiered LZ4/ZSTD + 16 KB dictionary + LRU block cache in `RocksDatabase`):** Keeps fast `LZ4_COMPRESSION` on upper memtable/L0/L1 levels so live writes stay at full speed, and enables `ZSTD_COMPRESSION` with a 16 KB per-SST trained dictionary (`maxDictBytes=16 KB`, `zstdMaxTrainBytes=256 KB`) on bottommost compactions (level 3) and bulk-ingested SSTs (`sstOptions()`, level 1). Retains 4 KB SST blocks (`formatVersion=5`) paired with a shared LRU block cache (`32–256 MB`, scaled to `maxMemory / 16`) — avoiding the 2.5–3.2× point-lookup regression measured in an initial 16 KB block / 32 MB cache trial.
+- **`O57b` (`o` and non-`rdf:type` `po` singleton counter omission in `RocksBulkFileLoader`):** Matches `BulkBuild` by omitting sole-cell `1`-counters for `o` and non-`rdf:type` `po` when loading an empty store, while retaining all `p`, `rdf:type` `po` (required by `GraphSizes.classSizes`), `t` datatype markers, and `h` value histograms.
+- **`O57c` (Compact 0-byte value in `RocksCodec`):** Stores a 0-byte value when `timestamp == 0 && value.length == 0` (100% backwards-compatible with 8-byte timestamped cells).
+
+**Measured (WatDiv SF100, `10,974,325` statements, 12-core Apple Silicon NVMe, 100/100 exact WatDiv query parity):**
+- **Store size:** `1,011 MB` (`v1.2.1`) / `767 MB` (`v1.2.2`) → **`402 MB` (`0.39 GB`, −60% / `2.52×` smaller)** across all 5 tables including the 16-shard entity index (`~300 MB` / `0.29 GB` without entity index — matching QLever's `288 MB` read-only integer-dictionary index, and **3.1× smaller than Oxigraph `1.22 GB`**, **3.5× smaller than Fuseki `1.38 GB`**). `watdiv_eval` shrank `263.5 MB → 4.2 MB` (−98.4%, 63× smaller).
+- **Offline bulk load:** **`13.71 s`** (`800,576 statements/s`), still **1.4× faster than Fuseki (`19 s`)** and **6.3× faster than `v1.2.1` (`86 s`)**.
+- **Live HTTP `POST` (`1M` WatDiv N-Triples, `entity=true`, WAL):** improved further to **`5.10 s`** (`196,208 triples/s`) on `1×1M` and **`5.63 s`** (`177,577 triples/s`) on `10×100k` — beating both Oxigraph (`6.11 s` / `6.00 s`) and Fuseki (`6.82 s` / `7.95 s`) on both single-shot and batched HTTP ingestion.
+- **WatDiv query latency (100/100 exact rows):** 4 KB blocks + 256 MB LRU block cache sped up complex queries on JVM (`Complex` `57.6 → 44.6 ms`, `C3` `286 → 186 ms` −35%, `C2` `48.8 → 35.5 ms` −27%, `L2` `10.5 → 7.0 ms` −33%).
 
 ### 20.7 10^12 triples: the work goes to the servers
 
