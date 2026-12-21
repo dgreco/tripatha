@@ -449,6 +449,43 @@ class W3cSparqlComplianceIT extends RyaSailITBase {
         assertEquals(EX + "langItem", langRows.get(0).getValue("x").stringValue());
     }
 
+    @Test
+    void unicodeStringFunctionsAndLexicalPreservation() {
+        conn.prepareUpdate(QueryLanguage.SPARQL, """
+                PREFIX ex: <http://example.org/w3c/>
+                PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+                INSERT DATA {
+                  ex:u ex:emoji "a\uD83D\uDE00b"@en ;
+                       ex:dt "2011-01-10T14:45:13.815-05:00"^^xsd:dateTime ;
+                       ex:num "+42"^^xsd:integer ;
+                       ex:bool "0"^^xsd:boolean .
+                }
+                """).execute();
+
+        final List<BindingSet> rows = select("""
+                PREFIX ex: <http://example.org/w3c/>
+                PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+                SELECT (STRLEN(?e) AS ?len) (SUBSTR(?e, 2, 1) AS ?mid) (ENCODE_FOR_URI(?e) AS ?enc)
+                       (HOURS(?d) AS ?h) (TZ(?d) AS ?tz)
+                       (STR(?n) AS ?numLex) (xsd:boolean(?b) AS ?bCast) (xsd:double(?b) AS ?dCast)
+                WHERE {
+                  ex:u ex:emoji ?e ; ex:dt ?d ; ex:num ?n ; ex:bool ?b .
+                  FILTER(?n >= 40 && ?n <= 42)
+                }
+                """);
+        assertEquals(1, rows.size());
+        final BindingSet r = rows.get(0);
+        assertEquals("3", r.getValue("len").stringValue());
+        assertEquals("\uD83D\uDE00", r.getValue("mid").stringValue());
+        assertEquals("en", ((Literal) r.getValue("mid")).getLanguage().orElse(""));
+        assertEquals("a%F0%9F%98%80b", r.getValue("enc").stringValue());
+        assertEquals("14", r.getValue("h").stringValue());
+        assertEquals("-05:00", r.getValue("tz").stringValue());
+        assertEquals("+42", r.getValue("numLex").stringValue());
+        assertEquals("false", r.getValue("bCast").stringValue());
+        assertEquals("0.0", r.getValue("dCast").stringValue());
+    }
+
     private List<BindingSet> select(final String sparql) {
         final List<BindingSet> out = new ArrayList<>();
         try (TupleQueryResult res = conn.prepareTupleQuery(QueryLanguage.SPARQL, sparql).evaluate()) {

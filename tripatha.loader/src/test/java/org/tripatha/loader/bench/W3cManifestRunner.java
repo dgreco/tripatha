@@ -404,7 +404,15 @@ public final class W3cManifestRunner {
                 loadUpdateState(conn, m, action);
                 final Path reqFile = uriToPath(reqIri.get());
                 final String sparql = Files.readString(reqFile, StandardCharsets.UTF_8);
-                conn.prepareUpdate(QueryLanguage.SPARQL, sparql, reqFile.toUri().toString()).execute();
+                final org.eclipse.rdf4j.query.Update update = conn.prepareUpdate(
+                        QueryLanguage.SPARQL, sparql, reqFile.toUri().toString());
+                // W3C SPARQL 1.1 Update: default-graph inserts/deletes target ONLY the default graph
+                // (RDF4J.NIL), not named graphs, while leaving namedGraphs open for graphs created mid-update.
+                final org.eclipse.rdf4j.query.impl.SimpleDataset ds = new org.eclipse.rdf4j.query.impl.SimpleDataset();
+                ds.addDefaultRemoveGraph(org.eclipse.rdf4j.model.vocabulary.RDF4J.NIL);
+                ds.setDefaultInsertGraph(org.eclipse.rdf4j.model.vocabulary.RDF4J.NIL);
+                update.setDataset(ds);
+                update.execute();
 
                 // Read expected graphs (preserve named contexts when ut:data is TriG/N-Quads)
                 final Model expectedDefault = new LinkedHashModel();

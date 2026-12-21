@@ -41,6 +41,11 @@ public class DoubleRyaTypeResolver extends RyaTypeResolverImpl {
     }
 
     @Override
+    protected boolean preservesNonCanonicalLexicalForm() {
+        return true;
+    }
+
+    @Override
     protected String serializeData(String data) throws RyaTypeResolverException {
         try {
             double value = XMLDatatypeUtil.parseDouble(data.trim());

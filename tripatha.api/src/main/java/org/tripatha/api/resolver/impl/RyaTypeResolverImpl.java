@@ -44,6 +44,12 @@ import com.google.common.primitives.Bytes;
  */
 public class RyaTypeResolverImpl implements RyaTypeResolver {
     public static final int PLAIN_LITERAL_MARKER = 3;
+    public static final int ESCAPED_PLAIN_LITERAL_MARKER = 15;
+    public static final char LEXICAL_SEP = '\u0002';
+    static final byte ESCAPE_BYTE = 0x02;
+    static final byte ESC_DELIM = 0x02;
+    static final byte ESC_TYPE_DELIM = 0x03;
+    static final byte ESC_SELF = 0x04;
     public static final TypeEncoder<String, String> STRING_TYPE_ENCODER = LexiTypeEncoders
             .stringEncoder();
 
@@ -81,8 +87,20 @@ public class RyaTypeResolverImpl implements RyaTypeResolver {
         return Bytes.concat(bytes[0], bytes[1]);
     }
 
+    protected boolean preservesNonCanonicalLexicalForm() {
+        return false;
+    }
+
     @Override
     public byte[][] serializeType(final RyaType ryaType) throws RyaTypeResolverException {
+        if (preservesNonCanonicalLexicalForm()) {
+            final String raw = ryaType.getData();
+            final String encoded = serializeData(raw);
+            final String canonical = deserializeData(encoded);
+            final String stored = raw.equals(canonical) ? encoded : encoded + LEXICAL_SEP + raw;
+            final byte[] bytes = checkNoReservedBytes(stored.getBytes(StandardCharsets.UTF_8));
+            return new byte[][]{bytes, Bytes.concat(TYPE_DELIM_BYTES, markerBytes)};
+        }
         final StringBuilder dataBuilder = new StringBuilder();
         dataBuilder.append(ryaType.getData());
         final String validatedLanguage = LiteralLanguageUtils.validateLanguage(ryaType.getLanguage(), dataType);
@@ -90,7 +108,12 @@ public class RyaTypeResolverImpl implements RyaTypeResolver {
             dataBuilder.append(LiteralLanguageUtils.LANGUAGE_DELIMITER);
             dataBuilder.append(validatedLanguage);
         }
-        final byte[] bytes = checkNoReservedBytes(serializeData(dataBuilder.toString()).getBytes(StandardCharsets.UTF_8));
+        final byte[] rawBytes = serializeData(dataBuilder.toString()).getBytes(StandardCharsets.UTF_8);
+        if (getClass() == RyaTypeResolverImpl.class && containsReservedBytes(rawBytes)) {
+            return new byte[][]{escapeReservedBytes(rawBytes),
+                    new byte[]{TYPE_DELIM_BYTE, (byte) ESCAPED_PLAIN_LITERAL_MARKER}};
+        }
+        final byte[] bytes = checkNoReservedBytes(rawBytes);
         return new byte[][]{bytes, Bytes.concat(TYPE_DELIM_BYTES, markerBytes)};
     }
 
@@ -113,6 +136,68 @@ public class RyaTypeResolverImpl implements RyaTypeResolver {
         return bytes != null && bytes.length >= 2 && bytes[bytes.length - 1] == getMarkerByte() && bytes[bytes.length - 2] == TYPE_DELIM_BYTE;
     }
 
+    public static boolean containsReservedBytes(final byte[] bytes) {
+        for (final byte b : bytes) {
+            if (b == DELIM_BYTE || b == TYPE_DELIM_BYTE) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Escapes 0x00, 0x01, and 0x02 using 0x02 as escape prefix; output never contains 0x00 or 0x01. */
+    public static byte[] escapeReservedBytes(final byte[] bytes) {
+        int extra = 0;
+        for (final byte b : bytes) {
+            if (b == DELIM_BYTE || b == TYPE_DELIM_BYTE || b == ESCAPE_BYTE) {
+                extra++;
+            }
+        }
+        final byte[] out = new byte[bytes.length + extra];
+        int p = 0;
+        for (final byte b : bytes) {
+            if (b == DELIM_BYTE) {
+                out[p++] = ESCAPE_BYTE;
+                out[p++] = ESC_DELIM;
+            } else if (b == TYPE_DELIM_BYTE) {
+                out[p++] = ESCAPE_BYTE;
+                out[p++] = ESC_TYPE_DELIM;
+            } else if (b == ESCAPE_BYTE) {
+                out[p++] = ESCAPE_BYTE;
+                out[p++] = ESC_SELF;
+            } else {
+                out[p++] = b;
+            }
+        }
+        return out;
+    }
+
+    /** Reverses {@link #escapeReservedBytes(byte[])}. */
+    public static byte[] unescapeReservedBytes(final byte[] bytes, final int offset, final int length)
+            throws RyaTypeResolverException {
+        final byte[] out = new byte[length];
+        int p = 0;
+        final int end = offset + length;
+        for (int i = offset; i < end; i++) {
+            final byte b = bytes[i];
+            if (b == ESCAPE_BYTE) {
+                if (i + 1 >= end) {
+                    throw new RyaTypeResolverException("Truncated escape sequence in escaped literal");
+                }
+                final byte code = bytes[++i];
+                out[p++] = switch (code) {
+                    case ESC_DELIM -> DELIM_BYTE;
+                    case ESC_TYPE_DELIM -> TYPE_DELIM_BYTE;
+                    case ESC_SELF -> ESCAPE_BYTE;
+                    default -> throw new RyaTypeResolverException("Unknown escape code " + code);
+                };
+            } else {
+                out[p++] = b;
+            }
+        }
+        return java.util.Arrays.copyOf(out, p);
+    }
+
     /**
      * Row keys use 0x00 to separate subject, predicate and object, and 0x01 to mark
      * the type. A value containing either byte would make the row unparseable, so it
@@ -123,11 +208,9 @@ public class RyaTypeResolverImpl implements RyaTypeResolver {
      * @throws RyaTypeResolverException if the value contains U+0000 or U+0001.
      */
     public static byte[] checkNoReservedBytes(final byte[] bytes) throws RyaTypeResolverException {
-        for (final byte b : bytes) {
-            if (b == DELIM_BYTE || b == TYPE_DELIM_BYTE) {
-                throw new RyaTypeResolverException(
-                        "Values containing the control characters U+0000 or U+0001 cannot be stored");
-            }
+        if (containsReservedBytes(bytes)) {
+            throw new RyaTypeResolverException(
+                    "Values containing the control characters U+0000 or U+0001 cannot be stored");
         }
         return bytes;
     }
@@ -155,7 +238,12 @@ public class RyaTypeResolverImpl implements RyaTypeResolver {
             }
             data = parsedData;
         }
-        rt.setData(deserializeData(data));
+        if (preservesNonCanonicalLexicalForm()) {
+            final int sep = data.indexOf(LEXICAL_SEP);
+            rt.setData(sep >= 0 ? data.substring(sep + 1) : deserializeData(data));
+        } else {
+            rt.setData(deserializeData(data));
+        }
         return rt;
     }
 

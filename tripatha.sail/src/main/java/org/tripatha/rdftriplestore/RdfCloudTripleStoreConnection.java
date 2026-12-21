@@ -202,7 +202,7 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
         try {
             final RyaIRI[] graphs = new RyaIRI[contexts == null ? 0 : contexts.length];
             for (int i = 0; i < graphs.length; i++) {
-                graphs[i] = RdfToRyaConversions.convertResource(contexts[i]);
+                graphs[i] = RdfToRyaConversions.convertResource(normalizeContext(contexts[i]));
             }
             ryaDAO.dropGraph(conf, graphs);
         } catch (final RyaDAOException e) {
@@ -634,13 +634,21 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
                 RdfToRyaConversions.convertValue(object), RdfToRyaConversions.convertResource(context));
     }
 
+    private static Resource normalizeContext(final Resource context) {
+        return org.eclipse.rdf4j.model.vocabulary.RDF4J.NIL.equals(context)
+                || org.eclipse.rdf4j.model.vocabulary.SESAME.NIL.equals(context) ? null : context;
+    }
+
     /** @return the contexts to write to: the default graph when none are given. */
     private static Resource[] contextsOrDefault(final Resource[] contexts) {
         return contexts == null || contexts.length == 0 ? new Resource[] { null } : distinct(contexts);
     }
 
     private static Resource[] distinct(final Resource[] contexts) {
-        final Set<Resource> unique = new LinkedHashSet<>(Arrays.asList(contexts));
+        final Set<Resource> unique = new LinkedHashSet<>();
+        for (final Resource c : contexts) {
+            unique.add(normalizeContext(c));
+        }
         return unique.toArray(new Resource[0]);
     }
 

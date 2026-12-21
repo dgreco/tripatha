@@ -481,11 +481,12 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
                 final Map<TABLE_LAYOUT, RowMutation> rows = mutationsFactory.serialize(stmt);
                 // Buffered before the rows it stands for. Not a guarantee that it lands first: a
                 // failed flush can leave rows without it, until they are added again.
-                final DatatypeMarkers.Key datatype = DatatypeMarkers.Key.of(stmt);
+                final RowMutation spoRow = rows.get(TABLE_LAYOUT.SPO);
+                final DatatypeMarkers.Key datatype = DatatypeMarkers.Key.of(stmt, spoRow == null ? null : spoRow.row());
                 if (datatypes.add(datatype)) {
                     bwEval.write(datatype.mutation());
                 }
-                bwSpo.write(rows.get(TABLE_LAYOUT.SPO));
+                bwSpo.write(spoRow);
                 bwPo.write(rows.get(TABLE_LAYOUT.PO));
                 bwOsp.write(rows.get(TABLE_LAYOUT.OSP));
                 if (stmt.getContext() != null && markers.add(GraphMarkerKey.of(stmt))) {

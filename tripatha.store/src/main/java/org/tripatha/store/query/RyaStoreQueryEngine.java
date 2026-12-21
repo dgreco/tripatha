@@ -428,8 +428,10 @@ public class RyaStoreQueryEngine implements RyaQueryEngine<StoreRdfConfiguration
         final byte[] startData = range.getStartData();
         final byte[] stopData = range.getStopData();
         final byte[] start = startData == null ? prefix : Bytes.concat(prefix, startData);
+        // Stop past both canonical rows (stopData 0x00 subj) and non-canonical lexical rows
+        // (stopData 0x02 rawLexical 0x00 subj), while staying below any longer encoded value (>= 0x2D).
         final byte[] stop = stopData == null ? Bytes.concat(prefix, RdfCloudTripleStoreConstants.LAST_BYTES)
-                : Bytes.concat(prefix, stopData, RdfCloudTripleStoreConstants.DELIM_BYTES, RdfCloudTripleStoreConstants.LAST_BYTES);
+                : Bytes.concat(prefix, stopData, new byte[] { 0x03 });
         final byte[] typeInfo = range.getMarker() == CustomDatatypeResolver.DT_LITERAL_MARKER
                 ? Bytes.concat(RdfCloudTripleStoreConstants.TYPE_DELIM_BYTES,
                         range.getDataType().stringValue().getBytes(java.nio.charset.StandardCharsets.UTF_8),

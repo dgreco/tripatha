@@ -67,74 +67,66 @@ public class DateTimeRyaTypeResolverTest {
         Literal literal = VF.createLiteral(xmlGregorianCalendar);
         byte[] serialize = new DateTimeRyaTypeResolver().serialize(RdfToRyaConversions.convertLiteral(literal));
         RyaType deserialize = new DateTimeRyaTypeResolver().deserialize(serialize);
-        assertEquals("2012-07-13T12:31:29.285Z", deserialize.getData());
+        assertEquals(literal.getLabel(), deserialize.getData());
         assertEquals(XMLSchema.DATETIME, deserialize.getDataType());
     }
 	@Test
     public void testFull() throws Exception {
-        String currentTime = "2000-01-01T00:00:01.111Z";
 		assertSerializeAndDesDateTime("2000-01-01T00:00:01.111Z");
-		
     }
 	@Test
     public void testNoMilliSeconds() throws Exception {
-		assertSerializeAndDesDateTime("2000-01-01T00:00:01Z","2000-01-01T00:00:01.000Z");
-		
+		assertSerializeAndDesDateTime("2000-01-01T00:00:01Z");
     }
 	@Test
     public void testDateNoTimeNoZone() throws Exception {
         String beforeDate = "2000-02-02";
-    	String afterDate="2000-02-0(1|2|3)T\\d\\d:\\d\\d:00\\.000Z";
     	RyaType deserialize = serializeAndDeserialize(beforeDate, XMLSchema.DATE);
-	    final String afterActual = deserialize.getData();
-		assertTrue(afterActual.matches(afterDate), "Before='"+beforeDate+"'; Expected should match actual regex after='"+afterDate+"' deserialized:"+afterActual);
+		assertEquals(beforeDate, deserialize.getData());
         assertEquals(XMLSchema.DATETIME, deserialize.getDataType());
     }
 	@Test
     public void testDateZoneNoTime() throws Exception {
-		// if you see this:
-		//java.lang.IllegalArgumentException: Invalid format: "2000-02-02Z" is malformed at "Z"
-		// use this: "2000-02-02TZ";
         String currentTime = "2000-02-02TZ";
     	RyaType deserialize = serializeAndDeserialize(currentTime, XMLSchema.DATE);
-        assertEquals("2000-02-02T00:00:00.000Z", deserialize.getData(), "Before expected should match after actual deserialized:");
+        assertEquals(currentTime, deserialize.getData());
         assertEquals(XMLSchema.DATETIME, deserialize.getDataType());
     }
 	@Test
     public void testNoZone() throws Exception {
 		String beforeDate = "2000-01-02T00:00:01";
-    	String afterDate="2000-01-0(1|2|3)T\\d\\d:\\d\\d:01\\.000Z";
     	RyaType deserialize = serializeAndDeserialize(beforeDate, XMLSchema.DATE);
-	    final String afterActual = deserialize.getData();
-		assertTrue(afterActual.matches(afterDate), "Before='"+beforeDate+"'; Expected should match actual regex after='"+afterDate+"' deserialized:"+afterActual);
+		assertEquals(beforeDate, deserialize.getData());
         assertEquals(XMLSchema.DATETIME, deserialize.getDataType());
-		
     }
     @Test
 	public void testMilliSecondsNoZone() throws Exception {
     	String beforeDate="2002-02-02T02:02:02.222";
-	String afterDate="2002-02-0(1|2|3)T\\d\\d:\\d\\d:02\\.222.*";
 		RyaType deserialize = serializeAndDeserialize(beforeDate, XMLSchema.DATETIME);
-	    final String afterActual = deserialize.getData();
-		assertTrue(afterActual.matches(afterDate), "Before='"+beforeDate+"'; Expected should match actual regex after='"+afterDate+"' deserialized:"+afterActual);
+		assertEquals(beforeDate, deserialize.getData());
 	    assertEquals(XMLSchema.DATETIME, deserialize.getDataType());
-		
 	}
     @Test
 	public void testHistoryAndFuture() throws Exception {
-		assertSerializeAndDesDateTime("-2000-01-01T00:00:01Z","-2000-01-01T00:00:01.000Z");
-		assertSerializeAndDesDateTime("111-01-01T00:00:01Z","0111-01-01T00:00:01.000Z");
-		assertSerializeAndDesDateTime("12345-01-01T00:00:01Z","12345-01-01T00:00:01.000Z");
+		assertSerializeAndDesDateTime("-2000-01-01T00:00:01Z");
+		assertSerializeAndDesDateTime("111-01-01T00:00:01Z");
+		assertSerializeAndDesDateTime("12345-01-01T00:00:01Z");
 	}
 
     @Test
 	public void testTimeZone() throws Exception {
-		assertSerializeAndDesDateTime(    "2000-01-01T00:00:01+01:00", "1999-12-31T23:00:01.000Z");
-		assertSerializeAndDesDateTime(    "2000-01-01T00:00:01+02:30", "1999-12-31T21:30:01.000Z");
-		assertSerializeAndDesDateTime("2000-01-01T00:00:01.123-02:00", "2000-01-01T02:00:01.123Z");
-		assertSerializeAndDesDateTime(     "111-01-01T00:00:01+14:00", "0110-12-31T10:00:01.000Z" );
-		assertSerializeAndDesDateTime(   "12345-01-01T00:00:01-14:00","12345-01-01T14:00:01.000Z");
-		assertSerializeAndDesDateTime(       "1-01-01T00:00:01+14:00", "0000-12-31T10:00:01.000Z" ); 
+		assertSerializeAndDesDateTime("2000-01-01T00:00:01+01:00");
+		assertSerializeAndDesDateTime("2000-01-01T00:00:01+02:30");
+		assertSerializeAndDesDateTime("2000-01-01T00:00:01.123-02:00");
+		assertSerializeAndDesDateTime("111-01-01T00:00:01+14:00");
+		assertSerializeAndDesDateTime("12345-01-01T00:00:01-14:00");
+		assertSerializeAndDesDateTime("1-01-01T00:00:01+14:00");
+		// Verify chronological byte order is preserved despite timezone suffix
+		final DateTimeRyaTypeResolver r = new DateTimeRyaTypeResolver();
+		final byte[] earlier = r.serialize(new RyaType(XMLSchema.DATETIME, "2000-01-01T00:00:01+01:00"));
+		final byte[] later = r.serialize(new RyaType(XMLSchema.DATETIME, "2000-01-01T00:00:00.000Z"));
+		assertTrue(java.util.Arrays.compareUnsigned(earlier, later) < 0,
+				"2000-01-01T00:00:01+01:00 (23:00:01Z) must sort before 2000-01-01T00:00:00.000Z");
 	}
 
     @Test

@@ -39,6 +39,11 @@ public class IntRyaTypeResolver extends RyaTypeResolverImpl {
     }
 
     @Override
+    protected boolean preservesNonCanonicalLexicalForm() {
+        return true;
+    }
+
+    @Override
     protected String serializeData(final String data) throws RyaTypeResolverException {
         try {
             return INT_STRING_TYPE_ENCODER.encode(Integer.parseInt(data.trim()));

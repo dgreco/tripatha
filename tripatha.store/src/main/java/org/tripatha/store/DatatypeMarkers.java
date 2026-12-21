@@ -24,7 +24,10 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 
+import org.eclipse.rdf4j.model.IRI;
 import org.tripatha.api.domain.RyaStatement;
+import org.tripatha.api.resolver.RyaContext;
+import org.tripatha.api.resolver.RyaTypeResolver;
 import org.tripatha.store.spi.Auths;
 import org.tripatha.store.spi.Cell;
 import org.tripatha.store.spi.CellScanner;
@@ -67,8 +70,12 @@ public final class DatatypeMarkers {
     /** One marker: a predicate, its object's datatype and the statement's label (one char per byte). */
     record Key(String predicate, String datatype, String visibility) {
         static Key of(final RyaStatement stmt) {
+            return of(stmt, null);
+        }
+
+        static Key of(final RyaStatement stmt, final byte[] spoRow) {
             final byte[] cv = stmt.getColumnVisibility();
-            return new Key(stmt.getPredicate().getData(), DatatypeMarkers.datatype(stmt),
+            return new Key(stmt.getPredicate().getData(), DatatypeMarkers.datatype(stmt, spoRow),
                     cv == null ? "" : new String(cv, StandardCharsets.ISO_8859_1));
         }
 
@@ -78,9 +85,23 @@ public final class DatatypeMarkers {
         }
     }
 
-    /** The object's datatype IRI, or empty when it has none (which no comparison narrows). */
-    static String datatype(final RyaStatement stmt) {
-        return stmt.getObject().getDataType() == null ? "" : stmt.getObject().getDataType().stringValue();
+    /**
+     * The object's datatype IRI, or empty when it has none or fell back to a non-sortable marker
+     * (e.g. an ill-typed or out-of-range numeric literal stored via {@code CustomDatatypeResolver}),
+     * so value-range scans will not miss fallback-encoded values.
+     */
+    static String datatype(final RyaStatement stmt, final byte[] spoRow) {
+        final IRI dt = stmt.getObject().getDataType();
+        if (dt == null) {
+            return "";
+        }
+        if (spoRow != null && spoRow.length > 0) {
+            final RyaTypeResolver expected = RyaContext.getInstance().retrieveResolver(dt);
+            if (expected != null && spoRow[spoRow.length - 1] != expected.getMarkerByte()) {
+                return "";
+            }
+        }
+        return dt.stringValue();
     }
 
     /**
