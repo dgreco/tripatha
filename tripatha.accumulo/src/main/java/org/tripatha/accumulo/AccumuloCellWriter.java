@@ -19,6 +19,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 
 import org.apache.accumulo.core.client.AccumuloException;
 import org.apache.accumulo.core.client.AccumuloSecurityException;
@@ -32,6 +33,7 @@ import org.apache.accumulo.core.security.ColumnVisibility;
 
 import org.tripatha.api.persist.RyaDAOException;
 import org.tripatha.store.spi.CellWriter;
+import org.tripatha.store.spi.LostWrites;
 import org.tripatha.store.spi.RowMutation;
 import org.tripatha.store.spi.TableWriter;
 import org.tripatha.store.trace.StoreTrace;
@@ -40,61 +42,116 @@ import org.tripatha.store.trace.Trace;
 /**
  * A {@link CellWriter} on a {@link MultiTableBatchWriter}: one {@link Mutation} per row mutation,
  * and a counter delta is a put of its decimal text, which the table's combiner adds up.
+ *
+ * <p>An Accumulo writer that failed once, for example because no server answered in time, refuses
+ * everything after that. So a failure closes it, and the next write opens another. What the failed
+ * writer still held is lost, and {@link LostWrites} tells the threads it came from.
  */
 final class AccumuloCellWriter implements CellWriter {
     private static final ColumnVisibility EMPTY_CV = new ColumnVisibility(new byte[0]);
     private static final int FENCED_FLUSH_CHUNK = 10_000;
 
-    private record StagedMutation(BatchWriter writer, Mutation mutation) {
+    private record StagedMutation(String table, Mutation mutation) {
     }
 
-    private final MultiTableBatchWriter writer;
+    private final Supplier<MultiTableBatchWriter> opener;
+    /** Null until the first write, and after a failure. */
+    private MultiTableBatchWriter writer;
+    /** What {@link #writer} has handed out, by table. */
+    private final Map<String, BatchWriter> batchWriters = new HashMap<>();
+    private boolean closed;
     private final Map<String, TableWriter> tables = new HashMap<>();
+    /** About the writes in {@link #writer}, other than staged ones. */
+    private final LostWrites losses = new LostWrites();
     /**
      * Staged mutations held locally while a transactional {@code TxLeaseFence} is active so
      * {@link #discard()} drops them cleanly without touching {@link MultiTableBatchWriter}.
      */
     private final List<StagedMutation> staged = new ArrayList<>();
 
-    AccumuloCellWriter(final MultiTableBatchWriter writer) {
-        this.writer = writer;
+    AccumuloCellWriter(final Supplier<MultiTableBatchWriter> opener) {
+        this.opener = opener;
     }
 
     @Override
-    public TableWriter table(final String table) {
+    public synchronized TableWriter table(final String table) {
         return tables.computeIfAbsent(table, this::open);
     }
 
-    private TableWriter open(final String table) {
-        final BatchWriter bw;
+    private MultiTableBatchWriter writer() {
+        if (closed) {
+            throw new IllegalStateException("The writer is closed");
+        }
+        if (writer == null) {
+            writer = opener.get();
+        }
+        return writer;
+    }
+
+    private BatchWriter batchWriter(final String table) {
+        final MultiTableBatchWriter current = writer();
+        final BatchWriter known = batchWriters.get(table);
+        if (known != null) {
+            return known;
+        }
         try {
-            bw = writer.getBatchWriter(table);
+            final BatchWriter opened = current.getBatchWriter(table);
+            batchWriters.put(table, opened);
+            return opened;
         } catch (final AccumuloException | AccumuloSecurityException | TableNotFoundException e) {
             throw new RyaDAOException(e);
         }
-        return m -> {
-            final Mutation mutation = toMutation(m);
-            final Trace trace = StoreTrace.current();
-            if (trace != null) {
-                int deletes = 0;
-                for (final ColumnUpdate u : mutation.getUpdates()) {
-                    if (u.isDeleted()) {
-                        deletes++;
-                    }
-                }
-                trace.wrote(table, mutation.getUpdates().size(), deletes, mutation.numBytes());
-            }
-            org.tripatha.store.tx.TxLeaseFence.checkFast();
-            if (org.tripatha.store.tx.TxLeaseFence.current() != null) {
-                staged.add(new StagedMutation(bw, mutation));
-                return;
-            }
+    }
+
+    /** Drops the failed writer and what it held. The current thread learns of it from {@code e}. */
+    private RyaDAOException failed(final MutationsRejectedException e) {
+        losses.lost(e);
+        staged.clear();
+        final MultiTableBatchWriter old = writer;
+        writer = null;
+        batchWriters.clear();
+        if (old != null) {
             try {
-                bw.addMutation(mutation);
-            } catch (final MutationsRejectedException e) {
-                throw new RyaDAOException(e);
+                old.close();
+            } catch (final MutationsRejectedException | RuntimeException again) {
+                // It reports the same failure once more.
+                if (again != e) {
+                    e.addSuppressed(again);
+                }
             }
-        };
+        }
+        return new RyaDAOException(e);
+    }
+
+    private TableWriter open(final String table) {
+        // Fails now if there is no such table.
+        batchWriter(table);
+        return m -> write(table, m);
+    }
+
+    private synchronized void write(final String table, final RowMutation m) {
+        final Mutation mutation = toMutation(m);
+        final Trace trace = StoreTrace.current();
+        if (trace != null) {
+            int deletes = 0;
+            for (final ColumnUpdate u : mutation.getUpdates()) {
+                if (u.isDeleted()) {
+                    deletes++;
+                }
+            }
+            trace.wrote(table, mutation.getUpdates().size(), deletes, mutation.numBytes());
+        }
+        org.tripatha.store.tx.TxLeaseFence.checkFast();
+        if (org.tripatha.store.tx.TxLeaseFence.current() != null) {
+            staged.add(new StagedMutation(table, mutation));
+            return;
+        }
+        losses.beforeWrite();
+        try {
+            batchWriter(table).addMutation(mutation);
+        } catch (final MutationsRejectedException e) {
+            throw failed(e);
+        }
     }
 
     static Mutation toMutation(final RowMutation rm) {
@@ -124,12 +181,12 @@ final class AccumuloCellWriter implements CellWriter {
     }
 
     @Override
-    public void discard() {
+    public synchronized void discard() {
         staged.clear();
     }
 
     @Override
-    public void flush() {
+    public synchronized void flush() {
         final Trace trace = StoreTrace.current();
         final long t0 = System.nanoTime();
         try {
@@ -138,18 +195,25 @@ final class AccumuloCellWriter implements CellWriter {
                 return;
             }
             org.tripatha.store.tx.TxLeaseFence.checkBeforeWrite();
-            writer.flush();
+            if (org.tripatha.store.tx.TxLeaseFence.current() == null) {
+                losses.beforeFlush();
+            }
+            flushWriter();
         } catch (final RuntimeException | Error e) {
             discard();
             throw e;
         } catch (final MutationsRejectedException e) {
-            discard();
-            throw new RyaDAOException(e);
+            throw failed(e);
         } finally {
             if (trace != null) {
                 trace.flushed(System.nanoTime() - t0);
             }
         }
+    }
+
+    private void flushWriter() throws MutationsRejectedException {
+        writer().flush();
+        losses.confirmed();
     }
 
     private void flushStaged() throws MutationsRejectedException {
@@ -159,19 +223,23 @@ final class AccumuloCellWriter implements CellWriter {
             final int end = Math.min(total, start + FENCED_FLUSH_CHUNK);
             for (int i = start; i < end; i++) {
                 final StagedMutation sm = staged.get(i);
-                sm.writer().addMutation(sm.mutation());
+                batchWriter(sm.table()).addMutation(sm.mutation());
             }
-            writer.flush();
+            flushWriter();
         }
         staged.clear();
     }
 
     @Override
-    public void close() {
+    public synchronized void close() {
         final Trace trace = StoreTrace.current();
         final long t0 = System.nanoTime();
+        closed = true;
         try {
-            writer.close();
+            if (writer != null) {
+                writer.close();
+            }
+            losses.throwUntold();
         } catch (final MutationsRejectedException e) {
             throw new RyaDAOException(e);
         } finally {
