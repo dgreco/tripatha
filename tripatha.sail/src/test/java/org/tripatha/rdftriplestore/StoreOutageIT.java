@@ -35,7 +35,9 @@ import org.eclipse.rdf4j.sail.SailConflictException;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.tripatha.RyaSailITBase;
+import org.tripatha.store.RyaStoreDAO;
 import org.tripatha.store.StoreRdfConfiguration;
+import org.tripatha.store.spi.WriterOptions;
 import org.tripatha.test.accumulo.MiniAccumuloSingleton;
 import org.tripatha.test.hbase.MiniHBaseSingleton;
 
@@ -54,7 +56,12 @@ public class StoreOutageIT extends RyaSailITBase {
         final StoreRdfConfiguration conf = newConf();
         conf.setTxEnabled(transactions);
         conf.setTxLockLeaseMs(2_000L);
-        final SailRepository repo = new SailRepository(RyaSailFactory.createSail(getStore(), conf));
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail = RyaSailFactory.createSail(getStore(), conf);
+        // Give up soon: by default, a write is tried for a minute.
+        final WriterOptions defaults = WriterOptions.DEFAULT;
+        ((RyaStoreDAO) sail.getRyaDAO()).setWriterOptions(new WriterOptions(defaults.maxMemoryBytes(),
+                defaults.maxLatencyMs(), 5_000L, defaults.threads(), defaults.durability()));
+        final SailRepository repo = new SailRepository(sail);
         repo.init();
         try {
             add(repo, "before");
