@@ -689,7 +689,10 @@ public final class EvalStatsMutations {
         if (stmt.getContext() == null) {
             return null;
         }
-        return new RowMutation(stmt.getContext().getData().getBytes(StandardCharsets.UTF_8))
-                .put(GRAPH_CF_BYTES, EMPTY, stmt.getColumnVisibility(), EMPTY);
+        final RowMutation m = new RowMutation(stmt.getContext().getData().getBytes(StandardCharsets.UTF_8));
+        if (stmt.getTimestamp() != null) {
+            return m.put(GRAPH_CF_BYTES, EMPTY, stmt.getColumnVisibility(), stmt.getTimestamp(), EMPTY);
+        }
+        return m.put(GRAPH_CF_BYTES, EMPTY, stmt.getColumnVisibility(), EMPTY);
     }
 }

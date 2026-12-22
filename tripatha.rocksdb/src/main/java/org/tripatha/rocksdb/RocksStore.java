@@ -198,17 +198,28 @@ public final class RocksStore implements Store, FastStreamIngester {
     @Override
     public void deleteVisible(final String table, final Collection<KeyRange> given, final ScanSpec spec,
             final WriterOptions options) {
+        deleteVisibleReturningMaxTimestamp(table, given, spec, options);
+    }
+
+    @Override
+    public long deleteVisibleReturningMaxTimestamp(final String table, final Collection<KeyRange> given,
+            final ScanSpec spec, final WriterOptions options) {
         checkSpec(spec);
         final List<KeyRange> ranges = List.copyOf(given);
         if (ranges.isEmpty()) {
-            return;
+            return Long.MIN_VALUE;
         }
         final Runnable done = TracedScans.started("BatchDeleter", table, ranges, spec, describe(spec));
+        long maxDeletedTs = Long.MIN_VALUE;
         try (CellScanner cells = new RocksScan(database, table, ranges, spec);
                 WriteBatch batch = new WriteBatch();
                 WriteOptions write = new WriteOptions()) {
             while (cells.hasNext()) {
                 final Cell c = cells.next();
+                final long ts = c.timestamp();
+                if (ts > maxDeletedTs) {
+                    maxDeletedTs = ts;
+                }
                 batch.delete(database.family(table), RocksCodec.key(c.row(), c.family(), c.qualifier(), c.visibility()));
                 if (batch.count() >= DELETE_BATCH) {
                     org.tripatha.store.tx.TxLeaseFence.checkBeforeWrite();
@@ -220,6 +231,7 @@ public final class RocksStore implements Store, FastStreamIngester {
                 org.tripatha.store.tx.TxLeaseFence.checkBeforeWrite();
                 database.db().write(write, batch);
             }
+            return maxDeletedTs;
         } catch (final RocksDBException e) {
             throw new RyaDAOException(e);
         } finally {

@@ -70,6 +70,19 @@ public interface Store extends AutoCloseable {
     void deleteVisible(String table, Collection<KeyRange> ranges, ScanSpec spec, WriterOptions options);
 
     /**
+     * Same as {@link #deleteVisible}, returning the highest cell timestamp deleted across all
+     * selected cells (or {@link Long#MIN_VALUE} if no cells were deleted). Used by transactional
+     * {@code CLEAR}/{@code DROP} so any subsequent {@code INSERT} in the same commit or crash
+     * recovery replay stamps cells strictly newer than the delete tombstones (preventing
+     * same-timestamp {@code Delete}-beats-{@code Put} shadowing on Accumulo and HBase).
+     */
+    default long deleteVisibleReturningMaxTimestamp(final String table, final Collection<KeyRange> ranges,
+            final ScanSpec spec, final WriterOptions options) {
+        deleteVisible(table, ranges, spec, options);
+        return Long.MIN_VALUE;
+    }
+
+    /**
      * The value of a counter cell as read back: the backend has added up its deltas (see
      * {@link RowMutation#addToCounter}).
      */

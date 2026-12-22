@@ -123,6 +123,12 @@ public final class CapturingStore implements Store {
     }
 
     @Override
+    public long deleteVisibleReturningMaxTimestamp(final String table, final Collection<KeyRange> ranges,
+            final ScanSpec spec, final WriterOptions options) {
+        return store.deleteVisibleReturningMaxTimestamp(table, ranges, spec, options);
+    }
+
+    @Override
     public long counterValue(final byte[] value) {
         return store.counterValue(value);
     }
