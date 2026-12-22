@@ -169,6 +169,7 @@ public final class HBaseStore implements Store {
     private final java.util.Map<String, CounterMode> counterModes = new java.util.concurrent.ConcurrentHashMap<>();
     /** The tables created or checked as counter tables. */
     private final java.util.Set<String> counterTables = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    /** The highest timestamp this store gave to a cell that a compare-and-set created or deleted. */
     private final java.util.concurrent.atomic.AtomicLong lastCasTimestamp = new java.util.concurrent.atomic.AtomicLong();
     private final TableAdmin tables = new Admin_();
     private final StoreAccess access = new Access();
@@ -529,11 +530,30 @@ public final class HBaseStore implements Store {
         } else {
             builder.ifEquals(HBaseCodec.FAMILY, hQual, expectedValue);
         }
-        final long ts = lastCasTimestamp.updateAndGet(prev -> Math.max(System.currentTimeMillis(), prev + 1L));
-        final org.apache.hadoop.hbase.client.CheckAndMutate cas = newValue != null
-                ? builder.build(new org.apache.hadoop.hbase.client.Put(hRow).addColumn(HBaseCodec.FAMILY, hQual, ts, newValue))
-                : builder.build(new Delete(hRow).addColumns(HBaseCodec.FAMILY, hQual, ts));
         try (Table t = connection.getTable(name(table))) {
+            final org.apache.hadoop.hbase.client.CheckAndMutate cas;
+            if (newValue == null) {
+                // At the cell's own timestamp: this server's clock may be behind the one that wrote
+                // it, and a delete stamped lower would leave it, one stamped higher hide later writes.
+                final org.apache.hadoop.hbase.client.Result stored =
+                        t.get(new org.apache.hadoop.hbase.client.Get(hRow).addColumn(HBaseCodec.FAMILY, hQual));
+                if (stored.isEmpty()) {
+                    return expectedValue == null;
+                }
+                final long ts = stored.rawCells()[0].getTimestamp();
+                lastCasTimestamp.accumulateAndGet(ts, Math::max);
+                cas = builder.build(new Delete(hRow).addColumns(HBaseCodec.FAMILY, hQual, ts));
+            } else if (expectedValue == null) {
+                // Above what this store deleted there, which a put in the same millisecond is not.
+                final long ts = lastCasTimestamp.updateAndGet(prev -> Math.max(System.currentTimeMillis(), prev + 1L));
+                cas = builder.build(new org.apache.hadoop.hbase.client.Put(hRow)
+                        .addColumn(HBaseCodec.FAMILY, hQual, ts, newValue));
+            } else {
+                // No timestamp: the region server gives it one that isn't below the cell it replaces.
+                // One from this server's clock could be, and the old value would then stay visible.
+                cas = builder.build(new org.apache.hadoop.hbase.client.Put(hRow)
+                        .addColumn(HBaseCodec.FAMILY, hQual, newValue));
+            }
             return t.checkAndMutate(cas).isSuccess();
         } catch (final IOException e) {
             throw new RyaDAOException(e);

@@ -33,10 +33,13 @@ import java.util.concurrent.Future;
 import org.junit.jupiter.api.Test;
 import org.tripatha.store.spi.Auths;
 import org.tripatha.store.spi.CellScanner;
+import org.tripatha.store.spi.CellWriter;
 import org.tripatha.store.spi.KeyRange;
+import org.tripatha.store.spi.RowMutation;
 import org.tripatha.store.spi.ScanSpec;
 import org.tripatha.store.spi.Store;
 import org.tripatha.store.spi.TableKind;
+import org.tripatha.store.spi.WriterOptions;
 import org.tripatha.test.StoreITBase;
 
 /** Verifies {@link Store#compareAndSet} semantics and linearizability on the active backend. */
@@ -104,6 +107,39 @@ public class StoreCompareAndSetIT extends StoreITBase {
         }
         final byte[] finalBytes = read(store, table, row);
         assertEquals((long) threads * incrementsPerThread, ByteBuffer.wrap(finalBytes).getLong());
+    }
+
+    /**
+     * A cell stamped by a client whose clock is a minute ahead, as compare-and-set used to do on
+     * HBase, must still be replaced and deleted by one whose clock is right. (Accumulo stamps these
+     * cells in its own servers, so no client's clock is involved.)
+     */
+    @Test
+    public void replacesAndDeletesCellFromFastClock() {
+        final Store store = getStore();
+        org.junit.jupiter.api.Assumptions.assumeFalse("accumulo".equals(store.backend()));
+        final String table = getTablePrefix() + "txlog";
+        store.tables().create(table, TableKind.METADATA);
+        for (int i = 0; i < 2; i++) {
+            final byte[] row = ("fast" + i).getBytes(StandardCharsets.UTF_8);
+            byte[] current = {0};
+            try (CellWriter w = store.newWriter(WriterOptions.DEFAULT)) {
+                w.table(table).write(new RowMutation(row).put(CF, CQ, new byte[0],
+                        System.currentTimeMillis() + 60_000L, current));
+            }
+            // Several times: each replacement must outrank the one before it, not only the first.
+            for (byte n = 1; n <= 5; n++) {
+                final byte[] next = {n};
+                assertTrue(store.compareAndSet(table, row, CF, CQ, current, next));
+                assertArrayEquals(next, read(store, table, row), "after replacement " + n);
+                assertFalse(store.compareAndSet(table, row, CF, CQ, current, new byte[] {99}), "replaced value " + n);
+                current = next;
+            }
+            assertTrue(store.compareAndSet(table, row, CF, CQ, current, null));
+            assertNull(read(store, table, row), "deleted");
+            assertTrue(store.compareAndSet(table, row, CF, CQ, null, new byte[] {42}));
+            assertArrayEquals(new byte[] {42}, read(store, table, row), "inserted again");
+        }
     }
 
     private static byte[] read(final Store store, final String table, final byte[] row) {

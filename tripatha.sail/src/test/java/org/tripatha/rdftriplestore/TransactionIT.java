@@ -2793,6 +2793,62 @@ public class TransactionIT extends RyaSailITBase {
         }
     }
 
+    /**
+     * A server whose clock is ahead writes a triple, a commit deletes it, and a later commit of a
+     * server on time adds it again: the delete must not hide it on Accumulo and HBase.
+     */
+    private void addAgainAfterDeleteFromFastClock(final IRI graph,
+            final java.util.function.Consumer<SailRepositoryConnection> delete) {
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail = RyaSailFactory.createSail(getStore(), txConf("graph"));
+        final SailRepository repo = new SailRepository(sail);
+        repo.init();
+        try {
+            final RyaStoreDAO dao = (RyaStoreDAO) sail.getRyaDAO();
+            dao.add(new RyaStatement(new RyaIRI(ALICE.stringValue()), new RyaIRI(STATE.stringValue()), new RyaType("again"),
+                    graph == null ? null : new RyaIRI(graph.stringValue()), null, null, null,
+                    System.currentTimeMillis() + 60_000L));
+            dao.flush();
+            // Twice: the second delete removes a cell stamped above the first one.
+            for (int round = 0; round < 2; round++) {
+                try (SailRepositoryConnection c = repo.getConnection()) {
+                    c.begin();
+                    delete.accept(c);
+                    c.commit();
+                    assertEquals(Set.of(), selectStates(c));
+                    c.begin();
+                    c.add(ALICE, STATE, VF.createLiteral("again"), graph);
+                    c.commit();
+                    assertEquals(Set.of("again"), selectStates(c), "round " + round + " on " + getStore().backend());
+                    assertTrue(c.hasStatement(null, STATE, VF.createLiteral("again"), false, graph));
+                    assertEquals(graph == null ? Set.of() : Set.of(graph),
+                            new HashSet<>(c.getContextIDs().stream().toList()));
+                }
+            }
+        } finally {
+            repo.shutDown();
+        }
+    }
+
+    @Test
+    public void addAfterClearFromFastClockIsVisible() {
+        addAgainAfterDeleteFromFastClock(G1, c -> c.clear(G1));
+    }
+
+    @Test
+    public void addAfterClearAllFromFastClockIsVisible() {
+        addAgainAfterDeleteFromFastClock(G1, c -> c.clear());
+    }
+
+    @Test
+    public void addAfterRemoveFromFastClockIsVisible() {
+        addAgainAfterDeleteFromFastClock(G1, c -> c.remove(ALICE, STATE, VF.createLiteral("again"), G1));
+    }
+
+    @Test
+    public void addAfterRemoveFromFastClockIsVisibleInDefaultGraph() {
+        addAgainAfterDeleteFromFastClock(null, c -> c.remove(ALICE, STATE, VF.createLiteral("again")));
+    }
+
     /** Replaces both graphs with the same three subjects, all with this value. */
     private static void replaceJoined(final SailRepository repo, final String value) {
         try (SailRepositoryConnection c = repo.getConnection()) {
