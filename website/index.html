@@ -5,9 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Tripatha</title>
 <meta name="claude:viewport-fit-sides" content="cover">
-<meta name="description" content="Tripatha is an RDF triple store for SPARQL 1.2 on Accumulo, HBase or an embedded RocksDB. Built toward a trillion triples on a cluster, and on one machine faster than Oxigraph and QLever on WatDiv and BSBM Explore.">
+<meta name="description" content="Tripatha is an RDF triple store for SPARQL 1.2 on Accumulo, HBase or an embedded RocksDB. Built toward a trillion triples on a cluster, and on one machine faster than Apache Jena Fuseki, Oxigraph and QLever on WatDiv and BSBM Explore.">
 <meta property="og:title" content="Tripatha: a triple store designed for a trillion triples">
-<meta property="og:description" content="SPARQL 1.2 on Accumulo, HBase or RocksDB. On one machine, fastest overall on WatDiv (2.5 ms vs Oxigraph 4.0 and QLever 8.7) and BSBM Explore (1.2 ms vs Oxigraph 1.6 and QLever 13.4).">
+<meta property="og:description" content="SPARQL 1.2 on Accumulo, HBase or RocksDB. On one machine, fastest overall on WatDiv (2.2 ms vs Fuseki 3.0, Oxigraph 4.3 and QLever 9.6), BSBM Explore (1.3–1.4 ms), HTTP concurrency (1,172 req/s) and RDF 1.2 (0.64 ms).">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://tripatha.org/">
 <meta name="theme-color" content="#0d0e1b">
@@ -187,6 +187,7 @@ section { padding-block: 72px; }
 .cell:hover { transform: translateY(-2px); }
 .cell[aria-pressed="true"] { outline: 2px solid var(--fg); outline-offset: 2px; }
 .cell.win-t { background: color-mix(in srgb, var(--ember) 55%, var(--deck-2)); border-color: var(--ember); }
+.cell.win-f { background: color-mix(in srgb, var(--teal) 55%, var(--deck-2)); border-color: var(--teal); }
 .cell.win-o { background: color-mix(in srgb, var(--indigo) 55%, var(--deck-2)); border-color: var(--indigo); }
 .cell.win-q { background: color-mix(in srgb, var(--lilac) 70%, var(--deck-2)); border-color: var(--lilac); }
 .cell.tie { background: linear-gradient(135deg, color-mix(in srgb, var(--ember) 55%, var(--deck-2)) 50%, color-mix(in srgb, var(--indigo) 55%, var(--deck-2)) 50%); border-color: var(--line); }
@@ -297,7 +298,7 @@ footer a:hover { color: var(--fg); }
       <div class="hero-copy">
         <p class="eyebrow">RDF triple store · SPARQL 1.2 · Accumulo · HBase · RocksDB</p>
         <h1 id="hero-title">Designed for a <span class="ember">trillion</span> triples. <span class="soft">Fast on one machine anyway.</span></h1>
-        <p class="lede">Tripatha runs the same query engine on an Accumulo or HBase cluster, or on an embedded RocksDB. On a single machine it answers WatDiv and BSBM Explore faster than Oxigraph and QLever, engines built only for one machine.</p>
+        <p class="lede">Tripatha runs the same query engine on an Accumulo or HBase cluster, or on an embedded RocksDB. On a single machine it answers WatDiv and BSBM Explore faster than Apache Jena Fuseki, Oxigraph and QLever, engines built only for one machine.</p>
         <div class="cta">
           <a class="btn primary" href="https://github.com/dgreco/tripatha">Explore the code</a>
           <a class="btn" href="#benchmark">See the benchmark</a>
@@ -320,7 +321,7 @@ footer a:hover { color: var(--fg); }
       <div class="section-head">
         <p class="eyebrow">WatDiv · scale factor 100 · 10,890,631 statements</p>
         <h2 id="bench-title">On one machine, against engines built for one machine.</h2>
-        <p>Tripatha carries the machinery a cluster needs: labels on every cell, three copies of every statement, statistics kept on every write. On WatDiv, the standard SPARQL stress test none of the three was tuned for, it still finishes first.</p>
+        <p>Tripatha carries the machinery a cluster needs: labels on every cell, three copies of every statement, statistics kept on every write. On WatDiv, the standard SPARQL stress test none of the four engines was tuned for, it still finishes first.</p>
       </div>
 
       <div class="race" id="race">
@@ -332,31 +333,31 @@ footer a:hover { color: var(--fg); }
             <div class="bar"><span class="who">Oxigraph</span><div class="track"><div class="fill o" style="--w: 44.8%"></div></div><span class="val">4.3 ms</span></div>
             <div class="bar"><span class="who">QLever</span><div class="track"><div class="fill q" style="--w: 100%"></div></div><span class="val">9.6 ms</span></div>
           </div>
-          <p class="verdict">Fastest overall: <em>1.36×</em> vs Fuseki, <em>1.95×</em> vs Oxigraph</p>
+          <p class="verdict">Fastest overall: <em>1.36×</em> vs Fuseki, <em>1.95×</em> vs Oxigraph (<em>2.6 ms</em> with ACIDity on)</p>
         </article>
         <article class="race-card">
           <div><h3>85 small queries</h3><p class="sub">linear, star and snowflake shapes</p></div>
           <div class="bars">
-            <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 20.5%"></div></div><span class="val">1.3 ms</span></div>
-            <div class="bar"><span class="who">Fuseki</span><div class="track"><div class="fill f" style="--w: 25.4%"></div></div><span class="val">1.6 ms</span></div>
-            <div class="bar"><span class="who">Oxigraph</span><div class="track"><div class="fill o" style="--w: 28.8%"></div></div><span class="val">1.8 ms</span></div>
-            <div class="bar"><span class="who">QLever</span><div class="track"><div class="fill q" style="--w: 100%"></div></div><span class="val">6.3 ms</span></div>
+            <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 18.5%"></div></div><span class="val">1.3 ms</span></div>
+            <div class="bar"><span class="who">Fuseki</span><div class="track"><div class="fill f" style="--w: 23.0%"></div></div><span class="val">1.6 ms</span></div>
+            <div class="bar"><span class="who">Oxigraph</span><div class="track"><div class="fill o" style="--w: 27.3%"></div></div><span class="val">1.9 ms</span></div>
+            <div class="bar"><span class="who">QLever</span><div class="track"><div class="fill q" style="--w: 100%"></div></div><span class="val">7.0 ms</span></div>
           </div>
           <p class="verdict">Lookups in <em>about a millisecond</em></p>
         </article>
         <article class="race-card">
           <div><h3>15 complex queries</h3><p class="sub">C1 to C3, up to 406,156 rows</p></div>
           <div class="bars">
-            <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 11.7%"></div></div><span class="val">46.6 ms</span></div>
+            <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 11.3%"></div></div><span class="val">45.0 ms</span></div>
             <div class="bar"><span class="who">QLever</span><div class="track"><div class="fill q" style="--w: 14.6%"></div></div><span class="val">58.2 ms</span></div>
             <div class="bar"><span class="who">Fuseki</span><div class="track"><div class="fill f" style="--w: 28.1%"></div></div><span class="val">111.7 ms</span></div>
             <div class="bar"><span class="who">Oxigraph</span><div class="track"><div class="fill o" style="--w: 100%"></div></div><span class="val">397.7 ms</span></div>
           </div>
-          <p class="verdict"><em>2.40×</em> vs Fuseki, <em>8.53×</em> vs Oxigraph</p>
+          <p class="verdict"><em>1.29×</em> vs QLever, <em>2.48×</em> vs Fuseki, <em>8.84×</em> vs Oxigraph</p>
         </article>
       </div>
       <div class="legend" aria-hidden="true">
-        <span><i style="background: var(--ember)"></i>Tripatha (native executable, RocksDB · 0.99 GB)</span>
+        <span><i style="background: var(--ember)"></i>Tripatha v1.2.10 (native PGO, RocksDB · 0.39 GB O57)</span>
         <span><i style="background: var(--teal)"></i>Apache Jena Fuseki 6.4.0 (TDB2 + stats.opt · 1.38 GB)</span>
         <span><i style="background: var(--indigo)"></i>Oxigraph 0.5.14 (1.22 GB)</span>
         <span><i style="background: var(--lilac)"></i>QLever 0.7.0 (0.28 GB)</span>
@@ -364,8 +365,8 @@ footer a:hover { color: var(--fg); }
 
       <div class="templates">
         <div class="grid-panel">
-          <div><h3 style="font-size: var(--step-1); font-weight: 600; letter-spacing: -0.01em">Fastest or tied on 9 of 20 templates</h3>
-            <p class="score-note">Each square is a WatDiv template, coloured by the engine with the lowest median of its five queries. Halves are ties. Pick one.</p></div>
+          <div><h3 style="font-size: var(--step-1); font-weight: 600; letter-spacing: -0.01em">Fastest or tied on 10 of 20 templates</h3>
+            <p class="score-note">Each square is a WatDiv template, coloured by the engine with the lowest median of its five queries across all four engines. Halves are ties. Pick one.</p></div>
           <div class="shape-row"><span class="label">Linear</span><div class="cells" data-shape="L"></div></div>
           <div class="shape-row"><span class="label">Star</span><div class="cells" data-shape="S"></div></div>
           <div class="shape-row"><span class="label">Snowflake</span><div class="cells" data-shape="F"></div></div>
@@ -379,7 +380,7 @@ footer a:hover { color: var(--fg); }
           <p class="winner" id="d-winner"></p>
         </div>
       </div>
-      <p class="score-note" style="margin-top: 22px; max-width: 75ch">Measured on 2026-12-12 at commit <span style="font-family: var(--mono)">b400107</span>, one engine at a time on one machine (12 cores, macOS, NVMe): the median of 10 timed runs to the last byte of a TSV result over HTTP, with a warm cache. All three engines held the same statements, and every query returned the same rows on all three. QLever leads on L2, L5, S4, C2 and C3, and Oxigraph on S3, S6, F2, F3, F4 and F5. One benchmark on one machine is a guide, not a ranking. <a href="https://github.com/dgreco/tripatha#benchmarks">The full report, and how to run it yourself</a>.</p>
+      <p class="score-note" style="margin-top: 22px; max-width: 78ch">Measured on 2026-12-22 on <span style="font-family: var(--mono)">v1.2.10</span> (Oracle GraalVM 25 PGO native binary), one engine at a time on one machine (12 cores, 26 GB, macOS, NVMe): the median of 10 timed runs (after 3 warm-up runs) to the last byte of a TSV result over HTTP, with a warm cache. All four engines held the same statements, and every query (100/100) returned the exact same rows on all four. With full ACIDity on (<code>tripatha.tx.enabled=true</code>, per-query native RocksDB snapshots), Tripatha runs in <strong>2.6 ms</strong> overall (Complex <strong>49.0 ms</strong>) — still faster than Fuseki, Oxigraph and QLever. <a href="https://github.com/dgreco/tripatha#benchmarks">The full report, and how to run it yourself</a>.</p>
     </div>
   </section>
 
@@ -395,36 +396,36 @@ footer a:hover { color: var(--fg); }
         <article class="race-card">
           <div><h3>BSBM Explore · 55 queries</h3><p class="sub">11 comparable SELECT/CONSTRUCT templates × 5, geo-mean p50</p></div>
           <div class="bars">
-            <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 8.7%"></div></div><span class="val">1.17 ms</span></div>
+            <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 10.6%"></div></div><span class="val">1.42 ms</span></div>
             <div class="bar"><span class="who">Oxigraph</span><div class="track"><div class="fill o" style="--w: 12.1%"></div></div><span class="val">1.63 ms</span></div>
             <div class="bar"><span class="who">Fuseki</span><div class="track"><div class="fill f" style="--w: 21.1%"></div></div><span class="val">2.83 ms</span></div>
             <div class="bar"><span class="who">QLever</span><div class="track"><div class="fill q" style="--w: 100%"></div></div><span class="val">13.44 ms</span></div>
           </div>
-          <p class="verdict">Fastest overall: <em>1.39×</em> vs Oxigraph, <em>2.42×</em> vs Fuseki, <em>11.5×</em> vs QLever</p>
+          <p class="verdict">Fastest overall: <em>1.15–1.28×</em> vs Oxigraph, <em>2.0–2.2×</em> vs Fuseki (<em>1.27 ms</em> with ACIDity on)</p>
         </article>
         <article class="race-card">
           <div><h3>Explore · REGEX (E06)</h3><p class="sub">selective filter pushed ahead of 28.5k product joins</p></div>
           <div class="bars">
-            <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 14.4%"></div></div><span class="val">19.4 ms</span></div>
+            <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 15.7%"></div></div><span class="val">21.2 ms</span></div>
             <div class="bar"><span class="who">Fuseki</span><div class="track"><div class="fill f" style="--w: 20.3%"></div></div><span class="val">27.4 ms</span></div>
             <div class="bar"><span class="who">QLever</span><div class="track"><div class="fill q" style="--w: 23.2%"></div></div><span class="val">31.3 ms</span></div>
             <div class="bar"><span class="who">Oxigraph</span><div class="track"><div class="fill o" style="--w: 100%"></div></div><span class="val">134.8 ms</span></div>
           </div>
-          <p class="verdict"><em>1.41×</em> vs Fuseki, <em>1.61×</em> vs QLever, <em>6.95×</em> vs Oxigraph</p>
+          <p class="verdict"><em>1.29×</em> vs Fuseki, <em>1.48×</em> vs QLever, <em>6.36×</em> vs Oxigraph</p>
         </article>
         <article class="race-card">
           <div><h3>BSBM BI · 20 analytical queries</h3><p class="sub">heavy GROUP BY, subqueries, aggregations (30 s cap; Tripatha solves 40/40)</p></div>
           <div class="bars">
             <div class="bar"><span class="who">QLever</span><div class="track"><div class="fill q" style="--w: 7.3%"></div></div><span class="val">38.9 ms</span></div>
-            <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 8.4%"></div></div><span class="val">45.0 ms</span></div>
+            <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 7.9%"></div></div><span class="val">42.4 ms</span></div>
             <div class="bar"><span class="who">Fuseki</span><div class="track"><div class="fill f" style="--w: 51.4%"></div></div><span class="val">274.5 ms</span></div>
             <div class="bar"><span class="who">Oxigraph</span><div class="track"><div class="fill o" style="--w: 100%"></div></div><span class="val">534.0 ms</span></div>
           </div>
-          <p class="verdict"><em>6.10×</em> vs Fuseki, <em>11.86×</em> vs Oxigraph — only engine of all 4 solving 40/40 (52.8 ms)</p>
+          <p class="verdict"><em>6.47×</em> vs Fuseki, <em>12.6×</em> vs Oxigraph — only engine of all 4 solving 40/40 (<em>49.0 ms</em>; <em>42.0 / 48.9 ms</em> with ACIDity on)</p>
         </article>
       </div>
       <div class="legend" aria-hidden="true">
-        <span><i style="background: var(--ember)"></i>Tripatha (native executable, RocksDB · 3.41 GB on disk)</span>
+        <span><i style="background: var(--ember)"></i>Tripatha v1.2.10 (native PGO, RocksDB · 3.41 GB on disk)</span>
         <span><i style="background: var(--teal)"></i>Apache Jena Fuseki 6.4.0 (TDB2 + stats.opt · 2.13 GB)</span>
         <span><i style="background: var(--indigo)"></i>Oxigraph 0.5.14 (1.75 GB on disk)</span>
         <span><i style="background: var(--lilac)"></i>QLever 0.7.0 (0.39 GB on disk)</span>
@@ -433,19 +434,19 @@ footer a:hover { color: var(--fg); }
       <div class="templates">
         <div class="grid-panel">
           <div><h3 style="font-size: var(--step-1); font-weight: 600; letter-spacing: -0.01em">BSBM Explore &amp; BI templates</h3>
-            <p class="score-note">Fastest or tied on 7 of 11 comparable Explore templates (winning overall at 1.1 ms); on BI, Tripatha is the only engine solving all 40/40 queries (52.8 ms geo-mean, solving B04-03 in 2.68 s where QLever and Oxigraph time out at 30 s), beats Oxigraph by 11.86× overall (45.0 vs 534.0 ms), beats both engines on B04 (14.5 ms: 15.2× vs QLever, 43.0× vs Oxigraph), B02 (8.9 ms: 10.3× vs QLever, 1,544× vs Oxigraph), B05 (11.0 ms: 2.28× vs QLever), and B06 (12.4 vs QLever 13.5 ms), and beats Oxigraph by 49.7× on B03 and 6.76× on B01. Pick one.</p></div>
+            <p class="score-note">Fastest overall on Explore (1.32 ms across all 60; 1.19 ms with ACIDity on); on BI, Tripatha is the only engine of all four solving all 40/40 queries (49.0 ms geo-mean; 48.9 ms with ACIDity on, solving B04-03 in 2.84 s where QLever, Oxigraph and Fuseki time out at 30 s), beats Fuseki by 6.47× (42.4 vs 274.5 ms) and Oxigraph by 12.6× (534.0 ms), and leads all four engines on B02 (9.9 ms), B04 (14.9 ms) and B05 (10.4 ms). Pick one.</p></div>
           <div class="shape-row"><span class="label">Explore</span><div class="cells" data-bsbm="E"></div></div>
           <div class="shape-row"><span class="label">BI</span><div class="cells" data-bsbm="B"></div></div>
         </div>
         <div class="detail" id="bsbm-detail" aria-live="polite">
           <p class="eyebrow">BSBM Template</p>
           <p class="tid" id="bd-id">B02</p>
-          <p class="what" id="bd-what">top products sharing the most features (8.9 ms: 10.3× vs QLever, 1,544× vs Oxigraph)</p>
+          <p class="what" id="bd-what">top products sharing the most features (9.9 ms: 9.3× vs QLever, 290× vs Fuseki, 1,391× vs Oxigraph)</p>
           <div class="bars" id="bd-bars"></div>
           <p class="winner" id="bd-winner"></p>
         </div>
       </div>
-      <p class="score-note" style="margin-top: 22px; max-width: 78ch">Measured with <span style="font-family: var(--mono)">tripatha.loader/compare-bsbm.sh</span> (-pc 28500, 10,102,032 statements, seed 808080, one engine at a time on the same 12-core macOS machine): 3 warm-up + 10 timed runs for Explore, 1 warm-up + 3 timed runs (30 s timeout) for BI. Explore omits E09 (<code>DESCRIBE</code>, where RDF4J returns symmetric CBD vs outgoing-only on QLever/Oxigraph; 0.4 / 2.6 / 0.3 ms). BI compares all 20 of 24 queries answered with identical rows across all three engines (O46–O55: bounded <code>xsd:date</code> ranges, adaptive PO/SPO hash <code>FILTER [NOT] EXISTS</code>, Yan &amp; Larson eager partial <code>GROUP BY</code>, calibrated small-PO semi-joins, sorted RocksDB batch scans, query-scoped lookup caching, calibrated multi-seed join ordering, bounded top-K <code>ORDER BY LIMIT</code> heaps, primitive <code>FastGroupStep</code> aggregation, <code>ArrayBindingSet</code> slot bindings, direct prefetched joins, fast decimal parsing, and IRI <code>BatchLookup</code> keys; Tripatha solves all 40/40 queries at 52.8 ms geo-mean, including B04-03 in 2,677.9 ms where both QLever and Oxigraph timed out at 30 s, and B07 in 104.5 ms where Oxigraph timed out). <a href="https://github.com/dgreco/tripatha/blob/main/PERFORMANCE-REVIEW.md">Full BSBM tables</a>.</p>
+      <p class="score-note" style="margin-top: 22px; max-width: 78ch">Measured on 2026-12-22 (<span style="font-family: var(--mono)">v1.2.10</span>) with <span style="font-family: var(--mono)">tripatha.loader/compare-bsbm.sh</span> (-pc 28500, 10,102,032 statements, seed 808080, one engine at a time on the same 12-core macOS machine): 3 warm-up + 10 timed runs for Explore, 1 warm-up + 3 timed runs (30 s timeout) for BI. Explore omits E09 (<code>DESCRIBE</code>, where RDF4J returns symmetric CBD vs outgoing-only on QLever/Oxigraph). BI compares all 20 of 24 queries answered with identical rows across all four engines (Tripatha solves all 40/40 queries at 49.0 ms geo-mean — 48.9 ms with <code>tripatha.tx.enabled=true</code> — including B04-03 in 2.84 s where QLever, Oxigraph and Fuseki all timed out at 30 s). <a href="https://github.com/dgreco/tripatha/blob/main/PERFORMANCE-REVIEW.md">Full BSBM tables</a>.</p>
     </div>
   </section>
 
@@ -461,33 +462,33 @@ footer a:hover { color: var(--fg); }
         <article class="race-card">
           <div><h3>HTTP concurrency · 32 clients</h3><p class="sub">10.1M BSBM Explore, 55 queries, 12 s sustained</p></div>
           <div class="bars">
-            <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 100%"></div></div><span class="val">1,170 req/s</span></div>
+            <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 100%"></div></div><span class="val">1,172 req/s</span></div>
             <div class="bar"><span class="who">Oxigraph</span><div class="track"><div class="fill o" style="--w: 7.3%"></div></div><span class="val">85.3 req/s*</span></div>
             <div class="bar"><span class="who">QLever</span><div class="track"><div class="fill q" style="--w: 6.7%"></div></div><span class="val">78.3 req/s</span></div>
             <div class="bar"><span class="who">Fuseki</span><div class="track"><div class="fill f" style="--w: 2.0%"></div></div><span class="val">20.3 req/s</span></div>
           </div>
-          <p class="verdict"><em>57.6×</em> Fuseki, <em>14.9×</em> QLever with <em>0</em> errors (7.9 ms p50, 1,979 MB RSS); *Oxigraph 240,942 HTTP 500s</p>
+          <p class="verdict"><em>57.7×</em> Fuseki, <em>15.0×</em> QLever with <em>0</em> errors (7.0 ms p50, 1,916 MB RSS, <code>tx.enabled=true</code>; 1,151 req/s off); *Oxigraph 240,942 HTTP 500s</p>
         </article>
         <article class="race-card">
           <div><h3>RDF 1.2 · 35 comparable (all 40 T/O)</h3><p class="sub">3.9M triples, 900k reified <code>&lt;&lt;( s p o )&gt;&gt;</code>, geo-mean p50</p></div>
           <div class="bars">
-            <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 2.0%"></div></div><span class="val">0.64 ms</span></div>
+            <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 2.0%"></div></div><span class="val">0.66 ms</span></div>
             <div class="bar"><span class="who">Oxigraph</span><div class="track"><div class="fill o" style="--w: 26.5%"></div></div><span class="val">83.7 ms</span></div>
             <div class="bar"><span class="who">Fuseki</span><div class="track"><div class="fill f" style="--w: 100%"></div></div><span class="val">316.2 ms</span></div>
           </div>
-          <p class="verdict"><em>491×</em> vs Fuseki (0.32 vs 0.80 GB), <em>258×</em> vs Oxigraph across all 40 (0.62 vs 160.1 ms)</p>
+          <p class="verdict"><em>479×</em> vs Fuseki (0.32 vs 0.80 GB), <em>250×</em> vs Oxigraph across all 40 (0.64 vs 160.1 ms; 1.33 ms with ACIDity on)</p>
         </article>
         <article class="race-card">
           <div><h3>RDF 1.2 · 2-hop provenance (R05)</h3><p class="sub">runtime-bound <code>&lt;&lt;( ?target ?p ?o )&gt;&gt;</code> prefix narrowing</p></div>
           <div class="bars">
-            <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 2.0%"></div></div><span class="val">0.48 ms</span></div>
+            <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 2.0%"></div></div><span class="val">0.50 ms</span></div>
             <div class="bar"><span class="who">Oxigraph</span><div class="track"><div class="fill o" style="--w: 50.0%"></div></div><span class="val">15,003 ms</span></div>
             <div class="bar"><span class="who">Fuseki</span><div class="track"><div class="fill f" style="--w: 100%"></div></div><span class="val">&gt;60 s timeout</span></div>
           </div>
-          <p class="verdict"><em>&gt;125,000×</em> vs Fuseki, <em>31,558×</em> vs Oxigraph via prefix-narrowed <code>po</code> scans</p>
+          <p class="verdict"><em>&gt;120,000×</em> vs Fuseki, <em>30,006×</em> vs Oxigraph via prefix-narrowed <code>po</code> scans</p>
         </article>
       </div>
-      <p class="score-note" style="margin-top: 22px; max-width: 78ch">Concurrency (<span style="font-family: var(--mono)">tripatha.loader/compare-concurrent.sh</span>, 10.1M BSBM Explore, 3 s warm-up + 12 s timed per level, QLever <code>-j 32 -c 0B -k 0</code>, Fuseki 6.4.0 TDB2 <code>-Xms6g -Xmx6g</code>): <strong>1c</strong> Tripatha 241.2 req/s vs Oxigraph 57.8 vs QLever 47.6 vs Fuseki 18.8; <strong>8c</strong> Tripatha 937.4 vs Oxigraph 286.2 vs QLever 102.9 vs Fuseki 19.3; <strong>32c</strong> Tripatha 1,169.8 req/s (p50 7.9 ms, 0 errors, 1,979 MB RSS) vs QLever 78.3 (2,073 MB) vs Fuseki 20.3 (4,042 MB) vs Oxigraph 85.3 (240,942 HTTP 500s). RDF 1.2 (<span style="font-family: var(--mono)">tripatha.loader/compare-rdf12.sh</span>, 3.9M statements, exact row parity; QLever does not yet support RDF 1.2 triple terms): Tripatha averages 0.62 ms across all 40 (258× faster than Oxigraph's 160.1 ms) and 0.64 ms across 35 comparable (491× faster than Fuseki 6.4.0's 316.2 ms; Fuseki timed out on all 5 R05 queries). Official W3C <code>w3c/rdf-tests</code> SPARQL 1.1 &amp; 1.2 compliance: <strong>729 / 761 (95.8%)</strong> across 36 manifests (100% across 27 manifests, beating RDF4J 6.1 <code>MemoryStore</code> by +10). <a href="https://github.com/dgreco/tripatha/blob/main/PERFORMANCE-REVIEW.md">Full tables</a>.</p>
+      <p class="score-note" style="margin-top: 22px; max-width: 78ch">Concurrency (<span style="font-family: var(--mono)">v1.2.10</span>, <span style="font-family: var(--mono)">tripatha.loader/compare-concurrent.sh</span>, 10.1M BSBM Explore, 3 s warm-up + 12 s timed per level, QLever <code>-j 32 -c 0B -k 0</code>, Fuseki 6.4.0 TDB2 <code>-Xms6g -Xmx6g</code>): <strong>1c</strong> Tripatha 257.2 req/s (261.3 with <code>tx.enabled=true</code>) vs Oxigraph 57.8 vs QLever 47.6 vs Fuseki 18.8; <strong>8c</strong> Tripatha 896.4 (890.7 tx on) vs Oxigraph 286.2 vs QLever 102.9 vs Fuseki 19.3; <strong>32c</strong> Tripatha 1,150.8 req/s (<strong>1,171.6 req/s</strong> with <code>tx.enabled=true</code>, p50 7.0 ms, 0 errors, 1,916 MB RSS) vs QLever 78.3 (2,073 MB) vs Fuseki 20.3 (4,042 MB) vs Oxigraph 85.3 (240,942 HTTP 500s). RDF 1.2 (<span style="font-family: var(--mono)">tripatha.loader/compare-rdf12.sh</span>, 3.9M statements, exact row parity; QLever does not yet support RDF 1.2 triple terms): Tripatha averages 0.64 ms across all 40 (250× faster than Oxigraph's 160.1 ms) and 0.66 ms across 35 comparable (479× faster than Fuseki 6.4.0's 316.2 ms; 1.33 ms / 1.40 ms with <code>tx.enabled=true</code>). Official W3C <code>w3c/rdf-tests</code> SPARQL 1.1 &amp; 1.2 compliance: <strong>729 / 761 (95.8%)</strong> across 36 manifests (100% across 27 manifests, beating RDF4J 6.1 <code>MemoryStore</code> by +10). <a href="https://github.com/dgreco/tripatha/blob/main/PERFORMANCE-REVIEW.md">Full tables</a>.</p>
     </div>
   </section>
 
@@ -653,27 +654,27 @@ footer a:hover { color: var(--fg); }
     <div class="wrap">
       <div class="section-head">
         <p class="eyebrow">New in v1.2 · Transactional ACIDity across Accumulo, HBase &amp; RocksDB</p>
-        <h2 id="tx-title">Real rollback, crash recovery &amp; OCC — without paying a read-path tax.</h2>
-        <p>Accumulo and HBase only guarantee single-row atomicity. Tripatha v1.2 layers four opt-in ACIDity levels above the storage SPI (<code>tripatha.tx.enabled=true</code>) using native single-row CAS (<code>ConditionalWriter</code>, <code>checkAndMutate</code>) and native RocksDB snapshots — leaving bulk loaders and non-transactional reads at full speed.</p>
+        <h2 id="tx-title">Full ACIDity on RocksDB and consistent reads on clusters — with zero throughput penalty.</h2>
+        <p>Accumulo and HBase only guarantee single-row atomicity. Tripatha v1.2 layers four opt-in ACIDity levels above the storage SPI (<code>tripatha.tx.enabled=true</code>) using native single-row CAS (<code>ConditionalWriter</code>, <code>checkAndMutate</code>), native RocksDB snapshots + atomic multi-table batches, and ordered cluster seqlock reads — leaving bulk loaders and non-transactional workloads at full speed.</p>
       </div>
       <div class="race">
         <article class="race-card">
-          <div><h3>L1 · Buffered Rollback &amp; RYW</h3><p class="sub">connection-scoped <code>TransactionBuffer</code> + <code>BufferedTripleSource</code></p></div>
-          <p class="verdict"><em>0</em> dirty writes on abort</p>
-          <p class="sub">Staged adds, deletes, and clears stay in memory until <code>commit()</code>. Open transactions see exact read-your-own-writes; malformed Graph Store <code>PUT</code>s return <code>400</code> without wiping the graph.</p>
-        </article>
-        <article class="race-card">
-          <div><h3>L2 · Serialized Commit Journal</h3><p class="sub"><code>&lt;prefix&gt;txlog</code> WAL · pre-takeover + startup + periodic + <code>/admin/tx/recover</code></p></div>
+          <div><h3>L1 + L2 · Rollback &amp; Commit Journal</h3><p class="sub"><code>TransactionBuffer</code> · <code>&lt;prefix&gt;txlog</code> WAL · lease renewal &amp; fencing</p></div>
           <p class="verdict"><em>100%</em> ordered recovery</p>
-          <p class="sub">Concrete RDF 1.2 batches are durably written as <code>COMMITTED</code> before mutating <code>spo</code>/<code>po</code>/<code>osp</code>/indexes. Expired commits recover oldest-first under exclusive locks and advance versions before any new writer can take over a graph.</p>
+          <p class="sub">Staged adds, deletes, and clears stay in memory until <code>commit()</code>. Concrete RDF 1.2 batches are validated and journaled before applying, with background lease renewal, mid-apply lease fencing, and serialized oldest-first pre-takeover recovery.</p>
         </article>
         <article class="race-card">
-          <div><h3>L3 + L4a · OCC &amp; RocksDB Snapshots</h3><p class="sub"><code>graph</code> / <code>subject</code> CAS locks · RocksDB <code>IsolationLevels.SNAPSHOT</code></p></div>
-          <p class="verdict"><em>409</em> Conflict + auto-retry</p>
-          <p class="sub">Visibility-scoped version checks prevent lost updates across concurrent writers (with lock-safe recovery takeover and retries). RocksDB pins a native <code>Snapshot</code> per transaction; Accumulo and HBase keep zero read-path overhead (no multi-table reader MVCC).</p>
+          <div><h3>L3 + L4a · RocksDB Snapshot Isolation</h3><p class="sub">per-query snapshots · atomic <code>WriteBatch</code> incl. <code>CLEAR</code>/<code>DROP</code></p></div>
+          <p class="verdict"><em>1,172 req/s</em> with ACIDity on</p>
+          <p class="sub">Every query (inside or outside a transaction) reads one native <code>org.rocksdb.Snapshot</code>, and commits including <code>CLEAR</code>/<code>DROP</code> apply in one atomic <code>WriteBatch</code> (with pre-commit reader holds above 256 MB). Measured on v1.2.10: <strong>1,171.6 req/s</strong> at 32c, <strong>48.9 ms</strong> BSBM BI, <strong>1.27 ms</strong> Explore, <strong>1.86 ms</strong> LUBM, <strong>3.97 ms</strong> Search, <strong>5.07 s</strong> 1M live POST.</p>
+        </article>
+        <article class="race-card">
+          <div><h3>L3 + L4a · Cluster OCC &amp; Seqlock Reads</h3><p class="sub"><code>graph</code> / <code>subject</code> CAS locks · ordered <code>consistent-reads</code></p></div>
+          <p class="verdict"><em>409</em> Conflict · <em>0</em> torn reads</p>
+          <p class="sub">Visibility-scoped version checks prevent lost updates across tenants (with automatic retry). On Accumulo and HBase, ordered two-RPC seqlock checks over bounded O(1) active-lock/journal slots prevent half-applied reads while keeping unrelated named graphs non-blocking.</p>
         </article>
       </div>
-      <p class="score-note" style="margin-top: 18px; max-width: 82ch">Verified end-to-end across <strong>RocksDB</strong>, <strong>Apache Accumulo 2.1</strong> (<code>ConditionalWriter</code>), and <strong>Apache HBase 3.0</strong> (<code>checkAndMutate</code>) in <a href="https://github.com/dgreco/tripatha/blob/main/tripatha.sail/src/test/java/org/tripatha/rdftriplestore/TransactionIT.java"><code>TransactionIT</code></a>, <a href="https://github.com/dgreco/tripatha/blob/main/tripatha.test/src/test/java/org/tripatha/store/StoreCompareAndSetIT.java"><code>StoreCompareAndSetIT</code></a>, and <a href="https://github.com/dgreco/tripatha/blob/main/tripatha.sparql/src/test/java/org/tripatha/sparql/TransactionEndpointIT.java"><code>TransactionEndpointIT</code></a>. Inspect or repair journals via <code>GET /admin/tx/status</code> and <code>POST /admin/tx/recover</code>. See <a href="https://github.com/dgreco/tripatha/blob/main/docs/USER_MANUAL.md#75-transactions-crash-recovery--optimistic-concurrency-tripathatx">User Manual §7.5</a> and <a href="https://github.com/dgreco/tripatha/blob/main/docs/ARCH.md#94-flushing-threads-and-transactions">ARCH.md §9.4</a>.</p>
+      <p class="score-note" style="margin-top: 18px; max-width: 82ch">Verified end-to-end across <strong>RocksDB</strong>, <strong>Apache Accumulo 2.1</strong> (<code>ConditionalWriter</code>), and <strong>Apache HBase 3.0</strong> (<code>checkAndMutate</code>) in <a href="https://github.com/dgreco/tripatha/blob/main/tripatha.sail/src/test/java/org/tripatha/rdftriplestore/TransactionIT.java"><code>TransactionIT</code></a> (35 tests), <a href="https://github.com/dgreco/tripatha/blob/main/tripatha.test/src/test/java/org/tripatha/store/StoreCompareAndSetIT.java"><code>StoreCompareAndSetIT</code></a>, <a href="https://github.com/dgreco/tripatha/blob/main/tripatha.sparql/src/test/java/org/tripatha/sparql/TransactionEndpointIT.java"><code>TransactionEndpointIT</code></a>, and the multi-endpoint fault-injection harness <a href="https://github.com/dgreco/tripatha/blob/main/tripatha.loader/cluster-tx-test.py"><code>cluster-tx-test.py</code></a>. Inspect or repair journals via <code>GET /admin/tx/status</code> and <code>POST /admin/tx/recover</code>. See <a href="https://github.com/dgreco/tripatha/blob/main/docs/ARCH.md#23-transactions-and-acidity-across-backends">ARCH.md §23</a> and <a href="https://github.com/dgreco/tripatha/blob/main/docs/USER_MANUAL.md#75-transactions-crash-recovery--optimistic-concurrency-tripathatx">User Manual §7.5</a>.</p>
     </div>
   </section>
 
@@ -769,11 +770,11 @@ footer a:hover { color: var(--fg); }
       </div>
       <div class="features">
         <div class="feature"><h3>SPARQL 1.2 and RDF 1.2 + Graph UI</h3><p>Triple terms, reified and annotated statements, and directional language literals on every backend — verified across <strong>2,105 official W3C tests</strong> (<strong>2,017/2,105, 95.8%</strong> end-to-end, beating RDF4J 6.1's baseline by +10; <strong>0 storage deltas</strong> on RDF 1.1/1.2, 33/50 manifests at 100%) — plus an interactive <strong>RDF 1.2 Graph</strong> tab in the web UI with right-click node/edge expansion.</p></div>
-        <div class="feature"><h3>Text and GeoSPARQL</h3><p><code>text:matches</code> (phrases, boolean, prefix) and <code>geof:</code> filters, sped up <strong>32.9×</strong> overall (3.8 vs 123.9 ms under O55a cost-based text cardinality: up to 169× on GeoSPARQL, 88× on hybrid text+geo, and 103× on full-text) with cell-level visibility labels.</p></div>
-        <div class="feature"><h3>Inference at query time</h3><p>OWL and RDFS rewrites over an ontology loaded in memory, with nothing materialized — on a 2.91M LUBM benchmark, all 40 queries average 2.0 ms geo-mean (0.46–5.6 ms on 7 of 8 reasoning shapes, 139.5 ms for 300k inferred <code>COUNT</code>).</p></div>
+        <div class="feature"><h3>Text and GeoSPARQL</h3><p><code>text:matches</code> (phrases, boolean, prefix) and <code>geof:</code> filters, sped up <strong>31–33×</strong> overall (4.0 vs 126.1 ms under O55a cost-based text cardinality: up to 160× on GeoSPARQL, 81× on hybrid text+geo, and 102× on full-text; <strong>3.97 ms</strong> with ACIDity on) with cell-level visibility labels.</p></div>
+        <div class="feature"><h3>Inference at query time</h3><p>OWL and RDFS rewrites over an ontology loaded in memory, with nothing materialized — on a 2.91M LUBM benchmark, all 40 queries average <strong>1.85 ms</strong> geo-mean (<strong>1.86 ms</strong> with ACIDity on; 0.34–5.63 ms on 7 of 8 reasoning shapes, 138.1 ms for 300k inferred <code>COUNT</code>).</p></div>
         <div class="feature"><h3>Spark 4.2 DataSource V2 (O12)</h3><p>Read and write RDF 1.1/1.2 quads directly from Spark SQL &amp; DataFrames via <code>format("tripatha")</code> over HBase, Accumulo, or RocksDB with split-aligned parallel partitions, <code>po</code>/<code>osp</code> predicate pushdown, and server-side visibility <code>auths</code> (validated live at 134k rows/s on 8-RS HBase and 96k rows/s on 8-TS Accumulo).</p></div>
         <div class="feature"><h3>OIDC/JWT, multi-tenant &amp; Helm</h3><p>Pure-JDK OIDC/JWT bearer auth (RS256–RS512/ES256–ES512 JWKS) and named multi-tenant API keys binding callers to cell-level visibility, write stamping, cache isolation, and <code>/admin/**</code> RBAC; structured JSON audit logging; <code>POST /admin/compact</code>; SSRF-hardened <code>SERVICE</code> federation; OpenAPI 3.1 + <code>/docs</code>; SHACL; hot-backups; Grafana; and OCI Helm chart.</p></div>
-        <div class="feature"><h3>Transactional ACIDity (v1.2)</h3><p>Opt-in <code>tripatha.tx.enabled=true</code> delivers buffered <code>rollback()</code> + read-your-own-writes, crash-safe <code>&lt;prefix&gt;txlog</code> WAL recovery (<code>/admin/tx/status</code> &amp; <code>/admin/tx/recover</code>), visibility-scoped <code>graph</code>/<code>subject</code> OCC (<code>409 Conflict</code> + retry, atomic GSP <code>PUT</code>), and native RocksDB <code>Snapshot</code> isolation — with zero read-path penalty on Accumulo and HBase.</p></div>
+        <div class="feature"><h3>Transactional ACIDity (v1.2.10)</h3><p>Opt-in <code>tripatha.tx.enabled=true</code> delivers buffered <code>rollback()</code> + read-your-own-writes, crash-safe <code>&lt;prefix&gt;txlog</code> WAL recovery with lease renewal &amp; fencing, visibility-scoped <code>graph</code>/<code>subject</code> OCC, native RocksDB per-query &amp; per-transaction <code>Snapshot</code> isolation with atomic <code>CLEAR</code>/<code>DROP</code>, and ordered cluster seqlock consistent reads on Accumulo &amp; HBase.</p></div>
         <div class="feature"><h3>Java, Python, TypeScript &amp; Homebrew</h3><p>Connect remotely via pure RDF4J 6.1 (<code>examples/rdf4j-remote/</code>), embed the Sail in Java 25, install natively via Homebrew (<code>deploy/homebrew/tripatha.rb</code>), or use Python (GraphRAG + PySpark) and TypeScript examples.</p></div>
       </div>
     </div>
@@ -889,28 +890,28 @@ tripatha.standalone/target/tripatha -Xms4g -Xmx4g \
     }
   });
 
-  /* ---- the 20 templates ---- */
+  /* ---- the 20 WatDiv templates: [Tripatha, QLever, Oxigraph, Fuseki, description] ---- */
   var T = {
-    L1: [0.5, 3.5, 0.5, "2 or 3 rows: a short path"], L2: [9.3, 4.5, 11.6, "227 rows"], L3: [0.4, 1.6, 0.4, "23 to 52 rows"],
-    L4: [1.4, 2.8, 1.6, "51 to 62 rows"], L5: [7.4, 6.5, 11.8, "258 rows"],
-    S1: [1.0, 85.7, 1.0, "a nine-pattern star, 4 to 16 rows"], S2: [0.8, 2.7, 1.3, "14 to 38 rows"], S3: [5.4, 5.4, 4.4, "0 to 321 rows"],
-    S4: [3.5, 2.6, 39.9, "0 to 2 rows"], S5: [0.4, 5.2, 3.1, "no rows"], S6: [1.9, 2.1, 1.2, "0 to 10 rows"], S7: [0.2, 3.8, 0.2, "no rows"],
-    F1: [2.7, 8.1, 6.4, "0 to 10 rows"], F2: [0.5, 23.9, 0.4, "0 to 10 rows"], F3: [1.3, 8.2, 0.7, "1 to 14 rows"],
-    F4: [3.8, 46.8, 2.0, "0 to 21 rows"], F5: [1.3, 8.0, 1.2, "23 to 61 rows"],
-    C1: [12.0, 20.1, 12.3, "38 rows"], C2: [41.8, 34.8, 239.3, "1 row"], C3: [341.7, 216.8, 16123.4, "406,156 rows, the largest answer of the benchmark"]
+    L1: [0.5, 3.7, 0.4, 1.2, "2 or 3 rows: a short path"], L2: [4.2, 5.1, 14.2, 4.6, "227 rows"], L3: [0.4, 2.0, 0.4, 0.9, "23 to 52 rows"],
+    L4: [1.3, 3.2, 1.8, 1.6, "51 to 62 rows"], L5: [7.1, 7.7, 12.6, 7.8, "258 rows"],
+    S1: [0.7, 99.8, 1.1, 1.3, "a nine-pattern star, 4 to 16 rows"], S2: [0.8, 3.2, 1.4, 1.1, "14 to 38 rows"], S3: [4.8, 5.6, 4.7, 1.6, "0 to 321 rows"],
+    S4: [4.0, 2.8, 41.9, 10.7, "0 to 2 rows"], S5: [0.5, 5.7, 3.1, 1.3, "no rows"], S6: [1.6, 2.4, 1.2, 1.0, "0 to 10 rows"], S7: [0.2, 3.9, 0.2, 0.5, "no rows"],
+    F1: [1.9, 8.5, 6.7, 3.0, "0 to 10 rows"], F2: [0.5, 25.7, 0.4, 0.7, "0 to 10 rows"], F3: [1.1, 9.0, 0.7, 0.8, "1 to 14 rows"],
+    F4: [3.3, 50.9, 2.2, 1.7, "0 to 21 rows"], F5: [1.2, 8.8, 1.3, 1.0, "23 to 61 rows"],
+    C1: [12.4, 22.2, 14.9, 6.5, "38 rows"], C2: [29.7, 39.1, 254.8, 78.1, "1 row"], C3: [254.6, 223.2, 16792.3, 2725.6, "406,156 rows, the largest answer of the benchmark"]
   };
-  var engines = [["Tripatha", "t", 0], ["QLever", "q", 1], ["Oxigraph", "o", 2]];
+  var engines = [["Tripatha", "t", 0], ["QLever", "q", 1], ["Oxigraph", "o", 2], ["Fuseki", "f", 3]];
   function fmt(v) { return (v >= 1000 ? v.toLocaleString("en-US", { maximumFractionDigits: 1 }) : v.toFixed(1)) + " ms"; }
   function winnerOf(id) {
-    var r = T[id], best = Math.min(r[0], r[1], r[2]);
+    var r = T[id], best = Math.min(r[0], r[1], r[2], r[3]);
     return engines.filter(function (e) { return r[e[2]] === best; });
   }
   var buttons = [];
   function show(id) {
     var r = T[id];
     document.getElementById("d-id").textContent = id;
-    document.getElementById("d-what").textContent = r[3];
-    var max = Math.max(r[0], r[1], r[2]);
+    document.getElementById("d-what").textContent = r[4];
+    var max = Math.max(r[0], r[1], r[2], r[3]);
     var rows = engines.slice().sort(function (a, b) { return r[a[2]] - r[b[2]]; }).map(function (e) {
       var w = Math.max(2, (r[e[2]] / max) * 100);
       return '<div class="bar' + (e[1] === "t" ? " us" : "") + '"><span class="who">' + e[0] + '</span><div class="track"><div class="fill ' + e[1] +
@@ -938,37 +939,37 @@ tripatha.standalone/target/tripatha -Xms4g -Xmx4g \
   });
   show("C3");
 
-  /* ---- BSBM templates (Explore + BI) ---- */
+  /* ---- BSBM templates (Explore + BI): [Tripatha, QLever, Oxigraph, Fuseki, description] ---- */
   var B = {
-    E01: [0.7, 5.9, 0.8, "3-pattern star + numeric range FILTER + ORDER BY LIMIT 10"],
-    E02: [0.9, 8.9, 0.7, "15-pattern product lookup with 3 OPTIONAL attributes"],
-    E03: [0.8, 7.5, 1.5, "2 numeric range FILTERs + OPTIONAL !BOUND negation"],
-    E04: [0.9, 15.1, 1.2, "UNION of two range-filtered product stars, OFFSET 5 LIMIT 10"],
-    E05: [12.6, 10.1, 37.2, "product similarity join with 2 arithmetic range FILTERs (2.95× vs Oxigraph)"],
-    E06: [19.4, 31.3, 134.8, "REGEX filter pushed before 28,500 product joins (1.61× vs QLever, 6.95× vs Oxigraph)"],
-    E07: [1.0, 49.0, 0.8, "nested OPTIONAL offers and reviews with date range FILTER"],
-    E08: [0.5, 19.4, 0.6, "4 OPTIONAL ratings + langMatches + ORDER BY DESC LIMIT 20"],
-    E10: [0.7, 83.7, 0.7, "deliveryDays <= 3 + date FILTER + ORDER BY xsd:double (119.6× vs QLever)"],
-    E11: [0.3, 2.7, 0.4, "unbound-predicate UNION around one offer"],
-    E12: [0.5, 6.5, 0.3, "CONSTRUCT 8-triple product-offer export"],
-    B01: [262.1, 15.4, 1771.2, "top product types by review count across two countries (6.76× faster than Oxigraph; 208.4 ms across all 5 B01 instances via O55b calibrated small-PO semi-joins)"],
-    B02: [8.9, 91.8, 13774.6, "top products sharing the most features (8.9 ms: 10.3× vs QLever, 1,544× vs Oxigraph)"],
-    B03: [46.6, 6.4, 2312.9, "month-over-month review growth ratio (49.7× faster than Oxigraph via bounded xsd:date ranges)"],
-    B04: [14.5, 220.2, 621.6, "feature price-premium ratio (15.2× faster than QLever, 43.0× faster than Oxigraph via adaptive hash EXISTS + Yan & Larson eager partial GROUP BY; also solves B04-03 in 2.68 s)"],
-    B05: [11.0, 25.1, 16.1, "country-level product ratings with multi-key FastGroupStep (2.28× vs QLever, 1.46× vs Oxigraph)"],
-    B06: [12.4, 13.5, 7.7, "reviewers scoring >1.5× producer average (4-way UNION + HAVING; beats QLever)"],
-    B08: [1195.3, 354.2, 3019.2, "vendor cheap-to-expensive offer ratio (2.53× faster than Oxigraph; 418.2 ms across all 5 B08 queries)"]
+    E01: [0.8, 5.9, 0.8, 1.9, "3-pattern star + numeric range FILTER + ORDER BY LIMIT 10"],
+    E02: [1.1, 8.9, 0.7, 2.2, "15-pattern product lookup with 3 OPTIONAL attributes"],
+    E03: [0.8, 7.5, 1.5, 1.9, "2 numeric range FILTERs + OPTIONAL !BOUND negation"],
+    E04: [1.0, 15.1, 1.2, 1.5, "UNION of two range-filtered product stars, OFFSET 5 LIMIT 10"],
+    E05: [15.2, 10.1, 37.2, 498.4, "product similarity join with 2 arithmetic range FILTERs (2.45× vs Oxigraph, 32.8× vs Fuseki)"],
+    E06: [21.2, 31.3, 134.8, 27.4, "REGEX filter pushed before 28,500 product joins (1.29× vs Fuseki, 1.48× vs QLever, 6.36× vs Oxigraph)"],
+    E07: [1.2, 49.0, 0.8, 1.4, "nested OPTIONAL offers and reviews with date range FILTER"],
+    E08: [0.8, 19.4, 0.6, 0.9, "4 OPTIONAL ratings + langMatches + ORDER BY DESC LIMIT 20"],
+    E10: [0.8, 83.7, 0.7, 0.8, "deliveryDays <= 3 + date FILTER + ORDER BY xsd:double (105× vs QLever)"],
+    E11: [0.4, 2.7, 0.4, 0.6, "unbound-predicate UNION around one offer"],
+    E12: [0.7, 6.5, 0.3, 1.0, "CONSTRUCT 8-triple product-offer export"],
+    B01: [206.5, 15.4, 1771.2, 566.8, "top product types by review count across two countries (8.58× faster than Oxigraph, 2.74× vs Fuseki)"],
+    B02: [9.9, 91.8, 13774.6, 2870.9, "top products sharing the most features (9.3× vs QLever, 290× vs Fuseki, 1,391× vs Oxigraph)"],
+    B03: [39.9, 6.4, 2312.9, 647.3, "month-over-month review growth ratio (58.0× faster than Oxigraph, 16.2× vs Fuseki via bounded xsd:date ranges)"],
+    B04: [14.9, 220.2, 621.6, 606.1, "feature price-premium ratio (14.8× vs QLever, 40.7× vs Fuseki, 41.7× vs Oxigraph; also solves B04-03 in 2.84 s)"],
+    B05: [10.4, 25.1, 16.1, 15.3, "country-level product ratings with multi-key FastGroupStep (2.41× vs QLever, 1.55× vs Oxigraph, 1.47× vs Fuseki)"],
+    B06: [12.8, 13.5, 7.7, 7.0, "reviewers scoring >1.5× producer average (4-way UNION + HAVING; beats QLever)"],
+    B08: [1073.8, 354.2, 3019.2, 2246.2, "vendor cheap-to-expensive offer ratio (2.81× vs Oxigraph, 2.09× vs Fuseki)"]
   };
   var bsbmButtons = [];
   function bsbmWinnerOf(id) {
-    var r = B[id], best = Math.min(r[0], r[1], r[2]);
+    var r = B[id], best = Math.min(r[0], r[1], r[2], r[3]);
     return engines.filter(function (e) { return r[e[2]] === best; });
   }
   function showBsbm(id) {
     var r = B[id];
     document.getElementById("bd-id").textContent = id;
-    document.getElementById("bd-what").textContent = r[3];
-    var max = Math.max(r[0], r[1], r[2]);
+    document.getElementById("bd-what").textContent = r[4];
+    var max = Math.max(r[0], r[1], r[2], r[3]);
     var rows = engines.slice().sort(function (a, b) { return r[a[2]] - r[b[2]]; }).map(function (e) {
       var w = Math.max(2, (r[e[2]] / max) * 100);
       return '<div class="bar' + (e[1] === "t" ? " us" : "") + '"><span class="who">' + e[0] + '</span><div class="track"><div class="fill ' + e[1] +
