@@ -132,16 +132,17 @@ final class RocksCellWriter implements CellWriter {
     }
 
     @Override
-    public void deleteVisible(final String table, final Collection<KeyRange> given, final ScanSpec spec) {
+    public long deleteVisible(final String table, final Collection<KeyRange> given, final ScanSpec spec) {
         if (!atomic) {
             throw new IllegalStateException("No atomic commit is open");
         }
         final List<KeyRange> ranges = List.copyOf(given);
         if (ranges.isEmpty()) {
-            return;
+            return Long.MIN_VALUE;
         }
         final org.rocksdb.ColumnFamilyHandle cf = database.family(table);
         final Runnable done = TracedScans.started("BatchDeleter", table, ranges, spec, RocksStore.describe(spec));
+        long maxDeletedTs = Long.MIN_VALUE;
         try (RocksScan cells = new RocksScan(database, table, ranges, spec)) {
             // The scan reads the stored cells only: first those of this commit, still in the batch.
             final Map<ByteBuffer, Long> unstored = own == null ? null : own.get(table);
@@ -149,8 +150,12 @@ final class RocksCellWriter implements CellWriter {
                 final boolean counters = database.isCounters(table);
                 for (final Map.Entry<ByteBuffer, Long> cell : unstored.entrySet()) {
                     final byte[] key = cell.getKey().array();
-                    if (cell.getValue() != null && cells.selects(key,
-                            counters ? RocksCodec.counter(0) : RocksCodec.value(cell.getValue(), new byte[0]))) {
+                    final Long ts = cell.getValue();
+                    if (ts != null && cells.selects(key,
+                            counters ? RocksCodec.counter(0) : RocksCodec.value(ts, new byte[0]))) {
+                        if (!counters && ts > maxDeletedTs) {
+                            maxDeletedTs = ts;
+                        }
                         batch.delete(cf, key);
                         approxBytes += key.length + 16L;
                         cell.setValue(null);
@@ -160,6 +165,10 @@ final class RocksCellWriter implements CellWriter {
             long deleted = 0;
             while (cells.hasNext()) {
                 final Cell c = cells.next();
+                final long ts = c.timestamp();
+                if (ts > maxDeletedTs) {
+                    maxDeletedTs = ts;
+                }
                 final byte[] key = RocksCodec.key(c.row(), c.family(), c.qualifier(), c.visibility());
                 batch.delete(cf, key);
                 approxBytes += key.length + 16L;
@@ -168,6 +177,7 @@ final class RocksCellWriter implements CellWriter {
                 }
                 writeIfFull();
             }
+            return maxDeletedTs;
         } catch (final RocksDBException e) {
             throw new RyaDAOException(e);
         } finally {

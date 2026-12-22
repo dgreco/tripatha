@@ -50,8 +50,12 @@ public interface CellWriter extends AutoCloseable {
         flush();
     }
 
-    /** {@link Store#deleteVisible} as part of the commit {@link #beginAtomic} started. */
-    default void deleteVisible(final String table, final java.util.Collection<KeyRange> ranges, final ScanSpec spec) {
+    /**
+     * {@link Store#deleteVisibleReturningMaxTimestamp} as part of the commit {@link #beginAtomic}
+     * started, returning the highest timestamp of any deleted cell (or {@link Long#MIN_VALUE} if
+     * none were deleted).
+     */
+    default long deleteVisible(final String table, final java.util.Collection<KeyRange> ranges, final ScanSpec spec) {
         throw new UnsupportedOperationException("No atomic commit is open");
     }
 
