@@ -33,6 +33,28 @@ public interface CellWriter extends AutoCloseable {
     default void discard() {
     }
 
+    /**
+     * Starts a commit that readers see all of, or nothing of, and that a crash leaves whole or
+     * absent. Writes buffered before it are flushed first. Until {@link #endAtomic()} or
+     * {@link #discard()}, {@link #flush()} does nothing.
+     *
+     * @param readsOwnWrites whether a delete of this commit may concern a cell written earlier in it
+     * @return {@code false} when the backend can't: writes then go on as before
+     */
+    default boolean beginAtomic(final boolean readsOwnWrites) {
+        return false;
+    }
+
+    /** Stores the writes since {@link #beginAtomic} as one. */
+    default void endAtomic() {
+        flush();
+    }
+
+    /** {@link Store#deleteVisible} as part of the commit {@link #beginAtomic} started. */
+    default void deleteVisible(final String table, final java.util.Collection<KeyRange> ranges, final ScanSpec spec) {
+        throw new UnsupportedOperationException("No atomic commit is open");
+    }
+
     /** Flushes, then releases the writer. */
     @Override
     void close();
