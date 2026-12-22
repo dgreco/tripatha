@@ -343,7 +343,14 @@ final class TransactionBuffer {
                 }
             }
         }
-        final long commitTs = Math.max(System.currentTimeMillis(), maxDeletedTs + 1L);
+        // Above everything deleted there, also by earlier commits of servers whose clocks are ahead:
+        // on Accumulo and HBase a delete hides a cell written later with a lower timestamp.
+        final Set<RyaIRI> addedGraphs = new LinkedHashSet<>();
+        for (final int idx : addEntryIndices) {
+            addedGraphs.add(((TxBatch.Add) entries.get(idx)).statement().getContext());
+        }
+        final long commitTs = Math.max(System.currentTimeMillis(),
+                Math.max(maxDeletedTs, dao.txCoordinator().journal().maxDeletedTimestamp(addedGraphs)) + 1L);
         for (final int idx : addEntryIndices) {
             final TxBatch.Add add = (TxBatch.Add) entries.get(idx);
             add.statement().setTimestamp(commitTs);

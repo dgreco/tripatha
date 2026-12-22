@@ -93,6 +93,17 @@ public record TxBatch(
         return max;
     }
 
+    /** The graphs this batch adds statements to; {@code null} stands for the default graph. */
+    public Set<RyaIRI> addedGraphs() {
+        final Set<RyaIRI> graphs = new LinkedHashSet<>();
+        for (final Entry entry : entries) {
+            if (entry instanceof Add add) {
+                graphs.add(add.statement().getContext());
+            }
+        }
+        return graphs;
+    }
+
     /**
      * Returns a batch identical to this one except every {@link Add} entry whose timestamp is
      * below {@code minTimestamp} is stamped with {@code minTimestamp}. {@link Delete} entries keep

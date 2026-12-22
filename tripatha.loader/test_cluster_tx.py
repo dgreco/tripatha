@@ -65,13 +65,14 @@ def serve(port, path, bug):
         rows = [(g, s, p, int(o) if o.isdigit() else o.strip('"')) for g, body in re.findall(r"GRAPH <(.*?)> \{(.*?)\}", data)
                 for s, p, o in re.findall(r"<(.*?)> <(.*?)> (\"[^\"]*\"|\d+)", body)]
         begin()
-        db.executemany("DELETE FROM t WHERE g=?", [(g,) for g in graphs])
+        replaced = db.executemany("DELETE FROM t WHERE g=?", [(g,) for g in graphs]).rowcount > 0
+        if bug == "recovery" and replaced and rows and random.random() < 0.3:  # recovered without its rows
+            commit()
+            return 503
         if graphs and rows:
-            time.sleep(0.05)  # long enough to be hit by a fault
             if bug == "torn":
-                commit()
-                time.sleep(0.02)
-                begin()
+                Path(f"{path}.torn").write_text(f"{rows[0][2]}\t{time.time() + 0.05}\n")
+            time.sleep(0.05)  # long enough to be hit by a fault
         db.executemany("INSERT INTO t VALUES(?,?,?,?)", rows)
         commit()
         return 204
@@ -80,6 +81,13 @@ def serve(port, path, bug):
         graph = (re.search(r"GRAPH <(.*?)>", text) or re.search(r"\?g = <(.*?)>", text) or [None, None])[1]
         if "MIN(?v)" in text:
             predicate = re.search(r"\?s <(.*?)>", text)[1]
+            if bug == "torn":
+                try:
+                    p_torn, until = Path(f"{path}.torn").read_text().strip().split("\t")
+                    if p_torn == predicate and time.time() < float(until):
+                        return [{"n": 0}]
+                except (OSError, ValueError):
+                    pass
             n, lo, hi = db.execute("SELECT COUNT(*), MIN(o), MAX(o) FROM t WHERE p=?", (predicate,)).fetchone()
             return [{"n": n, "lo": lo, "hi": hi} if n else {"n": 0}]
         if "COUNT(?op)" in text:
@@ -164,7 +172,8 @@ class ClusterTxTest(unittest.TestCase):
 
     def test_each_broken_guarantee_is_reported(self):
         for bug, kind in (("torn", "half-applied commit visible"), ("lost", "lost update"), ("twice", "update applied twice"),
-                          ("refused", "refused update applied"), ("stale", "confirmed update not visible")):
+                          ("refused", "refused update applied"), ("stale", "confirmed update not visible"),
+                          ("recovery", "half-applied commit left in the store")):
             with self.subTest(bug):
                 code, report, text = self.check(bug)
                 self.assertEqual(1, code, text)

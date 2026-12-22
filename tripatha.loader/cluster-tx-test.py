@@ -23,7 +23,9 @@ are injected while commits are running. Every result is checked:
             means one that ran twice. Every confirmed update must be there, every refused one must not.
   ledgers   Each update replaces two graphs with rows that carry one generation number. A reader
             must never see two generations, a missing row or an older generation than the last
-            confirmed one.
+            confirmed one. After a commit with an unknown outcome, and after a wrong read, nothing
+            more is written there until the stored rows were checked: the next commit would replace
+            what recovery lost.
 
 It then times DROP GRAPH with transactions on, and the cost of consistent reads.
 
@@ -352,6 +354,7 @@ class Ledger:
         self.predicate, self.rows = f"{ROOT}{run}:generation:{i}", rows
         self.lock = threading.Lock()
         self.outcomes, self.confirmed, self.times = {}, 0, []
+        self.suspect = False  # to be inspected before the next commit
 
     def text(self, generation):
         def graph(name):
@@ -367,6 +370,7 @@ class Ledger:
         outcome, detail = endpoint.update(self.text(generation))
         with self.lock:
             self.outcomes[generation] = outcome
+            self.suspect |= outcome == UNKNOWN
             if outcome == OK:
                 self.confirmed = generation
                 self.times.append(time.monotonic() - began)
@@ -388,14 +392,48 @@ class Ledger:
         check.add("reads checked")
         self.judge(rows, confirmed, endpoint, check)
 
-    def judge(self, rows, confirmed, endpoint, check, stored=False):
+    def wrong(self, rows, confirmed, endpoint):
+        """Which guarantee the answer breaks, as (names, detail), or None."""
         row = rows[0] if rows else {}
         n, lo, hi = row.get("n", 0), row.get("lo"), row.get("hi")
         seen = f"{n} of {2 * self.rows} rows, generations {lo} to {hi}, in {self.a} and b through {endpoint.url}"
         if n != 2 * self.rows or lo != hi:
-            return check.fail(HALF[stored], seen)
+            return HALF, seen
         if lo < confirmed:
-            check.fail(STALE[stored], f"generation {confirmed} was confirmed before the read; saw {seen}")
+            return STALE, f"generation {confirmed} was confirmed before the read; saw {seen}"
+        return None
+
+    def inspect(self, endpoints, check, stop, seconds):
+        """Checks the stored rows while nothing writes them. Wrong answers count once they last {seconds}."""
+        self.suspect = False
+        began, first_wrong, tries = time.monotonic(), None, 0
+        while not stop.is_set():  # at the end of the run, verify() does the same
+            endpoint = endpoints[tries % len(endpoints)]
+            tries += 1
+            rows, why = endpoint.select(self.query(tries % 2 == 0))
+            now = time.monotonic()
+            if rows is not None:
+                problem = self.wrong(rows, self.confirmed, endpoint)
+                if not problem:
+                    return check.add("ledger checks before the next commit")
+                first_wrong = first_wrong or now
+                if now - first_wrong >= seconds:
+                    names, seen = problem
+                    check.add("ledger checks before the next commit")
+                    return check.fail(names[1], f"still so {now - first_wrong:.0f} s later, with nothing writing there: {seen}")
+            elif now - began > seconds + 180:
+                return check.sample("ledger checks without an answer", why)
+            stop.wait(0.5)
+
+    def judge(self, rows, confirmed, endpoint, check, stored=False):
+        problem = self.wrong(rows, confirmed, endpoint)
+        if problem:
+            self.suspect = True
+            check.fail(problem[0][stored], problem[1])
+            if problem[0] is HALF:
+                return
+        lo = rows[0]["lo"]
+        seen = f"generation {lo} in {self.a} and b through {endpoint.url}"
         with self.lock:
             refused = self.outcomes.get(lo) == REFUSED
         if refused:
@@ -450,6 +488,10 @@ class Workload:
         self.stop.wait(rng.uniform(0, 0.2))
 
     def ledger(self, number, rng):
+        if self.ledgers[number].suspect:
+            self.ledgers[number].inspect(self.endpoints, self.check, self.stop, self.options.lease)
+            if self.stop.is_set():
+                return  # leave the rows as they are for the final check
         i = rng.randrange(len(self.endpoints))
         with self.lock:
             self.in_flight[number] = (i, time.monotonic())
@@ -867,7 +909,7 @@ def show(report, out):
     for reason in report["reasons"]:
         print(f"  - {reason}")
     if report["only_reads_were_wrong"]:
-        print("  Only reads during the load were wrong. After recovery the stored data was correct.")
+        print("  Only reads during the load were wrong. Every check of the stored data passed.")
     if "counts" in report:
         c = report["counts"]
         for kind in ("counter", "ledger"):
@@ -878,6 +920,8 @@ def show(report, out):
         print(f"  reads: {c.get('reads checked', 0):,} checked, {c.get('reads refused or failed', 0):,} refused or failed")
         print(f"  faults: {len(report['faults'])}, {sum(f['during_commit'] for f in report['faults'])} during a commit "
               f"({', '.join(f'{n} x {k}' for k, n in Counter(f['kind'] for f in report['faults']).items())})")
+        print(f"  ledgers checked again before the next commit, after an unknown outcome or a wrong read: "
+              f"{c.get('ledger checks before the next commit', 0):,}")
         if report["ledger_commit_seconds"]:
             print(f"  replacing two graphs took {report['ledger_commit_seconds']['p50']} s (median), {report['ledger_commit_seconds']['max']} s at most")
     if "drop" in report:
