@@ -38,8 +38,8 @@ import org.apache.hadoop.hbase.client.RetriesExhaustedWithDetailsException;
 import org.apache.hadoop.hbase.security.visibility.CellVisibility;
 
 import org.tripatha.api.persist.RyaDAOException;
+import org.tripatha.store.LostWrites;
 import org.tripatha.store.spi.CellWriter;
-import org.tripatha.store.spi.LostWrites;
 import org.tripatha.store.spi.RowMutation;
 import org.tripatha.store.spi.TableWriter;
 import org.tripatha.store.spi.WriterOptions;
