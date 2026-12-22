@@ -286,7 +286,16 @@ jobs:
           helm lint deploy/helm/tripatha
           helm package deploy/helm/tripatha --version "$VER" --app-version "$VER" -d /tmp/helm
           echo "$GITHUB_TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          helm push "/tmp/helm/tripatha-${VER}.tgz" "oci://ghcr.io/${REPO_LOWER}/charts"
+          for attempt in 1 2 3 4 5; do
+            if helm push "/tmp/helm/tripatha-${VER}.tgz" "oci://ghcr.io/${REPO_LOWER}/charts"; then
+              break
+            fi
+            if [ "$attempt" -eq 5 ]; then
+              exit 1
+            fi
+            echo "helm push attempt ${attempt} failed (transient GHCR OCI error); retrying in $((attempt * 5))s..."
+            sleep $((attempt * 5))
+          done
 
   publish-release:
     name: Attach artifacts to GitHub Release
