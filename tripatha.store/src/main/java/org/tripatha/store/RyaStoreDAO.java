@@ -132,6 +132,8 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
     private IndexManager indexes;
     private volatile TxCoordinator txCoordinator;
     private java.util.concurrent.ScheduledExecutorService txRecoveryScheduler;
+    /** Whether {@link #applyTxBatch} is running and its backend stores the whole commit at once. */
+    private boolean atomicCommit;
     /** Optional test-only hook invoked after buffering mutations in {@link #applyTxBatch} and before flush. */
     private volatile Runnable beforeTxFlushHook;
     /** Whether the store's datatype markers are complete: it was created by code that writes them. */
@@ -743,7 +745,8 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
     }
 
     /**
-     * Applies a concrete transactional batch in exact arrival order and flushes all tables.
+     * Applies a concrete transactional batch in exact arrival order and flushes all tables. Where
+     * the backend can ({@link CellWriter#beginAtomic}), it becomes visible all at once.
      *
      * @param batch concrete adds, deletes, and graph clears
      * @param aconf connection configuration (auths for graph clears)
@@ -765,6 +768,7 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
         try {
             org.tripatha.store.tx.TxLeaseFence.checkBeforeWrite();
             indexes.checkCurrent();
+            atomicCommit = writer.beginAtomic(removesAfterWriting(batch));
             for (final TxBatch.Entry entry : batch.entries()) {
                 org.tripatha.store.tx.TxLeaseFence.checkFast();
                 switch (entry) {
@@ -837,7 +841,11 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
                 hook.run();
             }
             org.tripatha.store.tx.TxLeaseFence.checkBeforeWrite();
-            writer.flush();
+            if (atomicCommit) {
+                writer.endAtomic();
+            } else {
+                writer.flush();
+            }
         } catch (final Throwable e) {
             writer.discard();
             indexes.discardCounts();
@@ -848,6 +856,31 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
                 throw err;
             }
             throw new RyaDAOException(e);
+        } finally {
+            atomicCommit = false;
+        }
+    }
+
+    /** Whether the batch clears a graph after another write, or deletes a statement after an add. */
+    private static boolean removesAfterWriting(final TxBatch batch) {
+        boolean added = false;
+        boolean wrote = false;
+        for (final TxBatch.Entry entry : batch.entries()) {
+            if ((entry instanceof TxBatch.Clear && wrote) || (entry instanceof TxBatch.Delete && added)) {
+                return true;
+            }
+            added |= entry instanceof TxBatch.Add;
+            wrote |= !(entry instanceof TxBatch.Clear);
+        }
+        return false;
+    }
+
+    /** Deletes what the spec selects: within the commit being applied if it is atomic, at once otherwise. */
+    private void deleteVisible(final String table, final List<KeyRange> ranges, final ScanSpec spec) {
+        if (atomicCommit) {
+            writer.deleteVisible(table, ranges, spec);
+        } else {
+            store.deleteVisible(table, ranges, spec, writerOptions);
         }
     }
 
@@ -929,7 +962,7 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
                     for (final RyaIRI graph : graphs) {
                         final ScanSpec postings = ScanSpec.builder(auths).threads(NUM_THREADS)
                                 .qualifierRegex(EntityIndex.graphQualifierRegex(graph)).build();
-                        store.deleteVisible(tables.getEntity(), List.of(KeyRange.all()), postings, writerOptions);
+                        deleteVisible(tables.getEntity(), List.of(KeyRange.all()), postings);
                     }
                 }
                 final ScanSpec.Builder statements = ScanSpec.builder(auths).threads(NUM_THREADS);
@@ -941,7 +974,7 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
                 final ScanSpec statementSpec = statements.build();
                 for (final String table : statementTables) {
                     org.tripatha.store.tx.TxLeaseFence.checkBeforeWrite();
-                    store.deleteVisible(table, List.of(KeyRange.all()), statementSpec, writerOptions);
+                    deleteVisible(table, List.of(KeyRange.all()), statementSpec);
                 }
                 final List<KeyRange> markerRows = new ArrayList<>();
                 if (all) {
@@ -955,7 +988,7 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
                 }
                 final ScanSpec plain = ScanSpec.builder(auths).threads(NUM_THREADS).build();
                 if (!markerRows.isEmpty()) {
-                    store.deleteVisible(tables.getGraphs(), markerRows, plain, writerOptions);
+                    deleteVisible(tables.getGraphs(), markerRows, plain);
                 }
                 if (all) {
                     // Everything visible is gone, so are the counters for it. Not the datatype
@@ -965,10 +998,10 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
                         counters.family(utf8(family));
                     }
                     counters.family(ValueHistograms.FAMILY_BYTES);
-                    store.deleteVisible(tables.getEval(), List.of(KeyRange.all()), counters.build(), writerOptions);
+                    deleteVisible(tables.getEval(), List.of(KeyRange.all()), counters.build());
                     // So are the text index's posting counts (O6). A drop of some graphs leaves them, as the counters above.
                     if (store.tables().exists(tables.getTextCount())) {
-                        store.deleteVisible(tables.getTextCount(), List.of(KeyRange.all()), plain, writerOptions);
+                        deleteVisible(tables.getTextCount(), List.of(KeyRange.all()), plain);
                     }
                 }
             }
@@ -999,21 +1032,18 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
                     }
                 }
                 final List<RyaIRI> graphs = new ArrayList<>();
-                boolean removedStale = false;
+                final List<Cell> stale = new ArrayList<>();
                 for (final Map.Entry<String, List<Cell>> graph : markers.entrySet()) {
                     if (graphHasData(graph.getKey(), auths, snapshot)) {
                         graphs.add(new RyaIRI(graph.getKey()));
-                    } else if (snapshot == null && writesRefused == null) {
+                    } else if (writesRefused == null
+                            && (snapshot == null || !graphHasData(graph.getKey(), auths, null))) {
                         // Nothing visible is left in this graph: forget the markers we can see.
-                        for (final Cell key : graph.getValue()) {
-                            bwGraphs.write(new RowMutation(key.row()).delete(key.family(), key.qualifier(), key.visibility(),
-                                    key.timestamp()));
-                        }
-                        removedStale = true;
+                        stale.addAll(graph.getValue());
                     }
                 }
-                if (removedStale && writesRefused == null) {
-                    writer.flush();
+                if (!stale.isEmpty()) {
+                    deleteMarkers(stale);
                 }
                 return new CloseableIteratorIteration<>(graphs.iterator());
             }
@@ -1022,6 +1052,14 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
         } catch (final Exception e) {
             throw new RyaDAOException(e);
         }
+    }
+
+    private synchronized void deleteMarkers(final List<Cell> markers) throws Exception {
+        for (final Cell key : markers) {
+            bwGraphs.write(new RowMutation(key.row()).delete(key.family(), key.qualifier(), key.visibility(),
+                    key.timestamp()));
+        }
+        writer.flush();
     }
 
     private boolean graphHasData(final String graph, final Auths auths, final org.tripatha.store.spi.StoreSnapshot snapshot) {

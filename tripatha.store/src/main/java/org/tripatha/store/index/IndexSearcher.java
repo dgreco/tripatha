@@ -786,7 +786,7 @@ public final class IndexSearcher {
 
         /** The query's labels, and only the asked-for graphs (column families). */
         private ScanSpec.Builder spec() {
-            final ScanSpec.Builder spec = ScanSpec.builder(auths);
+            final ScanSpec.Builder spec = ScanSpec.builder(auths).snapshot(conf.getReadSnapshot());
             if (graphs != null) {
                 for (final String g : graphs) {
                     spec.family(g.getBytes(java.nio.charset.StandardCharsets.UTF_8));

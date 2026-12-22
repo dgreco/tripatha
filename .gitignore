@@ -71,6 +71,7 @@ AGENTS.override.md
 GEMINI.local.md
 .codex/config.local.toml
 opencode.local.json
+.codex/hooks.json
 
 # Tripatha: loader progress files and the files the configuration wizards write
 tripatha-loader-*.progress
