@@ -11,7 +11,7 @@
     <properties>
         <maven.compiler.release>25</maven.compiler.release>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-        <tripatha.version>1.2.13</tripatha.version>
+        <tripatha.version>1.2.14</tripatha.version>
     </properties>
 
     <dependencies>
