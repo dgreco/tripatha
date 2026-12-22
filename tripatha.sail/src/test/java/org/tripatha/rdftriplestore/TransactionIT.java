@@ -43,6 +43,7 @@ import org.tripatha.api.domain.RyaStatement;
 import org.tripatha.api.domain.RyaType;
 import org.tripatha.api.resolver.RdfToRyaConversions;
 import org.tripatha.store.RyaStoreDAO;
+import org.tripatha.store.RyaStoreEvalStatsDAO;
 import org.tripatha.store.StoreRdfConfiguration;
 import org.tripatha.store.tx.TxBatch;
 import org.tripatha.store.tx.TxLockManager;
@@ -2897,5 +2898,260 @@ public class TransactionIT extends RyaSailITBase {
             }
         }
         return false;
+    }
+
+    /**
+     * Without snapshots, a consistent read waits only while a commit writes: a commit that holds its
+     * locks but has not written its journal entry has changed nothing yet.
+     */
+    @Test
+    public void consistentReadWaitsOnlyWhileCommitWrites() throws Exception {
+        final StoreRdfConfiguration conf = txConf("graph");
+        conf.setTxRecoveryIntervalMs(0L);
+        conf.setTxConsistentReadRetries(1);
+        conf.setTxConsistentReadWaitMs(50L);
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail =
+                RyaSailFactory.createSail(withoutSnapshots(getStore()), conf);
+        final SailRepository repo = new SailRepository(sail);
+        repo.init();
+        try {
+            replaceStates(repo, "old");
+            final RyaStoreDAO dao = (RyaStoreDAO) sail.getRyaDAO();
+            final java.util.concurrent.Semaphore reached = new java.util.concurrent.Semaphore(0);
+            final java.util.concurrent.Semaphore go = new java.util.concurrent.Semaphore(0);
+            final java.util.concurrent.CompletableFuture<Void> commit =
+                    commitInSteps(dao, conf, "new", reached, go);
+            final String inG1 = "SELECT ?v WHERE { GRAPH <" + G1 + "> { ?s <urn:state> ?v } }";
+            final String inAny = "SELECT ?v WHERE { GRAPH ?g { ?s <urn:state> ?v } }";
+
+            // The locks are held, nothing is written: both kinds of read answer.
+            assertTrue(reached.tryAcquire(30, java.util.concurrent.TimeUnit.SECONDS));
+            assertFalse(dao.txCoordinator().journal().hasPending("stepwise"));
+            assertEquals(Set.of("old"), selectValues(repo, inG1));
+            assertEquals(Set.of("old"), selectValues(repo, inAny));
+
+            // The commit writes: neither does.
+            go.release();
+            assertTrue(reached.tryAcquire(30, java.util.concurrent.TimeUnit.SECONDS));
+            for (final String query : List.of(inG1, inAny)) {
+                final RuntimeException err = assertThrows(RuntimeException.class, () -> selectValues(repo, query));
+                assertTrue(hasCause(err, org.tripatha.store.tx.TxReadBusyException.class), () -> "got: " + err);
+            }
+
+            go.release();
+            commit.get(30, java.util.concurrent.TimeUnit.SECONDS);
+            assertEquals(Set.of("new"), selectValues(repo, inG1));
+            assertEquals(Set.of("new"), selectValues(repo, inAny));
+        } finally {
+            repo.shutDown();
+        }
+    }
+
+    /** A read that began before a commit wrote anything, and ended after it was done, is repeated. */
+    @Test
+    public void consistentReadThatSpansWholeCommitIsRepeated() throws Exception {
+        final StoreRdfConfiguration conf = txConf("graph");
+        conf.setTxRecoveryIntervalMs(0L);
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail =
+                RyaSailFactory.createSail(withoutSnapshots(getStore()), conf);
+        final SailRepository repo = new SailRepository(sail);
+        repo.init();
+        try {
+            replaceStates(repo, "old");
+            final RyaStoreDAO dao = (RyaStoreDAO) sail.getRyaDAO();
+            for (final String scope : List.of(TxLockManager.graphScope(new RyaIRI(G1.stringValue()), ""),
+                    TxLockManager.anyWriteScope(""))) {
+                final java.util.concurrent.Semaphore reached = new java.util.concurrent.Semaphore(0);
+                final java.util.concurrent.Semaphore go = new java.util.concurrent.Semaphore(0);
+                final java.util.concurrent.CompletableFuture<Void> commit =
+                        commitInSteps(dao, conf, "new", reached, go);
+                assertTrue(reached.tryAcquire(30, java.util.concurrent.TimeUnit.SECONDS));
+                final java.util.concurrent.atomic.AtomicInteger reads = new java.util.concurrent.atomic.AtomicInteger();
+                dao.txCoordinator().executeConsistentRead(conf, Set.of(scope), null, b -> { }, () -> {
+                    if (reads.incrementAndGet() == 1) {
+                        go.release(2);
+                        commit.join();
+                    }
+                    return null;
+                });
+                assertEquals(2, reads.get(), "the first read may have seen part of the commit: " + scope);
+            }
+        } finally {
+            repo.shutDown();
+        }
+    }
+
+    /**
+     * Without snapshots, {@code CLEAR} of a graph is resolved to its statements before the commit
+     * writes, and leaves the same data, graph list and counters, also when recovery repeats it.
+     */
+    @Test
+    public void clearOfGraphIsResolvedToItsStatementsBeforeWriting() {
+        final StoreRdfConfiguration conf = txConf("graph");
+        conf.setTxRecoveryIntervalMs(0L);
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail =
+                RyaSailFactory.createSail(withoutSnapshots(getStore()), conf);
+        final SailRepository repo = new SailRepository(sail);
+        repo.init();
+        try {
+            final RyaStoreDAO dao = (RyaStoreDAO) sail.getRyaDAO();
+            try (SailRepositoryConnection c = repo.getConnection()) {
+                c.begin();
+                c.add(ALICE, STATE, VF.createLiteral("kept"), G1);
+                c.add(ALICE, STATE, VF.createLiteral("gone"), G1);
+                c.add(BOB, STATE, VF.createLiteral("removed first"), G1);
+                c.add(BOB, STATE, VF.createLiteral("other graph"), G2);
+                c.add(BOB, STATE, VF.createLiteral("no graph"));
+                c.commit();
+            }
+
+            // One statement is removed twice, one is added again as it was.
+            final TxBatch replace = captureBatch(dao, () -> {
+                try (SailRepositoryConnection c = repo.getConnection()) {
+                    c.begin();
+                    c.remove(BOB, STATE, null, G1);
+                    c.clear(G1);
+                    c.add(ALICE, STATE, VF.createLiteral("kept"), G1);
+                    c.commit();
+                }
+            });
+            assertEquals(3, replace.entries().stream().filter(TxBatch.Delete.class::isInstance).count());
+            assertTrue(replace.entries().stream().noneMatch(TxBatch.Clear.class::isInstance));
+            final String all = "SELECT ?v WHERE { { ?s <urn:state> ?v } UNION { GRAPH ?g { ?s <urn:state> ?v } } }";
+            assertEquals(Set.of("kept", "other graph", "no graph"), selectValues(repo, all));
+            assertEquals(3L, predicateCount(dao, conf));
+
+            // A crash after all writes: recovery repeats them and must not lose the new statement.
+            final long now = System.currentTimeMillis();
+            dao.txCoordinator().journal().writeCommittedAt(replace, now - 60_000L, now - 1_000L);
+            assertEquals(1, dao.recoverTransactions(true));
+            assertEquals(Set.of("kept", "other graph", "no graph"), selectValues(repo, all));
+            try (SailRepositoryConnection c = repo.getConnection()) {
+                assertTrue(c.hasStatement(ALICE, STATE, VF.createLiteral("kept"), false, G1));
+                assertEquals(Set.of(G1, G2), new HashSet<>(c.getContextIDs().stream().toList()));
+
+                c.begin();
+                c.clear(G1);
+                c.commit();
+                assertEquals(Set.of(G2), new HashSet<>(c.getContextIDs().stream().toList()));
+                assertEquals(2L, c.size());
+            }
+
+            // The default graph is left to the DAO.
+            final TxBatch clearDefault = captureBatch(dao, () -> {
+                try (SailRepositoryConnection c = repo.getConnection()) {
+                    c.begin();
+                    c.clear((Resource) null);
+                    c.commit();
+                }
+            });
+            assertTrue(clearDefault.entries().stream().allMatch(TxBatch.Clear.class::isInstance));
+            assertEquals(Set.of("other graph"), selectValues(repo, all));
+        } finally {
+            repo.shutDown();
+        }
+    }
+
+    /** A graph with more statements than one journal entry should hold is still cleared as a whole. */
+    @Test
+    public void clearOfLargeGraphIsLeftToTheDao() throws Exception {
+        final StoreRdfConfiguration conf = txConf("graph");
+        conf.setTxRecoveryIntervalMs(0L);
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail =
+                RyaSailFactory.createSail(withoutSnapshots(getStore()), conf);
+        final SailRepository repo = new SailRepository(sail);
+        repo.init();
+        try {
+            final RyaStoreDAO dao = (RyaStoreDAO) sail.getRyaDAO();
+            dao.add(java.util.stream.IntStream.rangeClosed(0, 20_000).mapToObj(i -> new RyaStatement(
+                    new RyaIRI("urn:s:" + i), new RyaIRI("urn:p"), new RyaType("" + i),
+                    new RyaIRI(G1.stringValue()))).iterator());
+            dao.flush();
+            final TxBatch cleared = captureBatch(dao, () -> {
+                try (SailRepositoryConnection c = repo.getConnection()) {
+                    c.begin();
+                    c.clear(G1);
+                    c.add(ALICE, STATE, VF.createLiteral("after"), G1);
+                    c.commit();
+                }
+            });
+            assertTrue(cleared.entries().stream().noneMatch(TxBatch.Delete.class::isInstance));
+            try (SailRepositoryConnection c = repo.getConnection()) {
+                assertEquals(1L, c.size());
+                assertTrue(c.hasStatement(ALICE, STATE, VF.createLiteral("after"), false, G1));
+            }
+        } finally {
+            repo.shutDown();
+        }
+    }
+
+    /** Commits {@code value} to G1, and waits for {@code go} before its journal entry and before its writes. */
+    private static java.util.concurrent.CompletableFuture<Void> commitInSteps(final RyaStoreDAO dao,
+            final StoreRdfConfiguration conf, final String value, final java.util.concurrent.Semaphore reached,
+            final java.util.concurrent.Semaphore go) {
+        final String g1 = TxLockManager.graphScope(new RyaIRI(G1.stringValue()), "");
+        final Runnable step = () -> {
+            reached.release();
+            try {
+                assertTrue(go.tryAcquire(30, java.util.concurrent.TimeUnit.SECONDS));
+            } catch (final InterruptedException e) {
+                throw new IllegalStateException(e);
+            }
+        };
+        return java.util.concurrent.CompletableFuture.runAsync(() -> dao.txCoordinator().commit("stepwise", conf,
+                Set.of(g1), Map.of(), Set.of(g1, TxLockManager.anyWriteScope("")), () -> {
+                    step.run();
+                    return new TxBatch("stepwise", "", List.of(
+                            new TxBatch.Clear(List.of(new RyaIRI(G1.stringValue()))),
+                            new TxBatch.Add(new RyaStatement(new RyaIRI(ALICE.stringValue()),
+                                    new RyaIRI(STATE.stringValue()), new RyaType(value),
+                                    new RyaIRI(G1.stringValue()), null, null, null,
+                                    System.currentTimeMillis() + 1_000L))));
+                }, batch -> {
+                    step.run();
+                    dao.applyTxBatch(batch, conf, true);
+                }));
+    }
+
+    private static void replaceStates(final SailRepository repo, final String value) {
+        try (SailRepositoryConnection c = repo.getConnection()) {
+            c.begin();
+            c.clear(G1);
+            c.add(ALICE, STATE, VF.createLiteral(value), G1);
+            c.commit();
+        }
+    }
+
+    /** The batch that the commit in {@code work} wrote to its journal entry. */
+    private static TxBatch captureBatch(final RyaStoreDAO dao, final Runnable work) {
+        final java.util.concurrent.atomic.AtomicReference<TxBatch> batch =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        dao.setBeforeTxFlushHookForTest(() ->
+                batch.compareAndSet(null, dao.pendingTransactions(false).get(0).batch()));
+        try {
+            work.run();
+        } finally {
+            dao.setBeforeTxFlushHookForTest(null);
+        }
+        return batch.get();
+    }
+
+    private static Set<String> selectValues(final SailRepository repo, final String sparql) {
+        final Set<String> out = new HashSet<>();
+        try (SailRepositoryConnection c = repo.getConnection();
+             TupleQueryResult res = c.prepareTupleQuery(sparql).evaluate()) {
+            while (res.hasNext()) {
+                out.add(res.next().getValue("v").stringValue());
+            }
+        }
+        return out;
+    }
+
+    private long predicateCount(final RyaStoreDAO dao, final StoreRdfConfiguration conf) {
+        dao.flush();
+        final RyaStoreEvalStatsDAO stats = new RyaStoreEvalStatsDAO(getStore(), conf);
+        stats.init();
+        return (long) stats.getCardinality(conf,
+                org.tripatha.api.persist.RdfEvalStatsDAO.CARDINALITY_OF.PREDICATE, List.of(STATE));
     }
 }
