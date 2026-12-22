@@ -425,15 +425,34 @@ public final class AccumuloStore implements Store {
         }
     }
 
+    @Override
+    public long deleteVisibleReturningMaxTimestamp(final String table, final Collection<KeyRange> ranges,
+            final ScanSpec spec, final WriterOptions options) {
+        if (ranges.isEmpty()) {
+            return Long.MIN_VALUE;
+        }
+        final List<IteratorSetting> iterators = iterators(spec);
+        final Runnable done = TracedScans.started("BatchDeleter", table, ranges, spec, describe(iterators));
+        try {
+            return deleteVisibleFenced(table, ranges, spec, iterators, options);
+        } catch (final TableNotFoundException | MutationsRejectedException e) {
+            throw new RyaDAOException(e);
+        } finally {
+            done.run();
+        }
+    }
+
     /**
-     * Chunked, timestamp-exact deletion used while a transactional {@code TxLeaseFence} is active:
-     * runs a fast in-memory lease check every 1,024 scanned cells and a store-backed ownership
-     * verification before every 10,000-cell flush so a stalled writer stops partway through a
-     * large graph drop instead of deleting newer committed cells, while avoiding per-1k RPC stalls.
+     * Chunked, timestamp-exact deletion used while a transactional {@code TxLeaseFence} is active
+     * (or when the caller needs the maximum deleted timestamp): runs a fast in-memory lease check
+     * every 1,024 scanned cells and a store-backed ownership verification before every 10,000-cell
+     * flush so a stalled writer stops partway through a large graph drop instead of deleting newer
+     * committed cells, while returning the highest deleted cell timestamp (or {@link Long#MIN_VALUE}).
      */
-    private void deleteVisibleFenced(final String table, final Collection<KeyRange> ranges, final ScanSpec spec,
+    private long deleteVisibleFenced(final String table, final Collection<KeyRange> ranges, final ScanSpec spec,
             final List<IteratorSetting> iterators, final WriterOptions options)
             throws TableNotFoundException, MutationsRejectedException {
+        long maxDeletedTs = Long.MIN_VALUE;
         try (BatchScanner scanner = client.createBatchScanner(table, authorizations(spec.auths()), spec.threads());
                 BatchWriter writer = client.createBatchWriter(table, batchWriterConfig(options))) {
             scanner.setRanges(toRanges(ranges));
@@ -445,11 +464,15 @@ public final class AccumuloStore implements Store {
                     org.tripatha.store.tx.TxLeaseFence.checkFast();
                 }
                 final Key k = entry.getKey();
+                final long ts = k.getTimestamp();
+                if (ts > maxDeletedTs) {
+                    maxDeletedTs = ts;
+                }
                 final Mutation m = new Mutation(k.getRowData().toArray());
                 final byte[] cv = k.getColumnVisibilityData().toArray();
                 final ColumnVisibility vis = cv.length == 0 ? EMPTY_CV : new ColumnVisibility(cv);
                 m.putDelete(k.getColumnFamilyData().toArray(), k.getColumnQualifierData().toArray(),
-                        vis, k.getTimestamp());
+                        vis, ts);
                 pending.add(m);
                 if (pending.size() >= FENCED_DELETE_BATCH) {
                     org.tripatha.store.tx.TxLeaseFence.checkBeforeWrite();
@@ -464,6 +487,7 @@ public final class AccumuloStore implements Store {
                 writer.flush();
             }
         }
+        return maxDeletedTs;
     }
 
     @Override

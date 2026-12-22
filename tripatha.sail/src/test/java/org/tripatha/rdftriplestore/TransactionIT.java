@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import org.eclipse.rdf4j.model.IRI;
@@ -40,6 +41,7 @@ import org.tripatha.RyaSailITBase;
 import org.tripatha.api.domain.RyaIRI;
 import org.tripatha.api.domain.RyaStatement;
 import org.tripatha.api.domain.RyaType;
+import org.tripatha.api.resolver.RdfToRyaConversions;
 import org.tripatha.store.RyaStoreDAO;
 import org.tripatha.store.StoreRdfConfiguration;
 import org.tripatha.store.tx.TxBatch;
@@ -2248,7 +2250,7 @@ public class TransactionIT extends RyaSailITBase {
                         w.clear(G2);
                         w.add(acct, bal, VF.createLiteral(b), G2);
                         w.commit();
-                        Thread.sleep(5L);
+                        Thread.sleep("rocksdb".equals(getStore().backend()) ? 5L : 50L);
                     } catch (final RepositoryException conflict) {
                         if (!hasCause(conflict, SailConflictException.class)) {
                             writerErr.compareAndSet(null, conflict);
@@ -2603,6 +2605,188 @@ public class TransactionIT extends RyaSailITBase {
                 assertFalse(res.hasNext());
                 // The next query of the same connection is up to date.
                 assertEquals(Set.of("v2"), selectStates(c));
+            }
+        } finally {
+            repo.shutDown();
+        }
+    }
+
+    /**
+     * Regression test for the cluster crash-recovery bug on Accumulo and HBase: when a commit
+     * contains {@code CLEAR GRAPH} + {@code INSERT} and Server 1 crashes after writing the new rows
+     * at timestamp {@code T} (before completing the commit), Server 2's recovery replays
+     * {@code CLEAR} (writing {@code Delete(T)} tombstones) and then re-inserts. On Accumulo and
+     * HBase, {@code Delete(T)} beats {@code Put(T)} on a same-timestamp tie; recovery must stamp
+     * the re-inserted rows (and {@code graphs} marker) strictly newer than {@code T}.
+     */
+    @Test
+    public void recoveryAfterClearAndInsertCrashPreservesCommittedDataOnAllBackends() throws Exception {
+        final StoreRdfConfiguration conf = txConf("graph");
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail = RyaSailFactory.createSail(getStore(), conf);
+        final SailRepository repo = new SailRepository(sail);
+        repo.init();
+        try {
+            final RyaStoreDAO dao = (RyaStoreDAO) sail.getRyaDAO();
+            dao.txCoordinator().ensureTable();
+
+            // Seed G1 with an older statement.
+            try (SailRepositoryConnection c = repo.getConnection()) {
+                c.begin();
+                c.add(ALICE, STATE, VF.createLiteral("old-v1"), G1);
+                c.commit();
+            }
+
+            // Build a committed journal batch: CLEAR G1 + INSERT (ALICE, STATE, "recovered-v2") at T.
+            final long commitTs = System.currentTimeMillis() + 5_000L;
+            final RyaIRI ryaG1 = RdfToRyaConversions.convertIRI(G1);
+            final RyaStatement addStmt = new RyaStatement(
+                    RdfToRyaConversions.convertIRI(ALICE),
+                    RdfToRyaConversions.convertIRI(STATE),
+                    RdfToRyaConversions.convertValue(VF.createLiteral("recovered-v2")),
+                    ryaG1, null, new byte[0], new byte[0], commitTs);
+            final String txId = "crash-clear-insert-1";
+            final String scopeG1 = TxLockManager.graphScope(ryaG1, "");
+            final String scopeAny = TxLockManager.anyWriteScope("");
+            final long preG1 = dao.txCoordinator().locks().readVersion(scopeG1);
+            final long preAny = dao.txCoordinator().locks().readVersion(scopeAny);
+            final TxBatch batch = new TxBatch(
+                    txId, "",
+                    List.of(new TxBatch.Clear(List.of(ryaG1)), new TxBatch.Add(addStmt)),
+                    List.of(scopeG1),
+                    List.of(scopeG1, scopeAny),
+                    Map.of(scopeG1, preG1, scopeAny, preAny));
+
+            // Persist the journal entry as already expired, and simulate Server 1 writing all rows
+            // at commitTs before crashing (never bumping versions or removing the journal entry).
+            final long past = System.currentTimeMillis() - 60_000L;
+            dao.txCoordinator().journal().writeCommittedAt(batch, past - 5_000L, past);
+            dao.applyTxBatch(batch, conf, true);
+
+            // Server 2 recovers the expired journal entry: CLEAR deletes the commitTs rows, then
+            // re-inserts them with a strictly greater timestamp so Delete(commitTs) cannot shadow them.
+            assertEquals(1, dao.recoverTransactions(true));
+            assertEquals(0, dao.pendingTransactions(false).size());
+
+            try (SailRepositoryConnection c = repo.getConnection()) {
+                assertEquals(Set.of("recovered-v2"), selectStates(c),
+                        "Committed row must survive CLEAR+INSERT crash recovery on " + getStore().backend());
+                assertTrue(c.hasStatement(ALICE, STATE, VF.createLiteral("recovered-v2"), false, G1),
+                        "Statement must be visible via SPO lookup");
+                assertEquals(1, selectInt(c,
+                        "SELECT (COUNT(*) AS ?n) WHERE { GRAPH <" + G1 + "> { ?s <" + STATE + "> \"recovered-v2\" } }"),
+                        "Statement must be visible via PO/OSP lookup");
+                assertTrue(c.getContextIDs().stream().toList().contains(G1),
+                        "Named graph marker must survive CLEAR+INSERT crash recovery");
+            }
+        } finally {
+            repo.shutDown();
+        }
+    }
+
+    /**
+     * Regression test for consecutive crashes during recovery of {@code CLEAR} + {@code INSERT}:
+     * Attempt 1 writes {@code Put(T)} and crashes; Recovery 1 deletes {@code Put(T)} with
+     * {@code Delete(T)} (leaving the graph empty) and crashes before re-inserting; Recovery 2 scans
+     * an empty graph and must still stamp its re-inserted rows strictly above {@code T} using the
+     * durable {@code j:mints} floor in {@code <prefix>txlog}.
+     */
+    @Test
+    public void doubleCrashBetweenClearAndInsertDuringRecoveryStillPreservesCommittedData() throws Exception {
+        final StoreRdfConfiguration conf = txConf("graph");
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail = RyaSailFactory.createSail(getStore(), conf);
+        final SailRepository repo = new SailRepository(sail);
+        repo.init();
+        try {
+            final RyaStoreDAO dao = (RyaStoreDAO) sail.getRyaDAO();
+            dao.txCoordinator().ensureTable();
+
+            final long commitTs = System.currentTimeMillis() + 10_000L;
+            final RyaIRI ryaG1 = RdfToRyaConversions.convertIRI(G1);
+            final RyaStatement addStmt = new RyaStatement(
+                    RdfToRyaConversions.convertIRI(ALICE),
+                    RdfToRyaConversions.convertIRI(STATE),
+                    RdfToRyaConversions.convertValue(VF.createLiteral("double-crash-v2")),
+                    ryaG1, null, new byte[0], new byte[0], commitTs);
+            final String txId = "double-crash-clear-insert-1";
+            final String scopeG1 = TxLockManager.graphScope(ryaG1, "");
+            final String scopeAny = TxLockManager.anyWriteScope("");
+            final long preG1 = dao.txCoordinator().locks().readVersion(scopeG1);
+            final long preAny = dao.txCoordinator().locks().readVersion(scopeAny);
+            final TxBatch batch = new TxBatch(
+                    txId, "",
+                    List.of(new TxBatch.Clear(List.of(ryaG1)), new TxBatch.Add(addStmt)),
+                    List.of(scopeG1),
+                    List.of(scopeG1, scopeAny),
+                    Map.of(scopeG1, preG1, scopeAny, preAny));
+
+            // Attempt 1 writes Put(commitTs) and crashes.
+            final long past = System.currentTimeMillis() - 60_000L;
+            dao.txCoordinator().journal().writeCommittedAt(batch, past - 5_000L, past);
+            dao.applyTxBatch(batch, conf, true);
+
+            // Recovery 1 starts, runs CLEAR (leaving Delete(commitTs) tombstones and an empty G1),
+            // and crashes before writing the Add entries.
+            assertThrows(RuntimeException.class, () -> dao.txCoordinator().journal().recover(b -> {
+                dao.dropGraph(conf, ryaG1);
+                throw new RuntimeException("simulated crash right after CLEAR during recovery 1");
+            }, true, conf.getTxLockLeaseMs()));
+            assertEquals(1, dao.pendingTransactions(false).size(), "Journal entry must remain pending after failed recovery 1");
+
+            // Verify G1 currently appears empty directly at the DAO layer (without triggering
+            // seqlock consistent-read auto-recovery) because Delete(commitTs) hid Put(commitTs).
+            assertEquals(0L, dao.size(conf, ryaG1),
+                    "G1 must physically appear empty after recovery 1 crashed between CLEAR and INSERT");
+
+            // Recovery 2 sees an empty graph, reads durable j:mints > commitTs, and re-inserts safely.
+            assertEquals(1, dao.recoverTransactions(true));
+            assertEquals(0, dao.pendingTransactions(false).size());
+
+            try (SailRepositoryConnection c = repo.getConnection()) {
+                assertEquals(Set.of("double-crash-v2"), selectStates(c),
+                        "Committed row must survive double crash between CLEAR and INSERT on " + getStore().backend());
+                assertTrue(c.getContextIDs().stream().toList().contains(G1));
+            }
+        } finally {
+            repo.shutDown();
+        }
+    }
+
+    /**
+     * Regression test for clock skew across endpoints on Accumulo and HBase: if an earlier writer
+     * with a fast clock wrote a cell in {@code G1} at {@code now + 60s}, a subsequent transactional
+     * {@code CLEAR GRAPH G1; INSERT ...} from a server with a normal clock deletes that cell at
+     * {@code now + 60s} and must stamp the replacement strictly above the deleted timestamp.
+     */
+    @Test
+    public void clearAndInsertWithClockSkewedExistingCellPreservesNewData() throws Exception {
+        final StoreRdfConfiguration conf = txConf("graph");
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail = RyaSailFactory.createSail(getStore(), conf);
+        final SailRepository repo = new SailRepository(sail);
+        repo.init();
+        try {
+            final RyaStoreDAO dao = (RyaStoreDAO) sail.getRyaDAO();
+            final RyaIRI ryaG1 = RdfToRyaConversions.convertIRI(G1);
+            final long futureTs = System.currentTimeMillis() + 60_000L;
+            final RyaStatement skewed = new RyaStatement(
+                    RdfToRyaConversions.convertIRI(ALICE),
+                    RdfToRyaConversions.convertIRI(STATE),
+                    RdfToRyaConversions.convertValue(VF.createLiteral("skew-safe")),
+                    ryaG1, null, new byte[0], new byte[0], futureTs);
+            dao.add(skewed);
+            dao.flush();
+
+            // Replace G1 with the exact same triple in a normal transaction (wall clock is 60s behind).
+            try (SailRepositoryConnection c = repo.getConnection()) {
+                c.begin();
+                c.clear(G1);
+                c.add(ALICE, STATE, VF.createLiteral("skew-safe"), G1);
+                c.commit();
+            }
+
+            try (SailRepositoryConnection c = repo.getConnection()) {
+                assertEquals(Set.of("skew-safe"), selectStates(c),
+                        "Replacement row must not be hidden by Delete(futureTs) under clock skew on " + getStore().backend());
+                assertTrue(c.getContextIDs().stream().toList().contains(G1));
             }
         } finally {
             repo.shutDown();

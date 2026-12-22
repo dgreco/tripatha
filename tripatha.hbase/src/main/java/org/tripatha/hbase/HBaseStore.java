@@ -455,16 +455,23 @@ public final class HBaseStore implements Store {
     @Override
     public void deleteVisible(final String table, final Collection<KeyRange> given, final ScanSpec spec,
             final WriterOptions options) {
+        deleteVisibleReturningMaxTimestamp(table, given, spec, options);
+    }
+
+    @Override
+    public long deleteVisibleReturningMaxTimestamp(final String table, final Collection<KeyRange> given,
+            final ScanSpec spec, final WriterOptions options) {
         checkSpec(spec);
         final List<KeyRange> ranges = storable(given);
         if (ranges.isEmpty()) {
-            return;
+            return Long.MIN_VALUE;
         }
         // An increment is stamped max(now, previous + 1), so a busy counter's timestamp runs ahead of
         // the clock, and a delete there would hide the next increments until the clock catches up.
         // Increment counters are set back to zero instead.
         final boolean zero = counterTables.contains(table) && counterMode(table) == CounterMode.INCREMENT;
         final Runnable done = TracedScans.started(zero ? "BatchZeroer" : "BatchDeleter", table, ranges, spec, describe(spec));
+        long maxDeletedTs = Long.MIN_VALUE;
         try (CellScanner cells = new HBaseBatchScan(this, table, ranges, spec);
                 BufferedMutator mutator = connection.getBufferedMutator(HBaseCellWriter.params(name(table), options))) {
             final List<org.apache.hadoop.hbase.client.Mutation> batch = new ArrayList<>();
@@ -480,7 +487,11 @@ public final class HBaseStore implements Store {
                     d = new org.apache.hadoop.hbase.client.Increment(HBaseCodec.row(c.row()))
                             .addColumn(HBaseCodec.FAMILY, qualifier, -value);
                 } else {
-                    d = new Delete(HBaseCodec.row(c.row())).addColumns(HBaseCodec.FAMILY, qualifier, c.timestamp());
+                    final long ts = c.timestamp();
+                    if (ts > maxDeletedTs) {
+                        maxDeletedTs = ts;
+                    }
+                    d = new Delete(HBaseCodec.row(c.row())).addColumns(HBaseCodec.FAMILY, qualifier, ts);
                 }
                 final CellVisibility v = HBaseCodec.visibility(c.visibility());
                 if (v != null) {
@@ -498,6 +509,7 @@ public final class HBaseStore implements Store {
                 mutator.mutate(batch);
             }
             mutator.flush();
+            return maxDeletedTs;
         } catch (final IOException e) {
             throw new RyaDAOException(e);
         } finally {
