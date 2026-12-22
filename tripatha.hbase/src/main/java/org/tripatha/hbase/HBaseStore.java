@@ -169,8 +169,20 @@ public final class HBaseStore implements Store {
     private final java.util.Map<String, CounterMode> counterModes = new java.util.concurrent.ConcurrentHashMap<>();
     /** The tables created or checked as counter tables. */
     private final java.util.Set<String> counterTables = java.util.concurrent.ConcurrentHashMap.newKeySet();
-    /** The highest timestamp this store gave to a cell that a compare-and-set created or deleted. */
-    private final java.util.concurrent.atomic.AtomicLong lastCasTimestamp = new java.util.concurrent.atomic.AtomicLong();
+    /**
+     * The cells that a compare-and-set of this store deleted, with the timestamp of the delete: the
+     * latest {@value #MAX_CAS_DELETES}. Transactions delete only cells of rows that are never used again.
+     */
+    private final java.util.Map<java.nio.ByteBuffer, Long> casDeletes = java.util.Collections.synchronizedMap(
+            new java.util.LinkedHashMap<>() {
+                private static final long serialVersionUID = 1L;
+
+                @Override
+                protected boolean removeEldestEntry(final java.util.Map.Entry<java.nio.ByteBuffer, Long> eldest) {
+                    return size() > MAX_CAS_DELETES;
+                }
+            });
+    private static final int MAX_CAS_DELETES = 10_000;
     private final TableAdmin tables = new Admin_();
     private final StoreAccess access = new Access();
 
@@ -541,16 +553,18 @@ public final class HBaseStore implements Store {
                     return expectedValue == null;
                 }
                 final long ts = stored.rawCells()[0].getTimestamp();
-                lastCasTimestamp.accumulateAndGet(ts, Math::max);
+                casDeletes.put(casKey(table, hRow, hQual), ts);
                 cas = builder.build(new Delete(hRow).addColumns(HBaseCodec.FAMILY, hQual, ts));
-            } else if (expectedValue == null) {
-                // Above what this store deleted there, which a put in the same millisecond is not.
-                final long ts = lastCasTimestamp.updateAndGet(prev -> Math.max(System.currentTimeMillis(), prev + 1L));
-                cas = builder.build(new org.apache.hadoop.hbase.client.Put(hRow)
-                        .addColumn(HBaseCodec.FAMILY, hQual, ts, newValue));
+            } else if (expectedValue == null && casDeletes.get(casKey(table, hRow, hQual)) instanceof Long deleted) {
+                // Above the delete, which hides a put in the same millisecond, or from a slower clock.
+                cas = builder.build(new org.apache.hadoop.hbase.client.Put(hRow).addColumn(HBaseCodec.FAMILY, hQual,
+                        Math.max(System.currentTimeMillis(), deleted + 1L), newValue));
             } else {
                 // No timestamp: the region server gives it one that isn't below the cell it replaces.
                 // One from this server's clock could be, and the old value would then stay visible.
+                // That goes for an insert too: HBase takes an empty value for none, so it can replace
+                // one, and a lock or journal slot freed while this call was under way holds one that
+                // is newer than any timestamp chosen here.
                 cas = builder.build(new org.apache.hadoop.hbase.client.Put(hRow)
                         .addColumn(HBaseCodec.FAMILY, hQual, newValue));
             }
@@ -558,6 +572,12 @@ public final class HBaseStore implements Store {
         } catch (final IOException e) {
             throw new RyaDAOException(e);
         }
+    }
+
+    private static java.nio.ByteBuffer casKey(final String table, final byte[] row, final byte[] qualifier) {
+        final byte[] name = table.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        return java.nio.ByteBuffer.allocate(2 * Integer.BYTES + name.length + row.length + qualifier.length)
+                .putInt(name.length).put(name).putInt(row.length).put(row).put(qualifier).flip();
     }
 
     @Override
