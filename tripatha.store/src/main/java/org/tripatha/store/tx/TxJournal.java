@@ -59,6 +59,8 @@ public final class TxJournal {
     private static final Logger log = LoggerFactory.getLogger(TxJournal.class);
 
     static final long DEFAULT_RECOVERY_LEASE_MS = 30_000L;
+    /** Starts the id under which a recovery holds its locks. */
+    static final String RECOVERY_ID_PREFIX = "recover:";
 
     private static final byte STATUS_COMMITTED = 1;
     private static final int HEADER_BYTES = 1 + Long.BYTES + Long.BYTES;
@@ -437,7 +439,7 @@ public final class TxJournal {
             }
         }
 
-        final String recoveryTxId = "recover:" + candidate.txId() + ":" + UUID.randomUUID();
+        final String recoveryTxId = RECOVERY_ID_PREFIX + candidate.txId() + ":" + UUID.randomUUID();
         final TxLockManager.HeldLeases held = allScopes.isEmpty() ? null
                 : locks.acquireRecoveryLeases(recoveryTxId, candidate.txId(), allScopes, leaseMs, onlyExpired);
         if (!allScopes.isEmpty() && held == null) {

@@ -816,8 +816,8 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
                         bwSpo.write(rows.get(TABLE_LAYOUT.SPO));
                         bwPo.write(rows.get(TABLE_LAYOUT.PO));
                         bwOsp.write(rows.get(TABLE_LAYOUT.OSP));
-                        if (trackCounters) {
-                            bwEval.write(EvalStatsMutations.counters(match, false));
+                        if (counts != null) {
+                            counts.add(match, -1);
                             histograms.add(match, -1);
                         }
                         indexes.delete(match);
