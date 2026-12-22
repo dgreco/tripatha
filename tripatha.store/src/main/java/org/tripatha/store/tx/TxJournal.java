@@ -29,12 +29,14 @@ import java.util.concurrent.ConcurrentHashMap;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.tripatha.api.domain.RyaIRI;
 import org.tripatha.api.persist.RyaDAOException;
 import org.tripatha.store.spi.Auths;
 import org.tripatha.store.spi.Cell;
 import org.tripatha.store.spi.CellScanner;
 import org.tripatha.store.spi.Durability;
 import org.tripatha.store.spi.KeyRange;
+import org.tripatha.store.spi.RowMutation;
 import org.tripatha.store.spi.ScanSpec;
 import org.tripatha.store.spi.Store;
 import org.tripatha.store.spi.WriterOptions;
@@ -74,6 +76,10 @@ public final class TxJournal {
     static final byte[] CQ_ENTRY = "entry".getBytes(StandardCharsets.UTF_8);
     static final byte[] CQ_LEASE = "lease".getBytes(StandardCharsets.UTF_8);
     static final byte[] CQ_MIN_TS = "mints".getBytes(StandardCharsets.UTF_8);
+    private static final String DELETED_PREFIX = "del:";
+    private static final byte[] DELETED_CF = "d".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] DELETED_CQ = "ts".getBytes(StandardCharsets.UTF_8);
+    private static final ScanSpec DELETED_SCAN = ScanSpec.builder(Auths.NONE).column(DELETED_CF, DELETED_CQ).build();
     private static final byte[] FAILED_CF = "f".getBytes(StandardCharsets.UTF_8);
     private static final byte[] FAILED_CQ_ENTRY = "entry".getBytes(StandardCharsets.UTF_8);
     private static final byte[] FAILED_CQ_ERROR = "error".getBytes(StandardCharsets.UTF_8);
@@ -209,10 +215,10 @@ public final class TxJournal {
      * multiple consecutive crashes between {@code CLEAR} and {@code INSERT}).
      */
     private long advanceRecoveryMinAddTimestamp(final String txId, final TxBatch batch) {
-        final long batchMax = batch.maxAddTimestamp();
-        if (batchMax == Long.MIN_VALUE) {
+        if (batch.maxAddTimestamp() == Long.MIN_VALUE) {
             return Long.MIN_VALUE;
         }
+        final long batchMax = Math.max(batch.maxAddTimestamp(), maxDeletedTimestamp(batch.addedGraphs()));
         final SlotClaim claim = findSlotClaim(txId);
         if (claim == null) {
             return Math.max(System.currentTimeMillis(), batchMax + 1L);
@@ -233,6 +239,51 @@ public final class TxJournal {
             }
         }
         return Math.max(System.currentTimeMillis(), batchMax + 1L);
+    }
+
+    /**
+     * The write that records {@code timestamp} as deleted in a graph ({@code null}: the default
+     * graph), or in every graph when {@code everyGraph}. On Accumulo and HBase a delete hides every
+     * version of its cell up to its timestamp, also one written afterwards, so a later commit from
+     * a server whose clock is behind must know it (see {@link #maxDeletedTimestamp}).
+     *
+     * <p>The cell carries the timestamp it records, so the highest one wins without a
+     * compare-and-set, whatever the order in which commits write theirs.
+     */
+    public static RowMutation deletedMark(final RyaIRI graph, final boolean everyGraph, final long timestamp) {
+        return new RowMutation(deletedRow(graph, everyGraph)).put(DELETED_CF, DELETED_CQ, EMPTY, timestamp,
+                ByteBuffer.allocate(Long.BYTES).putLong(timestamp).array());
+    }
+
+    private static byte[] deletedRow(final RyaIRI graph, final boolean everyGraph) {
+        final String suffix = everyGraph ? "all" : graph == null ? "default" : "g:" + graph.getData();
+        return (DELETED_PREFIX + suffix).getBytes(StandardCharsets.UTF_8);
+    }
+
+    /**
+     * The highest timestamp that commits have deleted in these graphs ({@code null}: the default
+     * graph), or {@link Long#MIN_VALUE}. New cells there must be stamped above it. Read it with the
+     * commit's locks held, so that no other commit is deleting there.
+     */
+    public long maxDeletedTimestamp(final Set<RyaIRI> graphs) {
+        if (graphs.isEmpty() || !store.tables().exists(txLogTable)) {
+            return Long.MIN_VALUE;
+        }
+        final List<KeyRange> rows = new ArrayList<>(graphs.size() + 1);
+        rows.add(KeyRange.row(deletedRow(null, true)));
+        for (final RyaIRI graph : graphs) {
+            rows.add(KeyRange.row(deletedRow(graph, false)));
+        }
+        long max = Long.MIN_VALUE;
+        try (CellScanner cells = store.batchScan(txLogTable, rows, DELETED_SCAN)) {
+            while (cells.hasNext()) {
+                final byte[] value = cells.next().value();
+                if (value.length == Long.BYTES) {
+                    max = Math.max(max, ByteBuffer.wrap(value).getLong());
+                }
+            }
+        }
+        return max;
     }
 
     private static byte[] encodeTimestampForTx(final long value, final String txId) {

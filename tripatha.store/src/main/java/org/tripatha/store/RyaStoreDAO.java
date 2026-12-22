@@ -76,6 +76,7 @@ import org.tripatha.store.trace.StoreTrace;
 import org.tripatha.store.trace.TraceText;
 import org.tripatha.store.tx.TxBatch;
 import org.tripatha.store.tx.TxCoordinator;
+import org.tripatha.store.tx.TxJournal;
 
 /**
  * Stores Tripatha statements in a {@link Store} (Accumulo, HBase, ...).
@@ -767,10 +768,15 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
         final Set<DatatypeMarkers.Key> datatypes = new HashSet<>();
         final long batchMaxAddTs = batch.maxAddTimestamp();
         long addTimestampFloor = Long.MIN_VALUE;
+        /** The highest timestamp deleted in each graph (null: the default graph) by single deletes. */
+        final Map<RyaIRI, Long> deletedTimestamps = new LinkedHashMap<>();
         try {
             org.tripatha.store.tx.TxLeaseFence.checkBeforeWrite();
             indexes.checkCurrent();
             atomicCommit = writer.beginAtomic(removesAfterWriting(batch));
+            // A store that applies the commit as one removes the cells: no delete is left to hide later ones.
+            final TableWriter deletedMarks = atomicCommit || !store.tables().exists(tables.getTxLog())
+                    ? null : writer.table(tables.getTxLog());
             for (final TxBatch.Entry entry : batch.entries()) {
                 org.tripatha.store.tx.TxLeaseFence.checkFast();
                 switch (entry) {
@@ -801,6 +807,7 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
                         final RyaStatement match = del.statement();
                         if (match.getTimestamp() != null) {
                             addTimestampFloor = Math.max(addTimestampFloor, match.getTimestamp() + 1L);
+                            deletedTimestamps.merge(match.getContext(), match.getTimestamp(), Math::max);
                         }
                         final Map<TABLE_LAYOUT, RowMutation> rows = mutationsFactory.serializeDelete(match);
                         if (indexes.isBuilding()) {
@@ -832,6 +839,16 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
                         final long clearedMax = dropGraphReturningMaxTimestamp(
                                 aconf, clear.graphs().toArray(RyaIRI[]::new));
                         if (clearedMax != Long.MIN_VALUE) {
+                            if (deletedMarks != null) {
+                                // At once: a replay after a crash would find nothing left to delete.
+                                if (clear.graphs().isEmpty()) {
+                                    deletedMarks.write(TxJournal.deletedMark(null, true, clearedMax));
+                                }
+                                for (final RyaIRI graph : clear.graphs()) {
+                                    deletedMarks.write(TxJournal.deletedMark(graph, false, clearedMax));
+                                }
+                                writer.flush();
+                            }
                             final long nextFloor = clearedMax + 1L;
                             if (nextFloor > addTimestampFloor) {
                                 addTimestampFloor = nextFloor;
@@ -852,6 +869,11 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
                 histograms.writeTo(bwEval);
             }
             indexes.flushCounts();
+            if (deletedMarks != null) {
+                for (final Map.Entry<RyaIRI, Long> deleted : deletedTimestamps.entrySet()) {
+                    deletedMarks.write(TxJournal.deletedMark(deleted.getKey(), false, deleted.getValue()));
+                }
+            }
             final Runnable hook = beforeTxFlushHook;
             if (hook != null) {
                 hook.run();
