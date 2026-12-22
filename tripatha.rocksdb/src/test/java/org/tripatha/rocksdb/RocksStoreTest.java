@@ -243,4 +243,88 @@ class RocksStoreTest {
             assertThrows(RyaDAOException.class, () -> all(store, "t"));
         }
     }
+
+    /** A store with g/a and g/b in t_spo, and 5 in a counter; {@code atomicBytes} is the largest commit kept in one batch. */
+    private static CellWriter atomicWriter(final RocksStore store, final long atomicBytes) {
+        store.tables().create("t_spo", TableKind.STATEMENTS);
+        store.tables().create("t_eval", TableKind.COUNTERS);
+        final CellWriter w = new RocksCellWriter(store.database(), WriterOptions.DEFAULT, atomicBytes);
+        w.table("t_spo").write(new RowMutation(b("a")).put(b("g"), b("q"), b(""), 5, b("old")));
+        w.table("t_spo").write(new RowMutation(b("b")).put(b("g"), b("q"), b("A"), 5, b("old")));
+        w.table("t_eval").write(new RowMutation(b("c")).addToCounter(b("f"), b("q"), b(""), 5));
+        w.flush();
+        return w;
+    }
+
+    private static final ScanSpec GRAPH = ScanSpec.builder(Auths.ALL_HELD).family(b("g")).build();
+
+    @Test
+    void anAtomicCommitIsInvisibleUntilItEnds() {
+        // Kept in one batch, and stored in several: readers with a snapshot can't tell.
+        for (final long atomicBytes : new long[] {RocksCellWriter.ATOMIC_BYTES, 1}) {
+            try (RocksStore store = RocksStore.open(dir.resolve("limit" + atomicBytes));
+                    CellWriter w = atomicWriter(store, atomicBytes)) {
+                assertTrue(w.beginAtomic(false));
+                w.deleteVisible("t_spo", List.of(KeyRange.all()), GRAPH);
+                w.table("t_spo").write(new RowMutation(b("c")).put(b("g"), b("q"), b(""), 6, b("new")));
+                w.flush();
+                try (var snapshot = store.openSnapshot(); var second = store.openSnapshot()) {
+                    final ScanSpec before = ScanSpec.builder(Auths.ALL_HELD).snapshot(snapshot).build();
+                    assertEquals(List.of("a/@5=old", "b/A@5=old"), read(store, "t_spo", KeyRange.all(), before));
+                    second.close();
+                    w.endAtomic();
+                    assertEquals(List.of("a/@5=old", "b/A@5=old"), read(store, "t_spo", KeyRange.all(), before));
+                }
+                try (var snapshot = store.openSnapshot()) {
+                    assertEquals(List.of("c/@6=new"), read(store, "t_spo", KeyRange.all(),
+                            ScanSpec.builder(Auths.ALL_HELD).snapshot(snapshot).build()));
+                }
+            }
+        }
+    }
+
+    @Test
+    void anAtomicCommitDeletesItsOwnWrites() {
+        try (RocksStore store = RocksStore.open(dir); CellWriter w = atomicWriter(store, RocksCellWriter.ATOMIC_BYTES)) {
+            w.beginAtomic(true);
+            w.table("t_spo").write(new RowMutation(b("mine")).put(b("g"), b("q"), b(""), 6, b("x")));
+            w.table("t_spo").write(new RowMutation(b("hidden")).put(b("g"), b("q"), b("B"), 6, b("x")));
+            w.table("t_spo").write(new RowMutation(b("other")).put(b("h"), b("q"), b(""), 6, b("x")));
+            w.table("t_eval").write(new RowMutation(b("c")).addToCounter(b("f"), b("q"), b(""), -1));
+            w.table("t_eval").write(new RowMutation(b("new")).addToCounter(b("f"), b("q"), b(""), 1));
+            // What the labels can't see stays, as it does for Store.deleteVisible.
+            w.deleteVisible("t_spo", List.of(KeyRange.all()), ScanSpec.builder(Auths.of("A")).family(b("g")).build());
+            w.deleteVisible("t_eval", List.of(KeyRange.all()), ScanSpec.of(Auths.ALL_HELD));
+            // An older delete leaves a newer cell, and one as new removes it.
+            w.table("t_spo").write(new RowMutation(b("kept")).put(b("h"), b("q"), b(""), 7, b("x")));
+            w.table("t_spo").write(new RowMutation(b("kept")).delete(b("h"), b("q"), b(""), 6));
+            w.table("t_spo").write(new RowMutation(b("other")).delete(b("h"), b("q"), b(""), 6));
+            w.endAtomic();
+            assertEquals(List.of("hidden/B@6=x", "kept/@7=x"), all(store, "t_spo"));
+            assertEquals(List.of(), all(store, "t_eval"));
+        }
+    }
+
+    @Test
+    void aDiscardedAtomicCommitLeavesNothingAndReleasesReaders() {
+        try (RocksStore store = RocksStore.open(dir); CellWriter w = atomicWriter(store, RocksCellWriter.ATOMIC_BYTES)) {
+            w.beginAtomic(false);
+            w.deleteVisible("t_spo", List.of(KeyRange.all()), GRAPH);
+            w.discard();
+            w.table("t_spo").write(new RowMutation(b("c")).put(b("g"), b("q"), b(""), 6, b("new")));
+            w.flush();
+            assertEquals(List.of("a/@5=old", "b/A@5=old", "c/@6=new"), all(store, "t_spo"));
+            assertThrows(IllegalStateException.class, () -> w.deleteVisible("t_spo", List.of(KeyRange.all()), GRAPH));
+        }
+        try (RocksStore store = RocksStore.open(dir.resolve("large")); CellWriter w = atomicWriter(store, 1)) {
+            w.beginAtomic(false);
+            w.table("t_spo").write(new RowMutation(b("c")).put(b("g"), b("q"), b(""), 6, b("new")));
+            w.discard();
+            try (var snapshot = store.openSnapshot()) {
+                // Too large for one batch, so already stored: the journal's replay completes it.
+                assertEquals(3, read(store, "t_spo", KeyRange.all(),
+                        ScanSpec.builder(Auths.ALL_HELD).snapshot(snapshot).build()).size());
+            }
+        }
+    }
 }

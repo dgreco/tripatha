@@ -2528,6 +2528,112 @@ public class TransactionIT extends RyaSailITBase {
                 });
     }
 
+    /** A commit that clears two graphs and refills them, paused before its last write: no read sees a part of it. */
+    @Test
+    public void readsOnSnapshotStoreNeverSeeHalfAppliedClear() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeTrue(getStore().supportsSnapshots(),
+                "clusters are covered by consistentReadNeverObservesHalfAppliedCommitOnCluster");
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail = RyaSailFactory.createSail(getStore(), txConf("graph"));
+        final SailRepository repo = new SailRepository(sail);
+        repo.init();
+        try {
+            final RyaStoreDAO dao = (RyaStoreDAO) sail.getRyaDAO();
+            replaceBoth(repo, "v1");
+            final java.util.concurrent.CountDownLatch paused = new java.util.concurrent.CountDownLatch(1);
+            final java.util.concurrent.CountDownLatch resume = new java.util.concurrent.CountDownLatch(1);
+            dao.setBeforeTxFlushHookForTest(() -> {
+                dao.setBeforeTxFlushHookForTest(null);
+                paused.countDown();
+                try {
+                    assertTrue(resume.await(20, java.util.concurrent.TimeUnit.SECONDS));
+                } catch (final InterruptedException e) {
+                    throw new IllegalStateException(e);
+                }
+            });
+            final java.util.concurrent.CompletableFuture<Void> commit =
+                    java.util.concurrent.CompletableFuture.runAsync(() -> replaceBoth(repo, "v2"));
+            try {
+                assertTrue(paused.await(20, java.util.concurrent.TimeUnit.SECONDS));
+                for (final boolean inTransaction : new boolean[] {false, true}) {
+                    try (SailRepositoryConnection c = repo.getConnection()) {
+                        if (inTransaction) {
+                            c.begin();
+                        }
+                        assertEquals(Set.of("v1"), selectStates(c));
+                        assertEquals(1, selectInt(c, "SELECT (COUNT(*) AS ?n) WHERE { GRAPH <" + G1 + "> { ?s <" + STATE
+                                + "> ?v } GRAPH <" + G2 + "> { ?t <" + STATE + "> ?v } }"));
+                        assertEquals(1, c.getStatements(ALICE, STATE, null, false, G1).stream().count());
+                        assertTrue(c.hasStatement(BOB, STATE, null, false, G2));
+                    }
+                }
+            } finally {
+                resume.countDown();
+            }
+            commit.get(20, java.util.concurrent.TimeUnit.SECONDS);
+            try (SailRepositoryConnection c = repo.getConnection()) {
+                assertEquals(Set.of("v2"), selectStates(c));
+                assertEquals(2L, c.size());
+            }
+        } finally {
+            repo.shutDown();
+        }
+    }
+
+    /** A join looks up its second row after a commit replaced both graphs: it still sees the first state. */
+    @Test
+    public void queryOutsideTransactionReadsOneSnapshotToTheEnd() {
+        org.junit.jupiter.api.Assumptions.assumeTrue(getStore().supportsSnapshots(), "needs native snapshots");
+        final StoreRdfConfiguration conf = txConf("graph");
+        conf.setJoinBatchSize(1); // one lookup per row, made when the row is asked for
+        final SailRepository repo = new SailRepository(RyaSailFactory.createSail(getStore(), conf));
+        repo.init();
+        try {
+            replaceJoined(repo, "v1");
+            try (SailRepositoryConnection c = repo.getConnection();
+                    TupleQueryResult res = c.prepareTupleQuery("SELECT ?v ?w WHERE { GRAPH <" + G1 + "> { ?s <" + STATE
+                            + "> ?v } GRAPH <" + G2 + "> { ?s <" + STATE + "> ?w } }").evaluate()) {
+                for (int row = 0; row < 3; row++) {
+                    final org.eclipse.rdf4j.query.BindingSet found = res.next();
+                    assertEquals("v1", found.getValue("v").stringValue());
+                    assertEquals("v1", found.getValue("w").stringValue(), "row " + row);
+                    if (row == 0) {
+                        replaceJoined(repo, "v2");
+                    }
+                }
+                assertFalse(res.hasNext());
+                // The next query of the same connection is up to date.
+                assertEquals(Set.of("v2"), selectStates(c));
+            }
+        } finally {
+            repo.shutDown();
+        }
+    }
+
+    /** Replaces both graphs with the same three subjects, all with this value. */
+    private static void replaceJoined(final SailRepository repo, final String value) {
+        try (SailRepositoryConnection c = repo.getConnection()) {
+            c.begin();
+            c.clear(G1);
+            c.clear(G2);
+            for (int i = 0; i < 3; i++) {
+                c.add(VF.createIRI("urn:joined" + i), STATE, VF.createLiteral(value), G1);
+                c.add(VF.createIRI("urn:joined" + i), STATE, VF.createLiteral(value), G2);
+            }
+            c.commit();
+        }
+    }
+
+    private static void replaceBoth(final SailRepository repo, final String value) {
+        try (SailRepositoryConnection c = repo.getConnection()) {
+            c.begin();
+            c.clear(G1);
+            c.clear(G2);
+            c.add(ALICE, STATE, VF.createLiteral(value), G1);
+            c.add(BOB, STATE, VF.createLiteral(value), G2);
+            c.commit();
+        }
+    }
+
     private static org.tripatha.store.spi.Store withoutSnapshots(final org.tripatha.store.spi.Store delegate) {
         return (org.tripatha.store.spi.Store) java.lang.reflect.Proxy.newProxyInstance(
                 org.tripatha.store.spi.Store.class.getClassLoader(),

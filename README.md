@@ -38,18 +38,22 @@ It supports:
 - RDF 1.2 and SPARQL 1.2: triple terms, reified and annotated statements, and literals with a text direction (see [RDF 1.2](#rdf-12));
 - named graphs;
 - cell-level visibility labels and scan authorizations, with the same meaning on every backend;
-- opt-in ACIDity (`tripatha.tx.enabled=true`): connection-buffered `rollback()` and read-your-own-writes, crash-safe `<prefix>txlog` commit journal with automatic recovery, visibility-scoped graph/subject Optimistic Concurrency Control (`ConditionalWriter` / `checkAndMutate` / CAS → HTTP `409 Conflict` + retries), atomic Graph Store `PUT`, and native **RocksDB Snapshot Isolation** (`IsolationLevels.SNAPSHOT`);
+- opt-in ACIDity (`tripatha.tx.enabled=true`): connection-buffered `rollback()` and read-your-own-writes, crash-safe `<prefix>txlog` commit journal with automatic recovery, visibility-scoped graph/subject Optimistic Concurrency Control (`ConditionalWriter` / `checkAndMutate` / CAS → HTTP `409 Conflict` + retries), atomic Graph Store `PUT`, native **RocksDB Snapshot Isolation** (`IsolationLevels.SNAPSHOT`, per-query snapshots, and single-batch atomic `CLEAR`/`DROP`), and cluster seqlock consistent reads on Accumulo and HBase;
+- fast single-node RocksDB ingestion & compact storage: parallel SST bulk loading (`O56`, `801k triples/s`), parallel live HTTP WAL ingestion (`196k–238k triples/s`), and bottommost ZSTD + 16 KB dictionary compression (`O57`, `0.39 GB` for 10.97M WatDiv triples);
+- W3C standards compliance: **`2,017 / 2,105` (`95.8%`)** across 50 official `w3c/rdf-tests` RDF 1.1, RDF 1.2, SPARQL 1.1, and SPARQL 1.2 manifests (surpassing RDF4J 6.1's built-in `MemoryStore`);
+- enterprise HTTP features: pure-JDK OIDC/JWT bearer auth (`RS256`–`RS512`/`ES256`–`ES512` JWKS) and named multi-tenant API keys mapped to cell-level visibility, SSRF-hardened `SERVICE` federation, W3C SHACL validation, Graph Store Protocol, write-invalidating result caching, structured JSON audit logging, and online RocksDB hot backups;
 - optional query-time OWL/RDFS inference;
 - join ordering driven by statistics that are kept up to date on every write;
 - batched join lookups: the matches for many left-hand rows are fetched in one batched read, and so are all the attributes a query reads for many entities, `OPTIONAL` ones included;
-- full-text search and GeoSPARQL filters, sped up by optional text and geo indexes that honour visibility labels.
+- full-text search and GeoSPARQL filters, sped up by optional text and geo indexes that honour visibility labels;
+- bidirectional Apache Spark 4.2 DataSource V2 (`format("tripatha")`) SQL/DataFrame reader & writer with predicate pushdown and distributed Accumulo RFile / HBase HFile bulk builds.
 
 Tripatha is derived from [Apache Rya](https://github.com/apache/rya). It keeps Rya's storage model and query-time inference, rebuilt for Accumulo 2.1, RDF4J 6 and Java 25, with everything else removed. It is an independent project, not part of the Apache Software Foundation. See `NOTICE`.
 
 ## Documentation
 
 - **[User Manual](docs/USER_MANUAL.md)** — installation (Docker, native, Homebrew), Kubernetes Helm deployment, HTTP APIs, **OIDC/JWT & multi-tenant API keys with cell-level visibility isolation**, **transactions & crash-safe ACIDity (`tripatha.tx.*`)**, full-text/GeoSPARQL/inference/RDF 1.2, `SERVICE` federation, Spark 4.2 DataSource V2 (`format("tripatha")`), structured JSON audit logging, online hot backups, on-demand compaction, and tuning.
-- **[Architecture & Internals](docs/ARCH.md)** — storage layout across Accumulo, HBase, and RocksDB, Sail-to-backends UML map, write/query paths, statistics, batched joins, inference, search indexes, and the `O1`–`O55` optimization catalogue.
+- **[Architecture & Internals](docs/ARCH.md)** — storage layout across Accumulo, HBase, and RocksDB, Sail-to-backends UML map, write/query paths, statistics, batched joins, inference, search indexes, ACIDity across backends (§23), and the `O1`–`O57` optimization catalogue.
 - **[Quickstart Examples](examples/)** — runnable remote Java 25 RDF4J 6.1 client (`examples/rdf4j-remote/`), embedded RocksDB Sail app, Python + GraphRAG + PySpark analytics, TypeScript Node 22+ client, multi-tenant API keys & OIDC/JWT YAML, and `curl` HTTP recipes.
 - **[Backends Study](BACKENDS-STUDY.md)** — storage SPI abstraction and HBase / RocksDB design rationale.
 - **[Performance Review](PERFORMANCE-REVIEW.md)** — full per-template single-node and 1B-triple cluster benchmark reports.
@@ -105,9 +109,10 @@ mvn verify -pl tripatha.rocksdb,tripatha.test,tripatha.sail,tripatha.loader,trip
 mvn -pl tripatha.api test -Dtest=TypeEncodingDelimiterTest
 mvn -pl tripatha.test verify -Dit.test=RyaStoreDAOIT -Dtest=none -Dsurefire.failIfNoSpecifiedTests=false
 
-# architecture checks and the HTTP benchmark driver, without a running server
+# architecture checks, HTTP benchmark driver, and cluster transaction fault-test self-test (no running server)
 mvn -pl tripatha.sparql -am test -Dtest=ArchitectureTest -Dsurefire.failIfNoSpecifiedTests=false
 python3 -B tripatha.loader/test_bench_http.py
+python3 -B tripatha.loader/test_cluster_tx.py
 
 # coverage of the unit and integration tests together, in tripatha.coverage/target/site/jacoco-aggregate
 mvn clean verify -Pcoverage
@@ -142,15 +147,16 @@ The endpoint is packaged as `tripatha.sparql/target/tripatha.sparql-<version>.ja
 
 ### Tripatha on one machine, against engines built for one machine
 
-Tripatha is built to run on distributed stores, Accumulo and HBase clusters, with cell-level labels and up to 10^12 triples. Its RocksDB backend runs the same code on a single machine. How far does that cost it against engines built only for one machine? This compares them on **WatDiv**, a standard SPARQL benchmark that none of the three engines was tuned for.
+Tripatha is built to run on distributed stores, Accumulo and HBase clusters, with cell-level labels and up to 10^12 triples. Its RocksDB backend runs the same code on a single machine. How far does that cost it against engines built only for one machine? This compares them on **WatDiv**, a standard SPARQL benchmark that none of the four engines was tuned for.
 
 **The engines,** on one machine, each measured alone, over HTTP:
 
 | Engine | What it is | Here |
 |---|---|---|
 | **Tripatha** | This project: RocksDB inside, the same query engine and storage interface as on Accumulo and HBase | its native executable, profile-guided build, `-Xms6g -Xmx6g`, the entity index on |
-| [QLever](https://github.com/ad-freiburg/qlever) 0.6.0 | A single-machine engine for large analytical queries, over an index it builds in advance | Homebrew build, `-m 6G` |
-| [Oxigraph](https://github.com/oxigraph/oxigraph) 0.5.13 | An embedded store which, like Tripatha here, keeps its data in RocksDB | the pinned release, read-only |
+| [Apache Jena Fuseki](https://jena.apache.org/documentation/fuseki2/) 6.4.0 | The reference Apache Jena SPARQL server on TDB2 with `tdb2.tdbstats` (`stats.opt`) cost-based join optimization | `-Xms6g -Xmx6g`, TDB2 parallel bulk load |
+| [Oxigraph](https://github.com/oxigraph/oxigraph) 0.5.14 | An embedded store which, like Tripatha here, keeps its data in RocksDB | the pinned release, read-only |
+| [QLever](https://github.com/ad-freiburg/qlever) 0.7.0 | A single-machine engine for large analytical queries, over an index it builds in advance | Homebrew build, `-m 6G` |
 
 **What Tripatha carries that the others don't.** Everything in it is designed so that the same plan holds on a cluster of servers:
 - **A storage interface three backends share.** Each call is one native operation of a distributed sorted store (a range scan, a batch of ranges, a write), and the query engine works on generic labelled cells, not on structures only one machine could hold.
@@ -159,61 +165,59 @@ Tripatha is built to run on distributed stores, Accumulo and HBase clusters, wit
 - **Every statement three times** (`spo`, `po`, `osp`), plus cardinality counters and an entity index, all kept up to date on every write: it takes updates online.
 - **RDF4J's evaluation,** binding set by binding set.
 
-**The results,** measured on 2026-11-21 with `compare.sh`:
-- **The setup:** commit `c1e1968`, on one machine (12 cores, 24 GB, macOS, NVMe).
-- **The benchmark:** WatDiv at scale factor 100, 10,867,277 statements, 5 queries from each of its 20 templates.
-- **The checks:** all three engines held the same statements, and every query returned the same rows on all three.
-- **The times:** the median of 10 timed runs, to the last byte of a TSV result over HTTP, with a warm cache.
+**The results,** measured on 2026-12-19–21 with `compare.sh`:
+- **The setup:** one machine (12 cores, 26 GB, macOS, NVMe), each engine alone.
+- **The benchmark:** WatDiv v0.6 at scale factor 100, `10,974,325` statements (`10,890,631` unique), 5 queries from each of its 20 templates.
+- **The checks:** all four engines held the same statements, and every query (`100 / 100`) returned the exact same rows on all four.
+- **The times:** the median of 10 timed runs (after 3 warm-up runs), to the last byte of a TSV result over HTTP, with a warm cache.
 
 Geometric means, in ms:
 
-| Queries | Count | Tripatha | QLever | Oxigraph |
-|---|---|---|---|---|
-| **All** | 100 | **2.3** | 9.5 | 3.8 |
-| Linear (L) | 25 | **1.3** | 3.7 | 1.5 |
-| Star (S) | 35 | **1.1** | 6.0 | 2.0 |
-| Snowflake (F) | 25 | 1.5 | 14.9 | **1.4** |
-| Complex (C) | 15 | **54.7** | 65.0 | 398.7 |
-| Fastest on (templates of 20) | | **13** (5 tied with Oxigraph) | 3 | 9 |
+| Queries | Count | Tripatha | Fuseki 6.4.0 | Oxigraph 0.5.14 | QLever 0.7.0 |
+|---|---|---|---|---|---|
+| **All** | 100 | **2.2** | 3.0 | 4.3 | 9.6 |
+| Linear (L) | 25 | **1.9** | 2.3 | 2.3 | 3.9 |
+| Star (S) | 35 | **1.0** | 1.5 | 2.0 | 6.0 |
+| Snowflake (F) | 25 | **1.3** | **1.3** | 1.4 | 15.5 |
+| Complex (C) | 15 | **46.6** | 111.7 | 397.7 | 58.2 |
+| Fastest on (templates of 20) | | **8** (1 tied with Oxigraph) | 6 | 5 | 2 |
 
 <details>
 <summary>Per template: the median of its 5 queries, in ms</summary>
 
-| Template | Rows | Tripatha | QLever | Oxigraph |
-|---|---|---|---|---|
-| L1 | 0–3 | **0.5** | 4.1 | **0.5** |
-| L2 | 12–212 | 9.9 | **4.4** | 12.5 |
-| L3 | 9–26 | **0.4** | 2.2 | **0.4** |
-| L4 | 46–66 | **1.4** | 2.8 | 1.7 |
-| L5 | 49–275 | **4.1** | 5.9 | 6.2 |
-| S1 | 0–9 | **1.4** | 66.2 | 1.5 |
-| S2 | 16–128 | **1.0** | 3.4 | 1.5 |
-| S3 | 0 | 5.4 | 5.6 | **4.7** |
-| S4 | 0–5 | 3.6 | **3.1** | 43.8 |
-| S5 | 0 | **0.4** | 5.2 | 3.2 |
-| S6 | 0–16 | 2.0 | 2.9 | **1.3** |
-| S7 | 0 | **0.2** | 4.6 | **0.2** |
-| F1 | 0–10 | **2.5** | 9.0 | 8.3 |
-| F2 | 1–7 | **1.1** | 20.9 | **1.1** |
-| F3 | 1–2 | 0.6 | 10.2 | **0.4** |
-| F4 | 0–60 | 4.0 | 39.2 | **2.0** |
-| F5 | 13–51 | **1.2** | 10.0 | **1.2** |
-| C1 | 26 | **11.7** | 21.8 | 12.9 |
-| C2 | 6 | 47.8 | **35.7** | 291.0 |
-| C3 | 444,070 | **289.8** | 354.7 | 16,693.3 |
+| Template | Rows | Tripatha | Fuseki 6.4.0 | Oxigraph 0.5.14 | QLever 0.7.0 |
+|---|---|---|---|---|---|
+| L1 | 2–3 | 0.5 | 1.2 | **0.4** | 3.7 |
+| L2 | 227 | 8.2 | **4.6** | 14.2 | 5.1 |
+| L3 | 23–52 | 0.5 | 0.9 | **0.4** | 2.0 |
+| L4 | 51–62 | **1.5** | 1.6 | 1.8 | 3.2 |
+| L5 | 258 | **7.3** | 7.8 | 12.6 | 7.7 |
+| S1 | 4–16 | **0.8** | 1.3 | 1.1 | 99.8 |
+| S2 | 14–38 | **0.8** | 1.1 | 1.4 | 3.2 |
+| S3 | 0–321 | 4.9 | **1.6** | 4.7 | 5.6 |
+| S4 | 0–2 | 2.9 | 10.7 | 41.9 | **2.8** |
+| S5 | 0 | **0.5** | 1.3 | 3.1 | 5.7 |
+| S6 | 0–10 | 1.7 | **1.0** | 1.2 | 2.4 |
+| S7 | 0 | **0.2** | 0.5 | **0.2** | 3.9 |
+| F1 | 0–10 | **1.6** | 3.0 | 6.7 | 8.5 |
+| F2 | 0–10 | 0.5 | 0.7 | **0.4** | 25.7 |
+| F3 | 1–14 | 1.0 | 0.8 | **0.7** | 9.0 |
+| F4 | 0–21 | 3.1 | **1.7** | 2.2 | 50.9 |
+| F5 | 23–61 | 1.2 | **1.0** | 1.3 | 8.8 |
+| C1 | 38 | 11.2 | **6.5** | 14.9 | 22.2 |
+| C2 | 1 | **35.6** | 78.1 | 254.8 | 39.1 |
+| C3 | 406,156 | 253.3 | 2,725.6 | 16,792.3 | **223.2** |
 
 </details>
 
 **What it shows:**
-- **Ahead overall, despite the extra work.** Over all 100 queries, Oxigraph takes 1.7 times Tripatha's time and QLever 4.2 times.
-- **The 85 small queries** (linear, star, snowflake): 1.28 ms on Tripatha, 1.66 on Oxigraph, 6.79 on QLever.
-  - Tripatha leads on the stars and the linear queries.
-  - It trails Oxigraph on four templates (S3, S6, F3, F4), by 0.2 to 2 ms. There its time goes into building and hashing the keys of thousands of lookups, where Oxigraph joins integer IDs (ARCH.md 20.2.6).
-  - QLever spends a few milliseconds even on the smallest: 4.1 ms on L1, which returns 0 to 3 rows.
-- **The complex queries:** Tripatha is 16 % faster than QLever and 7 times faster than Oxigraph.
-  - QLever stays ahead on C2 (35.7 against 47.8 ms), and on L2 and S4.
-  - C3, the largest answer (444,070 rows), takes 290 ms against QLever's 355. Its patterns whose values the query never returns are counted, not read (O26).
-- **Since the comparison of 2026-11-20** (commit `70ca405`), the geometric mean of all 100 went from 2.6 to 2.3 ms. QLever and Oxigraph also measured 5 to 6 % faster on this run, so part of it is the machine. The changes in between are O5, O6, O8, O9 and O27, which reads planning's counters together and matters most on Accumulo and HBase.
+- **Ahead overall across all four engines, despite the extra work.** Over all 100 queries, Tripatha finishes first at **2.2 ms** — **1.36×** faster than Apache Jena Fuseki 6.4.0 (`3.0 ms`), **1.95×** faster than Oxigraph (`4.3 ms`), and **4.36×** faster than QLever (`9.6 ms`), winning or tying every query shape.
+- **The 85 small queries** (linear, star, snowflake): **1.30 ms** on Tripatha, `1.61 ms` on Fuseki, `1.91 ms` on Oxigraph, and `6.99 ms` on QLever.
+  - Tripatha leads Linear and Star queries and ties Fuseki on Snowflake (`1.3 ms`).
+  - Fuseki leads six templates (`L2`, `S3`, `S6`, `F4`, `F5`, `C1`) and Oxigraph leads four (`L1`, `L3`, `F2`, `F3`, tying `S7`), typically by `0.1–3.6 ms` where integer-ID dictionary joins avoid building and hashing UTF-8 lookup keys (ARCH.md 20.2.6).
+- **The complex queries:** Tripatha leads overall at **46.6 ms** — **1.25×** faster than QLever (`58.2 ms`), **2.40×** faster than Fuseki (`111.7 ms`), and **8.53×** faster than Oxigraph (`397.7 ms`).
+  - Tripatha wins `C2` (`35.6 ms` vs QLever `39.1 ms`, Fuseki `78.1 ms`, Oxigraph `254.8 ms`).
+  - On `C3` (406,156 rows), Tripatha runs in `253.3 ms` (and **`186 ms`** after O57 compact storage) — **10.8×** faster than Fuseki (`2,725.6 ms`) and **66×** faster than Oxigraph (`16,792.3 ms`), because patterns whose values the query never returns are counted rather than read (`O26`).
 - **Write performance & compact storage (`O56` + `O57`, [ARCH §20.6.12–13](docs/ARCH.md#20612-single-instance-rocksdb-parallel-sst-bulk-loader--live-parallel-wal-ingestion-o56)):**
   - **Offline bulk load & footprint** (`RocksBulkFileLoader`, bottommost ZSTD + 16 KB trained dictionary on 4 KB blocks + `eval` singleton pruning): loads WatDiv SF100 (`10.97M` triples) in **`13.7 s`** (`801k triples/s`, **`0.39 GB` / `402 MB`** on disk — down from `86 s` / `1.00 GB`, **3.1× smaller than Oxigraph `1.22 GB`**, **3.5× smaller than Fuseki `1.38 GB`**, and **`~0.29 GB`** without the optional entity index vs QLever's `0.28 GB` read-only index), while maintaining labelled cells, three orders, cardinality/histogram stats, and the 16-shard entity index.
   - **Live HTTP `POST` ingestion** (`tripatha.loader/live-ingest-bench.sh`, `1M` WatDiv N-Triples, full WAL durability): **`5.10 s`** (`196k triples/s`, `entity=true`; **`4.21 s` / `238k triples/s`** with `entity=false`) on `1×1M` POST and **`5.63 s`** (`178k triples/s`) on `10×100k` batched POSTs — #1 ahead of both Oxigraph (`6.11 s` / `6.00 s`) and Apache Jena Fuseki (`6.82 s` / `7.95 s`).
@@ -225,14 +229,14 @@ WatDiv tests pure BGP join shapes; **BSBM** (`tripatha.loader/compare-bsbm.sh`, 
 
 | Suite | Comparable | Tripatha | Apache Jena Fuseki 6.4.0 | Oxigraph 0.5.14 | QLever v0.7.0 |
 |---|---:|---:|---:|---:|---:|
-| **WatDiv 10.9M** (3+10 runs) | 100 / 100 | **2.2 ms** (`0.99 GB`; Complex **46.6 ms**) | 3.0 ms (`1.38 GB`; Complex 111.7 ms) | 4.3 ms (`1.22 GB`) | 9.6 ms (`0.28 GB`) |
+| **WatDiv 10.9M** (3+10 runs) | 100 / 100 | **2.2 ms** (**0.39 GB** O57; Complex **46.6 ms**) | 3.0 ms (`1.38 GB`; Complex 111.7 ms) | 4.3 ms (`1.22 GB`) | 9.6 ms (`0.28 GB`) |
 | **BSBM Explore** (3 warm-up + 10 timed runs) | 55 / 60 | **1.17 ms** (all 60: **1.08 ms**, 1.56 GB RSS) | 2.83 ms (**2.42×**; 4.58 GB RSS, `E05` 498 ms) | 1.63 ms (**1.39×**) | 13.44 ms (**11.5×**) |
 | **BSBM BI** (1 warm-up + 3 timed runs, 30 s cap) | 20 / 24 *(T **40/40**, F 39/40)* | **45.0 ms** (all 40: **52.8 ms**) | 274.5 ms (**6.10×**; 39/40: 230.7 ms, `B04-03` timeout) | 534.0 ms (**11.86×**) | **38.9 ms** (414 MB RSS) |
 | **HTTP concurrency 1c / 8c / 32c** (BSBM Explore) | 55 queries | **241.2** / **937.4** / **1,169.8 req/s** (`0` err, 1,979 MB) | 18.8 / 19.3 / 20.3 req/s (**57.6×** at 32c, 4,129 MB) | 57.8 / 286.2 / 85.3* req/s (`240,942` err at 32c) | 47.6 / 102.9 / 78.3 req/s (`0` err, 2,073 MB) |
 | **RDF 1.2 provenance** (3.9M triples, 8 × 5) | 35 / 40 *(F `R05` timeout)* | **0.64 ms** (all 40: **0.62 ms**, **0.32 GB** disk) | 316.2 ms (**491×**; `R05` >60 s timeout, 0.80 GB) | 83.7 ms (all 40: 160.1 ms = **258×**, 0.59 GB) | — (no RDF 1.2) |
 | **LUBM OWL/RDFS inference** (2.91M triples, 8 × 5) | 40 queries | **2.0 ms** geo-mean (O53: **0.46–5.6 ms** on 7/8 shapes, **139.5 ms** 300k `COUNT`; zero materialization) | — | — (no OWL/RDFS) | — (no OWL/RDFS) |
 | **Full-Text + GeoSPARQL** (1.2M triples + visibility, 8 × 5) | 40 / 40 | **3.8 ms** indexed vs `123.9 ms` unindexed (**32.9×** under O55a; GeoSPARQL **160–169×**, hybrid `H01` **88×**, term/phrase **63–103×**, zero slowdowns) | — | — | — |
-| **W3C `w3c/rdf-tests` SPARQL 1.1 & 1.2** (36 official manifests) | 761 tests | **713 / 761 (93.7%)** — **100%** across 23 manifests (**8/10 SPARQL 1.2** incl. `eval-triple-terms` 41/41 & `lang-basedir` 13/13; `exists` 6/6) | — | — | — |
+| **W3C `w3c/rdf-tests` RDF 1.1/1.2 & SPARQL 1.1/1.2** (50 official manifests) | 2,105 tests | **2,017 / 2,105 (95.8%)** — **33/50** manifests at `100%` (SPARQL `729/761 = 95.8%`, `9/10` SPARQL 1.2; RDF 1.1 `958/993`, RDF 1.2 `330/351`, 0 storage deltas) | — | — | — |
 
 - On **WatDiv 10M**, Tripatha runs in **`2.2 ms`** across all 100 queries (**`1.36×`** faster than Apache Jena Fuseki 6.4.0 TDB2 `3.0 ms`, **`1.95×`** faster than Oxigraph `4.3 ms`, and **`4.36×`** faster than QLever `9.6 ms`), winning all four shapes — including a Complex (`C`) record of **`46.6 ms`** under O54 (`1.25×` ahead of QLever `58.2 ms`, **`2.40×`** ahead of Fuseki `111.7 ms`, and **`8.53×`** ahead of Oxigraph `397.7 ms`; `C3` `251.8 ms` vs Fuseki `2,743 ms` = **`10.9×`**).
 - On **BSBM Explore**, Tripatha finishes first overall (`1.08 ms` across all 60 queries; `1.17 ms` across 55 comparable), ahead of Oxigraph (`1.63 ms`), **`2.42×`** ahead of Fuseki 6.4.0 (`2.83 ms`, **`39.6×`** on `E05` `12.6` vs `498.4 ms`, using `2.9×` less RAM), and `11.5×` ahead of QLever (`13.44 ms`).
@@ -245,12 +249,13 @@ WatDiv tests pure BGP join shapes; **BSBM** (`tripatha.loader/compare-bsbm.sh`, 
 
 ### Run it yourself
 
-The WatDiv comparison is `tripatha.loader/compare.sh` (BSBM is `tripatha.loader/compare-bsbm.sh --suite explore|bi|all`, multi-client HTTP concurrency is `tripatha.loader/compare-concurrent.sh`, RDF 1.2 is `tripatha.loader/compare-rdf12.sh`, LUBM OWL/RDFS inference is `tripatha.loader/compare-lubm.sh`, and Full-Text + GeoSPARQL is `tripatha.loader/compare-search.sh`). It needs macOS or Linux and about 3 GB of disk at the default scale. The first run takes 30 to 45 minutes; later runs, which reuse the data and the loaded stores, about 25.
+The WatDiv comparison is `tripatha.loader/compare.sh` (BSBM is `tripatha.loader/compare-bsbm.sh --suite explore|bi|all`, multi-client HTTP concurrency is `tripatha.loader/compare-concurrent.sh`, RDF 1.2 is `tripatha.loader/compare-rdf12.sh`, LUBM OWL/RDFS inference is `tripatha.loader/compare-lubm.sh`, Full-Text + GeoSPARQL is `tripatha.loader/compare-search.sh`, live HTTP `POST` ingestion is `tripatha.loader/live-ingest-bench.sh`, and multi-endpoint cluster transaction fault injection is `tripatha.loader/cluster-tx-test.py`). It needs macOS or Linux and about 3 GB of disk at the default scale. The first run takes 30 to 45 minutes; later runs, which reuse the data and the loaded stores, about 25.
 1. **Install what it needs.** `tripatha.loader/compare.sh --check` lists anything still missing, with the command that installs it. [tripatha.loader/README.md](tripatha.loader/README.md) has the full list for macOS and for Linux:
    - a JDK 25 with GraalVM's `native-image`: Oracle GraalVM gives the profile-guided build measured here, GraalVM Community the default build;
    - Maven;
    - a C++ compiler and Boost, for WatDiv;
-   - QLever.
+   - QLever;
+   - Apache Jena Fuseki (`brew install fuseki` on macOS, or download `apache-jena-fuseki` and set `FUSEKI_JAR=.../fuseki-server.jar` on Linux; omit `fuseki` from `--engines` to skip it).
 
    Oxigraph and WatDiv are downloaded and checked by the script.
 2. **Run it** from the repository's root:
@@ -268,7 +273,7 @@ The WatDiv comparison is `tripatha.loader/compare.sh` (BSBM is `tripatha.loader/
    The data, the queries and the loaded stores are kept, so a second run only measures.
 3. **Read the report:** `tripatha.loader/target/compare/compare-<date>.md`, and the same as CSV. It starts with each engine's version, settings, load time and size. It checks that the engines hold the same statements and return the same rows, and it leaves out of the means any query on which they don't. [Reading the comparison](tripatha.loader/README.md#reading-the-comparison) explains how each figure is made.
 
-Options: `--scale N` (WatDiv's scale factor), `--per-template N`, `--engines tripatha,qlever,oxigraph`, `--only C1,C2` (templates), `--warmup N`, `--runs N`.
+Options: `--scale N` (WatDiv's scale factor), `--per-template N`, `--engines tripatha,qlever,oxigraph,fuseki`, `--only C1,C2` (templates), `--warmup N`, `--runs N`.
 
 WatDiv is the work of G. Aluç, O. Hartig, M. T. Özsu and K. Daudjee: *[Diversified stress testing of RDF data management systems](https://doi.org/10.1007/978-3-319-11964-9_13)*, ISWC 2014. It publishes no license, so it isn't part of this repository: the script fetches it from its publisher. It seeds its generator from the clock, so each machine gets its own dataset: compare figures only within one.
 
@@ -352,7 +357,7 @@ tripatha.standalone/target/tripatha --tripatha.backend=rocksdb --tripatha.rocksd
 
 By default (`tripatha.tx.enabled=false`), writes stream directly to storage for maximum bulk ingest speed. Enabling `tripatha.tx.enabled=true` activates an opt-in, backend-agnostic ACID layer across **RocksDB**, **Accumulo**, and **HBase** built on connection-scoped write buffering (real `rollback()` and read-your-own-writes), a crash-safe `<prefix>txlog` write-ahead journal with serialized pre-takeover recovery, and visibility-scoped graph/subject Optimistic Concurrency Control backed by native single-row compare-and-set (`ConditionalWriter`, `Table.checkAndMutate`, and RocksDB CAS) with background lease renewal and mid-apply lease fencing.
 
-- **RocksDB (single-node)** adds native **Snapshot Isolation** (`org.rocksdb.Snapshot` + atomic multi-table `WriteBatch`) so readers never block writers and never see uncommitted or half-applied commits, with zero metadata-scan overhead.
+- **RocksDB (single-node)** adds native **Snapshot Isolation** (`org.rocksdb.Snapshot` + atomic multi-table `WriteBatch`) so readers never block writers and never see uncommitted or half-applied commits, with zero metadata-scan overhead. Every query reads one snapshot, inside a transaction or not, and a commit that contains `CLEAR` or `DROP` is stored in one step like any other. The exception is a commit larger than 256 MB that fails or is interrupted by a crash: readers may see a part of it until the journal replays it.
 - **Accumulo & HBase (clusters)** add ordered seqlock consistent reads (`tripatha.tx.consistent-reads=true`, default) over bounded O(1) active-lock and journal slots so single queries and multi-graph read-only transactions never observe half-applied commits, while keeping unrelated named-graph reads non-blocking and preserving the zero-iterator storage layout.
 
 See **[docs/ARCH.md §23 — Transactions and ACIDity across backends](docs/ARCH.md#23-transactions-and-acidity-across-backends)** for the full architecture, `<prefix>txlog` schema, fencing/recovery protocol, backend specifics, and operational boundaries, and **[docs/USER_MANUAL.md §7.5](docs/USER_MANUAL.md#75-transactions-crash-recovery--optimistic-concurrency-tripathatx)** for configuration and HTTP status semantics.
@@ -437,10 +442,16 @@ Instead of the connection arguments, `--tripatha.accumulo.client-properties` can
 | `tripatha.sparql.read-only` | `false` | Reject all SPARQL updates, bulk ingest, Graph Store writes, and `/admin/compact` with HTTP 403 |
 | `tripatha.sparql.api-key` | `""` | Optional single shared secret required via `Authorization: Bearer` or `X-API-Key` on `/sparql/**` and `/admin/**` |
 | `tripatha.sparql.api-keys.<name>.*` | `{}` | Named multi-tenant API keys (`secret`, `authorizations`, `default-visibility`, `read-only`, `allow-request-visibility`, `allow-admin`) — see [Multi-tenant API keys](#multi-tenant-api-keys-compaction--audit-logging) |
+| `tripatha.sparql.jwt.*` | disabled | Pure-JDK OIDC/JWT bearer auth (`jwks-uri`, `issuer`, `audience`, `auths-claim`, `visibility-claim`, `roles-claim`) mapped directly to cell-level visibility and RBAC |
+| `tripatha.sparql.ui-examples` | `false` | Show the built-in sample dataset & query **Examples** menu in the YASGUI query page |
 | `tripatha.sparql.result-cache-mb` | `0` | Bounded write-invalidating SPARQL query result cache in MiB (automatically partitioned by effective authorizations) |
 | `tripatha.sparql.allow-federation` | `false` | Enable SSRF-hardened SPARQL 1.1 `SERVICE` / `SERVICE SILENT` federated queries (optionally scoped by `federation-allowed-hosts`) |
 | `tripatha.sparql.audit-log` | `false` | Emit single-line JSON audit records under logger `org.tripatha.sparql.audit` (never logs API key secrets) |
 | `tripatha.sparql.backup-dir` | `""` | Enable online zero-downtime RocksDB Checkpoint backups (`POST /admin/backup`, `GET /admin/backups`, `backup-retain`) |
+| `tripatha.tx.enabled` | `false` | Enable opt-in ACID transactions (buffering, `<prefix>txlog` crash-recovery journal, OCC locks, RocksDB Snapshot Isolation, and cluster seqlock consistent reads; requires `immediate` scans on Accumulo) |
+| `tripatha.tx.locking` | `graph` | Optimistic lock granularity when `tripatha.tx.enabled=true`: `graph`, `subject`, or `none` |
+| `tripatha.tx.consistent-reads` | `true` | Enable ordered seqlock consistent reads on Accumulo/HBase when `tripatha.tx.enabled=true` (RocksDB uses native snapshots instead) |
+| `tripatha.tx.lock-lease` | `30s` | Commit lease duration (automatically renewed in the background while applying writes; see [User Manual §7.5](docs/USER_MANUAL.md#75-transactions-crash-recovery--optimistic-concurrency-tripathatx)) |
 
 To try the endpoint without a cluster (add `-Dspring-boot.run.jvmArguments=-Dtripatha.test.backend=hbase` for HBase):
 
