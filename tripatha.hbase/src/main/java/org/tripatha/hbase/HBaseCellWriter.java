@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 
 import org.apache.hadoop.hbase.HConstants;
 import org.apache.hadoop.hbase.TableName;
@@ -38,6 +39,7 @@ import org.apache.hadoop.hbase.security.visibility.CellVisibility;
 
 import org.tripatha.api.persist.RyaDAOException;
 import org.tripatha.store.spi.CellWriter;
+import org.tripatha.store.spi.LostWrites;
 import org.tripatha.store.spi.RowMutation;
 import org.tripatha.store.spi.TableWriter;
 import org.tripatha.store.spi.WriterOptions;
@@ -51,6 +53,10 @@ import org.tripatha.store.trace.Trace;
  * <p>
  * HBase carries one visibility per mutation, not per cell, so a row's changes become one
  * {@link Put}, {@link Delete} or {@link Increment} per operation and label.
+ * <p>
+ * After a failure the next write starts with new, empty buffers: what a failed commit left in the old
+ * ones must not be sent with a later one, nor its error be reported to a later caller. Writes of
+ * other threads in them are lost too, and {@link LostWrites} tells those threads.
  */
 final class HBaseCellWriter implements CellWriter {
     private static final int FENCED_FLUSH_CHUNK = 10_000;
@@ -60,7 +66,10 @@ final class HBaseCellWriter implements CellWriter {
 
     private final HBaseStore store;
     private final WriterOptions options;
+    private final Function<BufferedMutatorParams, BufferedMutator> opener;
     private final Map<String, Writer> tables = new HashMap<>();
+    /** About the writes in the tables' buffers, other than staged ones. */
+    private final LostWrites losses = new LostWrites();
     /**
      * Staged mutations held locally while a transactional {@code TxLeaseFence} is active so
      * {@link #discard()} drops them cleanly without touching any {@link BufferedMutator}.
@@ -68,8 +77,20 @@ final class HBaseCellWriter implements CellWriter {
     private final List<StagedBatch> staged = new ArrayList<>();
 
     HBaseCellWriter(final HBaseStore store, final WriterOptions options) {
+        this(store, options, params -> {
+            try {
+                return store.connection().getBufferedMutator(params);
+            } catch (final IOException e) {
+                throw new RyaDAOException(e);
+            }
+        });
+    }
+
+    HBaseCellWriter(final HBaseStore store, final WriterOptions options,
+            final Function<BufferedMutatorParams, BufferedMutator> opener) {
         this.store = store;
         this.options = options;
+        this.opener = opener;
     }
 
     static BufferedMutatorParams params(final TableName name, final WriterOptions options) {
@@ -108,28 +129,29 @@ final class HBaseCellWriter implements CellWriter {
     }
 
     @Override
-    public TableWriter table(final String table) {
-        return tables.computeIfAbsent(table, this::open);
+    public synchronized TableWriter table(final String table) {
+        return tables.computeIfAbsent(table, Writer::new);
     }
 
-    private Writer open(final String table) {
-        final AtomicReference<RetriesExhaustedWithDetailsException> asyncError = new AtomicReference<>();
-        try {
-            return new Writer(table,
-                    store.connection().getBufferedMutator(params(store.name(table), options, asyncError)),
-                    asyncError);
-        } catch (final IOException e) {
-            throw new RyaDAOException(e);
+    /**
+     * Drops every table's buffer with what it still holds. The mutators are not closed, as that would
+     * send it; they own nothing that needs closing.
+     */
+    private void failed(final Exception e) {
+        losses.lost(e);
+        staged.clear();
+        for (final Writer w : tables.values()) {
+            w.buffer = null;
         }
     }
 
     @Override
-    public void discard() {
+    public synchronized void discard() {
         staged.clear();
     }
 
     @Override
-    public void flush() {
+    public synchronized void flush() {
         final Trace trace = StoreTrace.current();
         final long t0 = System.nanoTime();
         try {
@@ -138,17 +160,13 @@ final class HBaseCellWriter implements CellWriter {
                 return;
             }
             org.tripatha.store.tx.TxLeaseFence.checkBeforeWrite();
+            if (org.tripatha.store.tx.TxLeaseFence.current() == null) {
+                losses.beforeFlush();
+            }
             flushMutators();
         } catch (final RuntimeException | Error e) {
             discard();
             throw e;
-        } catch (final InterruptedException e) {
-            discard();
-            Thread.currentThread().interrupt();
-            throw new RyaDAOException(e);
-        } catch (final IOException e) {
-            discard();
-            throw new RyaDAOException(e);
         } finally {
             if (trace != null) {
                 trace.flushed(System.nanoTime() - t0);
@@ -156,31 +174,56 @@ final class HBaseCellWriter implements CellWriter {
         }
     }
 
-    private void flushStaged() throws IOException, InterruptedException {
+    private void flushStaged() {
         final int total = staged.size();
         int idx = 0;
         while (idx < total) {
             org.tripatha.store.tx.TxLeaseFence.checkBeforeWrite();
             int count = 0;
-            while (idx < total && count < FENCED_FLUSH_CHUNK) {
-                final StagedBatch sb = staged.get(idx++);
-                sb.writer().mutator.mutate(sb.mutations());
-                count += sb.mutations().size();
+            try {
+                while (idx < total && count < FENCED_FLUSH_CHUNK) {
+                    final StagedBatch sb = staged.get(idx++);
+                    sb.writer().buffer().mutator().mutate(sb.mutations());
+                    count += sb.mutations().size();
+                }
+            } catch (final IOException | RuntimeException e) {
+                failed(e);
+                throw e instanceof RyaDAOException r ? r : new RyaDAOException(e);
             }
             flushMutators();
         }
         staged.clear();
     }
 
-    private void flushMutators() throws IOException, InterruptedException {
-        final List<Writer> writers = new ArrayList<>(tables.values());
-        if (writers.size() == 1) {
-            writers.get(0).flushAndCheck();
-        } else if (!writers.isEmpty()) {
-            final List<Future<?>> flushes = new ArrayList<>(writers.size());
-            for (final Writer w : writers) {
+    /** Sends every table's buffer. If any of it fails, all of it counts as lost. */
+    private void flushMutators() {
+        try {
+            sendBuffers();
+        } catch (final InterruptedException e) {
+            failed(e);
+            Thread.currentThread().interrupt();
+            throw new RyaDAOException(e);
+        } catch (final IOException | RuntimeException e) {
+            failed(e);
+            throw e instanceof RyaDAOException r ? r : new RyaDAOException(e);
+        }
+        losses.confirmed();
+    }
+
+    private void sendBuffers() throws IOException, InterruptedException {
+        final List<Buffer> buffers = new ArrayList<>(tables.size());
+        for (final Writer w : tables.values()) {
+            if (w.buffer != null) {
+                buffers.add(w.buffer);
+            }
+        }
+        if (buffers.size() == 1) {
+            buffers.get(0).flushAndCheck();
+        } else if (!buffers.isEmpty()) {
+            final List<Future<?>> flushes = new ArrayList<>(buffers.size());
+            for (final Buffer b : buffers) {
                 flushes.add(HBaseStore.POOL.submit(() -> {
-                    w.flushAndCheck();
+                    b.flushAndCheck();
                     return null;
                 }));
             }
@@ -199,14 +242,17 @@ final class HBaseCellWriter implements CellWriter {
     }
 
     @Override
-    public void close() {
+    public synchronized void close() {
         try {
             flush();
         } finally {
             RyaDAOException failure = null;
             for (final Writer w : tables.values()) {
+                if (w.buffer == null) {
+                    continue;
+                }
                 try {
-                    w.mutator.close();
+                    w.buffer.mutator().close();
                 } catch (final IOException e) {
                     failure = failure == null ? new RyaDAOException(e) : failure;
                 }
@@ -228,11 +274,26 @@ final class HBaseCellWriter implements CellWriter {
         };
     }
 
-    /** One table's buffer. */
+    /** A mutator, and the error of a buffer it sent on its own. */
+    private record Buffer(BufferedMutator mutator, AtomicReference<RetriesExhaustedWithDetailsException> asyncError) {
+        void flushAndCheck() throws IOException {
+            mutator.flush();
+            checkAsyncError();
+        }
+
+        void checkAsyncError() {
+            final RetriesExhaustedWithDetailsException err = asyncError.getAndSet(null);
+            if (err != null) {
+                throw new RyaDAOException(err);
+            }
+        }
+    }
+
+    /** One table. */
     private final class Writer implements TableWriter {
         private final String table;
-        private final BufferedMutator mutator;
-        private final AtomicReference<RetriesExhaustedWithDetailsException> asyncError;
+        /** Null until the first write, and after a failure. */
+        private Buffer buffer;
         /** Looked up on the first counter delta, so tables without counters never read their descriptor. */
         private HBaseStore.CounterMode counterMode;
 
@@ -243,28 +304,26 @@ final class HBaseCellWriter implements CellWriter {
             return counterMode;
         }
 
-        Writer(final String table, final BufferedMutator mutator,
-                final AtomicReference<RetriesExhaustedWithDetailsException> asyncError) {
+        Writer(final String table) {
             this.table = table;
-            this.mutator = mutator;
-            this.asyncError = asyncError;
         }
 
-        void flushAndCheck() throws IOException {
-            mutator.flush();
-            checkAsyncError();
-        }
-
-        private void checkAsyncError() {
-            final RetriesExhaustedWithDetailsException err = asyncError.getAndSet(null);
-            if (err != null) {
-                throw new RyaDAOException(err);
+        private Buffer buffer() {
+            if (buffer == null) {
+                final AtomicReference<RetriesExhaustedWithDetailsException> asyncError = new AtomicReference<>();
+                buffer = new Buffer(opener.apply(params(TableName.valueOf(table), options, asyncError)), asyncError);
             }
+            return buffer;
         }
 
         @Override
         public void write(final RowMutation m) {
-            checkAsyncError();
+            synchronized (HBaseCellWriter.this) {
+                doWrite(m);
+            }
+        }
+
+        private void doWrite(final RowMutation m) {
             final List<Mutation> out = toMutations(m);
             final Trace trace = StoreTrace.current();
             if (trace != null) {
@@ -283,9 +342,16 @@ final class HBaseCellWriter implements CellWriter {
                 staged.add(new StagedBatch(this, out));
                 return;
             }
+            losses.beforeWrite();
             try {
-                mutator.mutate(out);
+                final Buffer current = buffer();
+                current.checkAsyncError();
+                current.mutator().mutate(out);
+            } catch (final RyaDAOException e) {
+                failed(e);
+                throw e;
             } catch (final IOException e) {
+                failed(e);
                 throw new RyaDAOException(e);
             }
         }
