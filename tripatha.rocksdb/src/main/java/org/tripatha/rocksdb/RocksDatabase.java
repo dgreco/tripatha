@@ -83,6 +83,10 @@ final class RocksDatabase {
     /** Handles of dropped tables: a scanner may still be reading one, so they are closed with the database. */
     private final List<ColumnFamilyHandle> retired = new ArrayList<>();
     private int uses;
+    private final Object snapshotLock = new Object();
+    /** What readers see while a commit too large for one write batch is being stored, else {@code null}. */
+    private RocksSnapshot held;
+    private int holds;
 
     /** Opens the database of a directory, or shares the one this JVM already has open. Pair with {@link #release()}. */
     static RocksDatabase acquire(final Path directory) {
@@ -204,6 +208,32 @@ final class RocksDatabase {
     /** Monitor serializing single-row {@code compareAndSet} operations on this database. */
     Object casLock() {
         return casLock;
+    }
+
+    /** The state readers may see now: the latest one, or the one before a large commit still being stored. */
+    RocksSnapshot openSnapshot() {
+        synchronized (snapshotLock) {
+            return held != null ? new RocksSnapshot(held) : new RocksSnapshot(this);
+        }
+    }
+
+    /** Keeps {@link #openSnapshot()} at the current state. Pair with {@link #releaseReaders()}. */
+    void holdReaders() {
+        synchronized (snapshotLock) {
+            if (held == null) {
+                held = new RocksSnapshot(this);
+            }
+            holds++;
+        }
+    }
+
+    void releaseReaders() {
+        synchronized (snapshotLock) {
+            if (--holds == 0) {
+                held.close();
+                held = null;
+            }
+        }
     }
 
     /** Another use of the open database (a scanner's, for example). Pair with {@link #release()}. */

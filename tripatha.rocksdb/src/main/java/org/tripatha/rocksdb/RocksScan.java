@@ -184,6 +184,16 @@ final class RocksScan implements CellScanner {
         }
     }
 
+    /** Whether this scan would return a cell with this key and value, stored or not. */
+    boolean selects(final byte[] key, final byte[] value) {
+        for (final byte[][] b : bounds) {
+            if (Arrays.compareUnsigned(key, b[0]) >= 0 && (b[1] == null || Arrays.compareUnsigned(key, b[1]) < 0)) {
+                return accepts(RocksCodec.cell(key, value, counters));
+            }
+        }
+        return false;
+    }
+
     private boolean accepts(final Cell cell) {
         if (!spec.families().isEmpty() || !spec.columns().isEmpty()) {
             boolean selected = false;

@@ -274,7 +274,7 @@ public final class RocksStore implements Store, FastStreamIngester {
 
     @Override
     public org.tripatha.store.spi.StoreSnapshot openSnapshot() {
-        return new RocksSnapshot(database);
+        return database.openSnapshot();
     }
 
     @Override
@@ -298,7 +298,7 @@ public final class RocksStore implements Store, FastStreamIngester {
     }
 
     /** The filters of a spec, readable, for traces. */
-    private static List<String> describe(final ScanSpec spec) {
+    static List<String> describe(final ScanSpec spec) {
         final List<String> out = new ArrayList<>();
         if (spec.qualifierRegex() != null) {
             out.add("qualifier regex=" + spec.qualifierRegex());

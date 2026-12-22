@@ -27,6 +27,8 @@ import org.tripatha.store.spi.StoreSnapshot;
 final class RocksSnapshot implements StoreSnapshot {
     private final RocksDatabase database;
     private final Snapshot snapshot;
+    /** The snapshot this one shares, or {@code null} when it has its own. */
+    private final RocksSnapshot shared;
     private int refs = 1;
     private boolean ownerClosed;
 
@@ -34,6 +36,18 @@ final class RocksSnapshot implements StoreSnapshot {
         this.database = database;
         database.retain();
         this.snapshot = database.db().getSnapshot();
+        this.shared = null;
+    }
+
+    /** Another handle on an open snapshot, closed on its own. */
+    RocksSnapshot(final RocksSnapshot shared) {
+        if (!shared.retain()) {
+            throw new IllegalStateException("The snapshot is closed");
+        }
+        this.database = shared.database;
+        database.retain();
+        this.snapshot = shared.snapshot;
+        this.shared = shared;
     }
 
     Snapshot snapshot() {
@@ -59,8 +73,12 @@ final class RocksSnapshot implements StoreSnapshot {
             return;
         }
         if (--refs == 0) {
-            database.db().releaseSnapshot(snapshot);
-            snapshot.close();
+            if (shared != null) {
+                shared.release();
+            } else {
+                database.db().releaseSnapshot(snapshot);
+                snapshot.close();
+            }
             database.release();
         }
     }

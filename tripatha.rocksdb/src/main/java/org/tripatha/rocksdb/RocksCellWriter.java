@@ -15,7 +15,10 @@
  */
 package org.tripatha.rocksdb;
 
+import java.nio.ByteBuffer;
+import java.util.Collection;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import org.rocksdb.RocksDBException;
@@ -23,13 +26,17 @@ import org.rocksdb.WriteBatch;
 import org.rocksdb.WriteOptions;
 
 import org.tripatha.api.persist.RyaDAOException;
+import org.tripatha.store.spi.Cell;
 import org.tripatha.store.spi.CellWriter;
 import org.tripatha.store.spi.Durability;
+import org.tripatha.store.spi.KeyRange;
 import org.tripatha.store.spi.RowMutation;
+import org.tripatha.store.spi.ScanSpec;
 import org.tripatha.store.spi.TableWriter;
 import org.tripatha.store.spi.WriterOptions;
 import org.tripatha.store.trace.StoreTrace;
 import org.tripatha.store.trace.Trace;
+import org.tripatha.store.trace.TracedScans;
 import org.tripatha.store.visibility.VisibilityExpression;
 
 /**
@@ -40,19 +47,45 @@ import org.tripatha.store.visibility.VisibilityExpression;
  * without waiting for a flush, and the durability chooses the write-ahead log: none for
  * {@link Durability#NONE}, synced to disk for {@link Durability#SYNC}, written but not synced
  * otherwise. The latency, timeout and thread settings mean nothing for a local database.
+ *
+ * <p>An atomic commit ({@link #beginAtomic}) is one write batch whatever its size, up to
+ * {@link #ATOMIC_BYTES}: a batch is held in memory, and dropping a graph of millions of statements
+ * would not fit. A larger commit is stored in several batches. Snapshots opened meanwhile show the
+ * state before it, so readers still see all of it or nothing. Only if it fails or the process dies
+ * halfway is a part of it visible, until the commit journal replays it.
  */
 final class RocksCellWriter implements CellWriter {
+    /** The largest atomic commit stored as one write batch. */
+    static final long ATOMIC_BYTES = 256L * 1024 * 1024;
+    /** A batch keeps the memory it grew to: one that grew past this is replaced. */
+    private static final long KEPT_BYTES = 64L * 1024 * 1024;
+
     private final RocksDatabase database;
     private final long maxBytes;
+    private final long atomicBytes;
     private final WriteOptions options;
-    private final WriteBatch batch = new WriteBatch();
+    private WriteBatch batch = new WriteBatch();
     private final Map<String, TableWriter> tables = new HashMap<>();
     private long approxBytes;
     private boolean hasBufferedPuts;
     private byte[] lastValidVisibility = new byte[0];
     private boolean closed;
+    private boolean atomic;
+    /** Whether the atomic commit grew too large for one batch, so readers are held at the state before it. */
+    private boolean holding;
+    /**
+     * The cells the open atomic commit wrote and that are not stored yet, by table and key: the
+     * timestamp of a put or counter delta, {@code null} for a delete. {@code null} when no delete
+     * of the commit needs them.
+     */
+    private Map<String, Map<ByteBuffer, Long>> own;
 
     RocksCellWriter(final RocksDatabase database, final WriterOptions options) {
+        this(database, options, ATOMIC_BYTES);
+    }
+
+    RocksCellWriter(final RocksDatabase database, final WriterOptions options, final long atomicBytes) {
+        this.atomicBytes = atomicBytes;
         this.database = database;
         this.maxBytes = options.maxMemoryBytes();
         this.options = new WriteOptions().setDisableWAL(options.durability() == Durability.NONE)
@@ -66,7 +99,102 @@ final class RocksCellWriter implements CellWriter {
     }
 
     @Override
+    public boolean beginAtomic(final boolean readsOwnWrites) {
+        if (atomic) {
+            throw new IllegalStateException("An atomic commit is already open");
+        }
+        flush();
+        atomic = true;
+        own = readsOwnWrites ? new HashMap<>() : null;
+        return true;
+    }
+
+    @Override
+    public void endAtomic() {
+        if (!atomic) {
+            throw new IllegalStateException("No atomic commit is open");
+        }
+        atomic = false;
+        try {
+            flush();
+        } finally {
+            closeAtomic();
+        }
+    }
+
+    private void closeAtomic() {
+        atomic = false;
+        own = null;
+        if (holding) {
+            holding = false;
+            database.releaseReaders();
+        }
+    }
+
+    @Override
+    public void deleteVisible(final String table, final Collection<KeyRange> given, final ScanSpec spec) {
+        if (!atomic) {
+            throw new IllegalStateException("No atomic commit is open");
+        }
+        final List<KeyRange> ranges = List.copyOf(given);
+        if (ranges.isEmpty()) {
+            return;
+        }
+        final org.rocksdb.ColumnFamilyHandle cf = database.family(table);
+        final Runnable done = TracedScans.started("BatchDeleter", table, ranges, spec, RocksStore.describe(spec));
+        try (RocksScan cells = new RocksScan(database, table, ranges, spec)) {
+            // The scan reads the stored cells only: first those of this commit, still in the batch.
+            final Map<ByteBuffer, Long> unstored = own == null ? null : own.get(table);
+            if (unstored != null) {
+                final boolean counters = database.isCounters(table);
+                for (final Map.Entry<ByteBuffer, Long> cell : unstored.entrySet()) {
+                    final byte[] key = cell.getKey().array();
+                    if (cell.getValue() != null && cells.selects(key,
+                            counters ? RocksCodec.counter(0) : RocksCodec.value(cell.getValue(), new byte[0]))) {
+                        batch.delete(cf, key);
+                        approxBytes += key.length + 16L;
+                        cell.setValue(null);
+                    }
+                }
+            }
+            long deleted = 0;
+            while (cells.hasNext()) {
+                final Cell c = cells.next();
+                final byte[] key = RocksCodec.key(c.row(), c.family(), c.qualifier(), c.visibility());
+                batch.delete(cf, key);
+                approxBytes += key.length + 16L;
+                if (++deleted % 1000 == 0) {
+                    org.tripatha.store.tx.TxLeaseFence.checkFast();
+                }
+                writeIfFull();
+            }
+        } catch (final RocksDBException e) {
+            throw new RyaDAOException(e);
+        } finally {
+            done.run();
+        }
+    }
+
+    /** Writes a batch that reached its limit, first keeping readers from seeing half of an atomic commit. */
+    private void writeIfFull() {
+        if (approxBytes < (atomic ? atomicBytes : maxBytes)) {
+            return;
+        }
+        if (atomic && !holding) {
+            database.holdReaders();
+            holding = true;
+        }
+        write();
+        if (own != null) {
+            own.clear();
+        }
+    }
+
+    @Override
     public void flush() {
+        if (atomic) {
+            return;
+        }
         final Trace trace = StoreTrace.current();
         final long t0 = System.nanoTime();
         try {
@@ -80,7 +208,17 @@ final class RocksCellWriter implements CellWriter {
 
     @Override
     public void discard() {
-        batch.clear();
+        clearBatch();
+        closeAtomic();
+    }
+
+    private void clearBatch() {
+        if (approxBytes > KEPT_BYTES) {
+            batch.close();
+            batch = new WriteBatch();
+        } else {
+            batch.clear();
+        }
         approxBytes = 0;
         hasBufferedPuts = false;
     }
@@ -92,9 +230,7 @@ final class RocksCellWriter implements CellWriter {
         try {
             org.tripatha.store.tx.TxLeaseFence.checkBeforeWrite();
             database.db().write(options, batch);
-            batch.clear();
-            approxBytes = 0;
-            hasBufferedPuts = false;
+            clearBatch();
         } catch (final RuntimeException | Error e) {
             discard();
             throw e;
@@ -111,6 +247,9 @@ final class RocksCellWriter implements CellWriter {
         }
         closed = true;
         try {
+            if (atomic) {
+                discard();
+            }
             flush();
         } finally {
             batch.close();
@@ -176,12 +315,14 @@ final class RocksCellWriter implements CellWriter {
                             batch.put(cf, key, val);
                             approxBytes += key.length + val.length + 16L;
                             hasBufferedPuts = true;
+                            remember(key, timestamp);
                         }
                         case DELETE -> {
                             if (counters || u.timestamp() == RowMutation.SERVER_TIME || atOrBefore(cf, key, u.timestamp())) {
                                 batch.delete(cf, key);
                                 approxBytes += key.length + 16L;
                                 deletes++;
+                                remember(key, null);
                             }
                         }
                         case COUNTER -> {
@@ -190,6 +331,7 @@ final class RocksCellWriter implements CellWriter {
                             }
                             final byte[] val = RocksCodec.counter(u.delta());
                             batch.merge(cf, key, val);
+                            remember(key, 0L);
                             approxBytes += key.length + val.length + 16L;
                         }
                     }
@@ -200,19 +342,31 @@ final class RocksCellWriter implements CellWriter {
             if (trace != null) {
                 trace.wrote(table, m.updates().size(), deletes, batch.getDataSize() - before);
             }
-            if (approxBytes >= maxBytes) {
-                RocksCellWriter.this.write();
+            writeIfFull();
+        }
+
+        private void remember(final byte[] key, final Long timestamp) {
+            if (own != null) {
+                own.computeIfAbsent(table, t -> new HashMap<>()).put(ByteBuffer.wrap(key), timestamp);
             }
         }
 
         /**
          * Whether the stored cell is at or before a timestamp, which is what a timestamped delete
          * removes. Only flushes first when earlier buffered puts exist in this batch (deletes
-         * alone across spo/po/osp/indexes stay inside one atomic {@link WriteBatch}).
+         * alone across spo/po/osp/indexes stay inside one atomic {@link WriteBatch}). An atomic
+         * commit never does: it looks at its own unstored cells instead.
          */
         private boolean atOrBefore(final org.rocksdb.ColumnFamilyHandle cf, final byte[] key, final long timestamp)
                 throws RocksDBException {
-            if (hasBufferedPuts) {
+            if (atomic) {
+                final Map<ByteBuffer, Long> unstored = own == null ? null : own.get(table);
+                final ByteBuffer wrapped = ByteBuffer.wrap(key);
+                if (unstored != null && unstored.containsKey(wrapped)) {
+                    final Long put = unstored.get(wrapped);
+                    return put != null && put <= timestamp;
+                }
+            } else if (hasBufferedPuts) {
                 RocksCellWriter.this.write();
             }
             final byte[] stored = database.db().get(cf, key);

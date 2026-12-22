@@ -138,6 +138,8 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
     private Map<String, Long> observedVersions;
     /** Native read snapshot for Level 4a Snapshot Isolation (e.g. RocksDB {@code Snapshot}). */
     private org.tripatha.store.spi.StoreSnapshot txSnapshot;
+    /** Snapshots of reads outside a transaction, one per read, closed with its results or this connection. */
+    private final Set<org.tripatha.store.spi.StoreSnapshot> querySnapshots = ConcurrentHashMap.newKeySet();
     /** Nesting depth inside an active seqlock consistent read (avoids double-buffering helper calls). */
     private int consistentReadDepth;
     /** Guards {@link #closingIterations} while cross-thread iteration closes (query timeouts) finish. */
@@ -274,7 +276,7 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
             final Set<String> scopes = collectScopesForRead(subject, includeInferred, contexts);
             return executeConsistentRead(scopes, () -> {
                 try (CloseableIteration<? extends Statement> it =
-                        getStatementsDirect(subject, predicate, object, includeInferred, contexts)) {
+                        getStatementsDirect(conf, subject, predicate, object, includeInferred, contexts)) {
                     return it.hasNext();
                 }
             });
@@ -289,7 +291,7 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
             final Set<String> scopes = collectScopesForRead(subject, includeInferred, contexts);
             final List<Statement> rows = executeConsistentRead(scopes, () -> {
                 try (CloseableIteration<? extends Statement> it =
-                        getStatementsDirect(subject, predicate, object, includeInferred, contexts)) {
+                        getStatementsDirect(conf, subject, predicate, object, includeInferred, contexts)) {
                     return drainConsistentRead(it, conf.getTxConsistentReadMaxRows());
                 }
             });
@@ -298,18 +300,20 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
         if (consistentReadDepth == 0) {
             observeScopesForRead(subject, contexts);
         }
-        return getStatementsDirect(subject, predicate, object, includeInferred, contexts);
+        return withQuerySnapshot(snapshot -> getStatementsDirect(
+                snapshotConf(snapshot), subject, predicate, object, includeInferred, contexts));
     }
 
-    private CloseableIteration<? extends Statement> getStatementsDirect(final Resource subject, final IRI predicate,
-            final Value object, final boolean includeInferred, final Resource... contexts) throws SailException {
+    private CloseableIteration<? extends Statement> getStatementsDirect(final C readConf, final Resource subject,
+            final IRI predicate, final Value object, final boolean includeInferred, final Resource... contexts)
+            throws SailException {
         // Inferred lookups go through the query engine, which only supports "all graphs" here;
         // a context-restricted lookup (ADD/COPY/MOVE, the default graph) returns stored statements.
         if (includeInferred && conf.isInfer() && inferenceEngine != null && (contexts == null || contexts.length == 0)) {
             return inferredStatements(subject, predicate, object);
         }
         final CloseableIteration<? extends Statement> base =
-                new StoreTripleSource<>(conf, ryaDAO).getStatements(subject, predicate, object, contexts);
+                new StoreTripleSource<>(readConf, ryaDAO).getStatements(subject, predicate, object, contexts);
         if (txBuffer != null && !txBuffer.isEmpty()) {
             return txBuffer.overlay(base, subject, predicate, object, contexts);
         }
@@ -355,7 +359,7 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
      */
     public String explain(final TupleExpr tupleExpr, final Dataset dataset, final BindingSet bindings,
             final boolean includeInferred) throws SailException {
-        return plan(tupleExpr, dataset, bindings, includeInferred).optimized().toString();
+        return plan(tupleExpr, dataset, bindings, includeInferred, null).optimized().toString();
     }
 
     private record Planned(TupleExpr optimized, QueryEvaluationStep step) {
@@ -409,8 +413,11 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
     }
 
     private Planned plan(TupleExpr tupleExpr, final Dataset dataset, final BindingSet bindings,
-            final boolean includeInferred) throws SailException {
+            final boolean includeInferred, final org.tripatha.store.spi.StoreSnapshot snapshot) throws SailException {
         final C queryConf = queryConfiguration(bindings);
+        if (snapshot != null) {
+            ((StoreRdfConfiguration) queryConf).setReadSnapshot(snapshot);
+        }
         if (!includeInferred) {
             queryConf.setInfer(false);
         }
@@ -519,7 +526,7 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
             final Set<String> scopes = collectScopesForQuery(tupleExpr, dataset, bindings, queryConf);
             final List<BindingSet> rows = executeConsistentRead(scopes, () -> {
                 try (CloseableIteration<? extends BindingSet> it =
-                        plan(tupleExpr, dataset, bindings, includeInferred).step().evaluate(bindings)) {
+                        plan(tupleExpr, dataset, bindings, includeInferred, null).step().evaluate(bindings)) {
                     return drainConsistentRead(it, conf.getTxConsistentReadMaxRows());
                 } catch (final QueryEvaluationException e) {
                     throw new SailException(e);
@@ -528,7 +535,8 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
             return new CloseableIteratorIteration<>(rows.iterator());
         }
         try {
-            return plan(tupleExpr, dataset, bindings, includeInferred).step().evaluate(bindings);
+            return withQuerySnapshot(
+                    snapshot -> plan(tupleExpr, dataset, bindings, includeInferred, snapshot).step().evaluate(bindings));
         } catch (final QueryEvaluationException e) {
             throw new SailException(e);
         }
@@ -579,19 +587,20 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
     protected CloseableIteration<? extends Resource> getContextIDsInternal() throws SailException {
         if (useConsistentReads()) {
             final Set<String> scopes = collectScopesForRead(null, false);
-            final List<Resource> graphs = executeConsistentRead(scopes, this::getContextIDsDirect);
+            final List<Resource> graphs = executeConsistentRead(scopes, () -> getContextIDsDirect(conf));
             return new CloseableIteratorIteration<>(graphs.iterator());
         }
         if (consistentReadDepth == 0) {
             observeScopesForRead(null);
         }
-        return new CloseableIteratorIteration<>(getContextIDsDirect().iterator());
+        return withQuerySnapshot(
+                snapshot -> new CloseableIteratorIteration<>(getContextIDsDirect(snapshotConf(snapshot)).iterator()));
     }
 
-    private List<Resource> getContextIDsDirect() throws SailException {
+    private List<Resource> getContextIDsDirect(final C readConf) throws SailException {
         try {
             final List<Resource> graphs = new ArrayList<>();
-            try (CloseableIteration<RyaIRI> ids = ryaDAO.getContextIDs(conf)) {
+            try (CloseableIteration<RyaIRI> ids = ryaDAO.getContextIDs(readConf)) {
                 while (ids.hasNext()) {
                     graphs.add(RyaToRdfConversions.convertResource(ids.next()));
                 }
@@ -619,15 +628,20 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
     protected long sizeInternal(final Resource... contexts) throws SailException {
         if (useConsistentReads()) {
             final Set<String> scopes = collectScopesForRead(null, false, contexts);
-            return executeConsistentRead(scopes, () -> sizeDirect(contexts));
+            return executeConsistentRead(scopes, () -> sizeDirect(conf, contexts));
         }
         if (consistentReadDepth == 0) {
             observeScopesForRead(null, contexts);
         }
-        return sizeDirect(contexts);
+        final org.tripatha.store.spi.StoreSnapshot snapshot = openQuerySnapshot();
+        try {
+            return sizeDirect(snapshotConf(snapshot), contexts);
+        } finally {
+            closeQuerySnapshot(snapshot);
+        }
     }
 
-    private long sizeDirect(final Resource... contexts) throws SailException {
+    private long sizeDirect(final C readConf, final Resource... contexts) throws SailException {
         if (txBuffer != null && !txBuffer.isEmpty()) {
             long count = 0L;
             try (CloseableIteration<? extends Statement> it =
@@ -645,7 +659,7 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
             ryaGraphs[i] = RdfToRyaConversions.convertResource(graphs[i]);
         }
         try {
-            return ryaDAO.size(conf, ryaGraphs);
+            return ryaDAO.size(readConf, ryaGraphs);
         } catch (final RyaDAOException e) {
             throw new SailException(e);
         }
@@ -1068,6 +1082,90 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
         return null;
     }
 
+    /**
+     * A snapshot for one read outside a transaction, so that its scans all see the same commits, or
+     * {@code null}: the transaction has one, or the store has none (see {@link #useConsistentReads}).
+     */
+    private org.tripatha.store.spi.StoreSnapshot openQuerySnapshot() {
+        if (txSnapshot != null || !isTransactional() || !(ryaDAO instanceof RyaStoreDAO dao)
+                || !dao.getStore().supportsSnapshots()) {
+            return null;
+        }
+        final org.tripatha.store.spi.StoreSnapshot snapshot = dao.getStore().openSnapshot();
+        querySnapshots.add(snapshot);
+        return snapshot;
+    }
+
+    private void closeQuerySnapshot(final org.tripatha.store.spi.StoreSnapshot snapshot) {
+        if (snapshot != null && querySnapshots.remove(snapshot)) {
+            snapshot.close();
+        }
+    }
+
+    /** This connection's configuration, reading from {@code snapshot} if there is one. */
+    @SuppressWarnings("unchecked")
+    private C snapshotConf(final org.tripatha.store.spi.StoreSnapshot snapshot) {
+        if (snapshot == null) {
+            return conf;
+        }
+        final C readConf = (C) conf.clone();
+        ((StoreRdfConfiguration) readConf).setReadSnapshot(snapshot);
+        return readConf;
+    }
+
+    /** Runs a read that returns its results as it goes, with one snapshot until they end or are closed. */
+    private <T> CloseableIteration<? extends T> withQuerySnapshot(
+            final Function<org.tripatha.store.spi.StoreSnapshot, CloseableIteration<? extends T>> read) {
+        final org.tripatha.store.spi.StoreSnapshot snapshot = openQuerySnapshot();
+        if (snapshot == null) {
+            return read.apply(null);
+        }
+        boolean opened = false;
+        try {
+            final CloseableIteration<? extends T> results = read.apply(snapshot);
+            opened = true;
+            return new CloseableIteration<T>() {
+                private volatile boolean closed;
+
+                @Override
+                public boolean hasNext() {
+                    if (closed) {
+                        return false;
+                    }
+                    if (results.hasNext()) {
+                        return true;
+                    }
+                    close();
+                    return false;
+                }
+
+                @Override
+                public T next() {
+                    return results.next();
+                }
+
+                @Override
+                public void remove() {
+                    results.remove();
+                }
+
+                @Override
+                public void close() {
+                    closed = true;
+                    try {
+                        results.close();
+                    } finally {
+                        closeQuerySnapshot(snapshot);
+                    }
+                }
+            };
+        } finally {
+            if (!opened) {
+                closeQuerySnapshot(snapshot);
+            }
+        }
+    }
+
     private void closeTxSnapshot() {
         if (conf instanceof StoreRdfConfiguration storeConf) {
             storeConf.setReadSnapshot(null);
@@ -1176,6 +1274,7 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
     @Override
     protected void closeInternal() throws SailException {
         closeTxSnapshot();
+        querySnapshots.forEach(this::closeQuerySnapshot);
         if (!isActiveOperation()) {
             return;
         }
