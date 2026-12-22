@@ -201,7 +201,7 @@ public final class AccumuloStore implements Store {
 
     @Override
     public CellWriter newWriter(final WriterOptions options) {
-        return new AccumuloCellWriter(client.createMultiTableBatchWriter(batchWriterConfig(options)));
+        return new AccumuloCellWriter(() -> client.createMultiTableBatchWriter(batchWriterConfig(options)));
     }
 
     @Override
