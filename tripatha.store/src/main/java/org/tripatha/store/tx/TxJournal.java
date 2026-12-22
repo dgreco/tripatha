@@ -73,6 +73,7 @@ public final class TxJournal {
     static final byte[] CF = "j".getBytes(StandardCharsets.UTF_8);
     static final byte[] CQ_ENTRY = "entry".getBytes(StandardCharsets.UTF_8);
     static final byte[] CQ_LEASE = "lease".getBytes(StandardCharsets.UTF_8);
+    static final byte[] CQ_MIN_TS = "mints".getBytes(StandardCharsets.UTF_8);
     private static final byte[] FAILED_CF = "f".getBytes(StandardCharsets.UTF_8);
     private static final byte[] FAILED_CQ_ENTRY = "entry".getBytes(StandardCharsets.UTF_8);
     private static final byte[] FAILED_CQ_ERROR = "error".getBytes(StandardCharsets.UTF_8);
@@ -80,6 +81,7 @@ public final class TxJournal {
     private static final ScanSpec ENTRY_COL_SCAN = ScanSpec.builder(Auths.NONE).column(CF, CQ_ENTRY).build();
     private static final ScanSpec FAILED_ENTRY_SCAN = ScanSpec.builder(Auths.NONE).column(FAILED_CF, FAILED_CQ_ENTRY).build();
     private static final ScanSpec LEASE_COL_SCAN = ScanSpec.builder(Auths.NONE).column(CF, CQ_LEASE).build();
+    private static final ScanSpec MIN_TS_COL_SCAN = ScanSpec.builder(Auths.NONE).column(CF, CQ_MIN_TS).build();
     private static final WriterOptions JOURNAL_WRITER = new WriterOptions(
             WriterOptions.DEFAULT.maxMemoryBytes(), WriterOptions.DEFAULT.maxLatencyMs(),
             WriterOptions.DEFAULT.timeoutMs(), 1, Durability.SYNC);
@@ -164,12 +166,93 @@ public final class TxJournal {
         if (existingForTx >= newExpiresAtMs) {
             return;
         }
+        final byte[] next = encodeTimestampForTx(newExpiresAtMs, txId);
+        store.compareAndSet(txLogTable, row, CF, CQ_LEASE, current, next);
+    }
+
+    /**
+     * Durably raises the minimum {@link TxBatch.Add} timestamp floor recorded on {@code txId}'s
+     * journal row to at least {@code minTs}. Called only when a transactional {@code CLEAR}/{@code DROP}
+     * deletes a cell at or above the batch's planned timestamp (clock skew or recovery) so even a
+     * crash before the subsequent {@code Add}s flush cannot lose them on the next recovery attempt.
+     */
+    public void recordMinAddTimestamp(final String txId, final long minTs) {
+        if (txId == null || txId.isEmpty() || minTs == Long.MIN_VALUE) {
+            return;
+        }
+        final SlotClaim claim = findSlotClaim(txId);
+        if (claim == null) {
+            return;
+        }
+        final byte[] row = claim.row();
+        for (int attempt = 0; attempt < 3; attempt++) {
+            byte[] current = null;
+            try (CellScanner cells = store.scan(txLogTable, KeyRange.row(row), MIN_TS_COL_SCAN)) {
+                if (cells.hasNext()) {
+                    current = cells.next().value();
+                }
+            }
+            if (decodeMinTsForTx(current, txId) >= minTs) {
+                return;
+            }
+            if (store.compareAndSet(txLogTable, row, CF, CQ_MIN_TS, current, encodeTimestampForTx(minTs, txId))) {
+                return;
+            }
+        }
+    }
+
+    /**
+     * Advances and durably records a strictly greater {@link TxBatch.Add} timestamp floor for a
+     * recovery replay of {@code txId}. On Accumulo and HBase, {@code Delete(ts)} beats {@code Put(ts)}
+     * on a timestamp tie; persisting a monotonically advancing floor before every replay guarantees
+     * that re-inserted cells strictly outrank tombstones written by earlier attempts (even across
+     * multiple consecutive crashes between {@code CLEAR} and {@code INSERT}).
+     */
+    private long advanceRecoveryMinAddTimestamp(final String txId, final TxBatch batch) {
+        final long batchMax = batch.maxAddTimestamp();
+        if (batchMax == Long.MIN_VALUE) {
+            return Long.MIN_VALUE;
+        }
+        final SlotClaim claim = findSlotClaim(txId);
+        if (claim == null) {
+            return Math.max(System.currentTimeMillis(), batchMax + 1L);
+        }
+        final byte[] row = claim.row();
+        for (int attempt = 0; attempt < 3; attempt++) {
+            byte[] current = null;
+            try (CellScanner cells = store.scan(txLogTable, KeyRange.row(row), MIN_TS_COL_SCAN)) {
+                if (cells.hasNext()) {
+                    current = cells.next().value();
+                }
+            }
+            final long existing = decodeMinTsForTx(current, txId);
+            final long base = Math.max(batchMax, existing);
+            final long next = Math.max(System.currentTimeMillis(), base + 1L);
+            if (store.compareAndSet(txLogTable, row, CF, CQ_MIN_TS, current, encodeTimestampForTx(next, txId))) {
+                return next;
+            }
+        }
+        return Math.max(System.currentTimeMillis(), batchMax + 1L);
+    }
+
+    private static byte[] encodeTimestampForTx(final long value, final String txId) {
         final byte[] idBytes = txId.getBytes(StandardCharsets.UTF_8);
-        final byte[] next = ByteBuffer.allocate(Long.BYTES + idBytes.length)
-                .putLong(newExpiresAtMs)
+        return ByteBuffer.allocate(Long.BYTES + idBytes.length)
+                .putLong(value)
                 .put(idBytes)
                 .array();
-        store.compareAndSet(txLogTable, row, CF, CQ_LEASE, current, next);
+    }
+
+    private static long decodeMinTsForTx(final byte[] val, final String txId) {
+        if (val == null || val.length <= Long.BYTES) {
+            return Long.MIN_VALUE;
+        }
+        final String owner = new String(Arrays.copyOfRange(val, Long.BYTES, val.length),
+                StandardCharsets.UTF_8);
+        if (!txId.equals(owner)) {
+            return Long.MIN_VALUE;
+        }
+        return ByteBuffer.wrap(val, 0, Long.BYTES).getLong();
     }
 
     /**
@@ -356,8 +439,10 @@ public final class TxJournal {
                     if (held != null) {
                         held.assertHeld();
                     }
+                    final long recoveryMinTs = advanceRecoveryMinAddTimestamp(fresh.txId(), fresh.batch());
+                    final TxBatch replayBatch = fresh.batch().withMinAddTimestamp(recoveryMinTs);
                     try (TxLeaseFence.Guard ignored = held == null ? () -> {} : TxLeaseFence.attach(held)) {
-                        applier.accept(fresh.batch());
+                        applier.accept(replayBatch);
                     } catch (final RuntimeException err) {
                         if (isPermanentFailure(err) && fresh.leaseExpiresAtMs() < System.currentTimeMillis()) {
                             quarantine(fresh.txId(), err);

@@ -765,6 +765,8 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
         final ValueHistograms.Batch histograms = trackCounters ? new ValueHistograms.Batch() : null;
         final Set<GraphMarkerKey> markers = new HashSet<>();
         final Set<DatatypeMarkers.Key> datatypes = new HashSet<>();
+        final long batchMaxAddTs = batch.maxAddTimestamp();
+        long addTimestampFloor = Long.MIN_VALUE;
         try {
             org.tripatha.store.tx.TxLeaseFence.checkBeforeWrite();
             indexes.checkCurrent();
@@ -773,7 +775,7 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
                 org.tripatha.store.tx.TxLeaseFence.checkFast();
                 switch (entry) {
                     case TxBatch.Add add -> {
-                        final RyaStatement stmt = add.statement();
+                        final RyaStatement stmt = effectiveAddStatement(add.statement(), addTimestampFloor);
                         checkStorable(stmt);
                         indexes.check(stmt);
                         final Map<TABLE_LAYOUT, RowMutation> rows = mutationsFactory.serialize(stmt);
@@ -797,6 +799,9 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
                     }
                     case TxBatch.Delete del -> {
                         final RyaStatement match = del.statement();
+                        if (match.getTimestamp() != null) {
+                            addTimestampFloor = Math.max(addTimestampFloor, match.getTimestamp() + 1L);
+                        }
                         final Map<TABLE_LAYOUT, RowMutation> rows = mutationsFactory.serializeDelete(match);
                         if (indexes.isBuilding()) {
                             indexes.logDeletes(List.of(rows.get(TABLE_LAYOUT.SPO)));
@@ -824,7 +829,18 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
                         markers.clear();
                         datatypes.clear();
                         org.tripatha.store.tx.TxLeaseFence.checkBeforeWrite();
-                        dropGraph(aconf, clear.graphs().toArray(RyaIRI[]::new));
+                        final long clearedMax = dropGraphReturningMaxTimestamp(
+                                aconf, clear.graphs().toArray(RyaIRI[]::new));
+                        if (clearedMax != Long.MIN_VALUE) {
+                            final long nextFloor = clearedMax + 1L;
+                            if (nextFloor > addTimestampFloor) {
+                                addTimestampFloor = nextFloor;
+                            }
+                            if (batchMaxAddTs != Long.MIN_VALUE && addTimestampFloor > batchMaxAddTs
+                                    && txCoordinator != null && store.tables().exists(tables.getTxLog())) {
+                                txCoordinator.journal().recordMinAddTimestamp(batch.txId(), addTimestampFloor);
+                            }
+                        }
                     }
                 }
             }
@@ -875,13 +891,35 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
         return false;
     }
 
-    /** Deletes what the spec selects: within the commit being applied if it is atomic, at once otherwise. */
-    private void deleteVisible(final String table, final List<KeyRange> ranges, final ScanSpec spec) {
-        if (atomicCommit) {
-            writer.deleteVisible(table, ranges, spec);
-        } else {
-            store.deleteVisible(table, ranges, spec, writerOptions);
+    /**
+     * Returns {@code stmt} if its timestamp is already at or above {@code addTimestampFloor}, or a
+     * shallow copy stamped with {@code addTimestampFloor} so Accumulo/HBase never shadow a newly
+     * added cell under a same-timestamp {@code Delete} tombstone from a preceding {@code CLEAR}.
+     */
+    private static RyaStatement effectiveAddStatement(final RyaStatement stmt, final long addTimestampFloor) {
+        if (addTimestampFloor == Long.MIN_VALUE) {
+            return stmt;
         }
+        final Long ts = stmt.getTimestamp();
+        if (ts != null && ts >= addTimestampFloor) {
+            return stmt;
+        }
+        return new RyaStatement(stmt.getSubject(), stmt.getPredicate(), stmt.getObject(),
+                stmt.getContext(), stmt.getQualifer(), stmt.getColumnVisibility(),
+                stmt.getValue(), addTimestampFloor);
+    }
+
+    /** Deletes what the spec selects: within the commit being applied if it is atomic, at once otherwise. */
+    private long deleteVisible(final String table, final List<KeyRange> ranges, final ScanSpec spec,
+            final boolean trackMaxTimestamp) {
+        if (atomicCommit) {
+            return writer.deleteVisible(table, ranges, spec);
+        }
+        if (trackMaxTimestamp) {
+            return store.deleteVisibleReturningMaxTimestamp(table, ranges, spec, writerOptions);
+        }
+        store.deleteVisible(table, ranges, spec, writerOptions);
+        return Long.MIN_VALUE;
     }
 
     /**
@@ -942,9 +980,20 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
 
     @Override
     public synchronized void dropGraph(final StoreRdfConfiguration aconf, final RyaIRI... graphs) {
+        dropGraphInternal(aconf, false, graphs);
+    }
+
+    private synchronized long dropGraphReturningMaxTimestamp(final StoreRdfConfiguration aconf,
+            final RyaIRI... graphs) {
+        return dropGraphInternal(aconf, true, graphs);
+    }
+
+    private long dropGraphInternal(final StoreRdfConfiguration aconf, final boolean trackMaxTimestamp,
+            final RyaIRI... graphs) {
         checkWritable();
         indexes.refuseWhileRebuilding("drop graphs");
         final Auths auths = (aconf != null ? aconf : conf).getStoreAuths();
+        long maxDeletedTs = Long.MIN_VALUE;
         try {
             writer.flush();
             final boolean all = graphs == null || graphs.length == 0;
@@ -962,7 +1011,8 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
                     for (final RyaIRI graph : graphs) {
                         final ScanSpec postings = ScanSpec.builder(auths).threads(NUM_THREADS)
                                 .qualifierRegex(EntityIndex.graphQualifierRegex(graph)).build();
-                        deleteVisible(tables.getEntity(), List.of(KeyRange.all()), postings);
+                        maxDeletedTs = Math.max(maxDeletedTs,
+                                deleteVisible(tables.getEntity(), List.of(KeyRange.all()), postings, trackMaxTimestamp));
                     }
                 }
                 final ScanSpec.Builder statements = ScanSpec.builder(auths).threads(NUM_THREADS);
@@ -974,7 +1024,8 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
                 final ScanSpec statementSpec = statements.build();
                 for (final String table : statementTables) {
                     org.tripatha.store.tx.TxLeaseFence.checkBeforeWrite();
-                    deleteVisible(table, List.of(KeyRange.all()), statementSpec);
+                    maxDeletedTs = Math.max(maxDeletedTs,
+                            deleteVisible(table, List.of(KeyRange.all()), statementSpec, trackMaxTimestamp));
                 }
                 final List<KeyRange> markerRows = new ArrayList<>();
                 if (all) {
@@ -988,7 +1039,8 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
                 }
                 final ScanSpec plain = ScanSpec.builder(auths).threads(NUM_THREADS).build();
                 if (!markerRows.isEmpty()) {
-                    deleteVisible(tables.getGraphs(), markerRows, plain);
+                    maxDeletedTs = Math.max(maxDeletedTs,
+                            deleteVisible(tables.getGraphs(), markerRows, plain, trackMaxTimestamp));
                 }
                 if (all) {
                     // Everything visible is gone, so are the counters for it. Not the datatype
@@ -998,13 +1050,14 @@ public class RyaStoreDAO implements RyaDAO<StoreRdfConfiguration>, RyaNamespaceM
                         counters.family(utf8(family));
                     }
                     counters.family(ValueHistograms.FAMILY_BYTES);
-                    deleteVisible(tables.getEval(), List.of(KeyRange.all()), counters.build());
+                    deleteVisible(tables.getEval(), List.of(KeyRange.all()), counters.build(), false);
                     // So are the text index's posting counts (O6). A drop of some graphs leaves them, as the counters above.
                     if (store.tables().exists(tables.getTextCount())) {
-                        deleteVisible(tables.getTextCount(), List.of(KeyRange.all()), plain);
+                        deleteVisible(tables.getTextCount(), List.of(KeyRange.all()), plain, false);
                     }
                 }
             }
+            return maxDeletedTs;
         } catch (final RyaDAOException e) {
             throw e;
         } catch (final Exception e) {

@@ -77,6 +77,51 @@ public record TxBatch(
     }
 
     /**
+     * Returns the highest timestamp carried by any {@link Add} entry in this batch, or
+     * {@link Long#MIN_VALUE} if the batch has no timestamped {@link Add} entries.
+     */
+    public long maxAddTimestamp() {
+        long max = Long.MIN_VALUE;
+        for (final Entry entry : entries) {
+            if (entry instanceof Add add && add.statement().getTimestamp() != null) {
+                final long ts = add.statement().getTimestamp();
+                if (ts > max) {
+                    max = ts;
+                }
+            }
+        }
+        return max;
+    }
+
+    /**
+     * Returns a batch identical to this one except every {@link Add} entry whose timestamp is
+     * below {@code minTimestamp} is stamped with {@code minTimestamp}. {@link Delete} entries keep
+     * their exact original timestamps so deletes remain idempotent.
+     */
+    public TxBatch withMinAddTimestamp(final long minTimestamp) {
+        if (minTimestamp == Long.MIN_VALUE) {
+            return this;
+        }
+        boolean changed = false;
+        final List<Entry> updated = new ArrayList<>(entries.size());
+        for (final Entry entry : entries) {
+            if (entry instanceof Add add) {
+                final RyaStatement orig = add.statement();
+                if (orig.getTimestamp() == null || orig.getTimestamp() < minTimestamp) {
+                    final RyaStatement copy = new RyaStatement(orig.getSubject(), orig.getPredicate(),
+                            orig.getObject(), orig.getContext(), orig.getQualifer(),
+                            orig.getColumnVisibility(), orig.getValue(), minTimestamp);
+                    updated.add(new Add(copy));
+                    changed = true;
+                    continue;
+                }
+            }
+            updated.add(entry);
+        }
+        return changed ? new TxBatch(txId, auths, updated, lockScopes, bumpScopes, preCommitVersions) : this;
+    }
+
+    /**
      * Returns the lock scopes governing this batch: the explicitly recorded {@link #lockScopes()}
      * when present, or graph/wildcard scopes inferred from {@link #entries()} for legacy v1 or
      * synthetic journal records.
