@@ -142,6 +142,25 @@ public class StoreCompareAndSetIT extends StoreITBase {
         }
     }
 
+    /**
+     * A slot is freed by writing an empty value. A claim that expects no value may meet that value
+     * (HBase takes an empty value for none), stamped later than the claim was sent: when it reports
+     * success, it must be what readers see, not lie hidden under the empty one.
+     */
+    @Test
+    public void aSuccessfulInsertIsVisible() {
+        final Store store = getStore();
+        final String table = getTablePrefix() + "txlog";
+        store.tables().create(table, TableKind.METADATA);
+        final byte[] row = "slot".getBytes(StandardCharsets.UTF_8);
+        final byte[] mine = {7};
+        try (CellWriter w = store.newWriter(WriterOptions.DEFAULT)) {
+            w.table(table).write(new RowMutation(row).put(CF, CQ, new byte[0], System.currentTimeMillis() + 60_000L, new byte[0]));
+        }
+        final boolean claimed = store.compareAndSet(table, row, CF, CQ, null, mine);
+        assertArrayEquals(claimed ? mine : new byte[0], read(store, table, row), "claimed: " + claimed);
+    }
+
     private static byte[] read(final Store store, final String table, final byte[] row) {
         try (CellScanner cells = store.scan(table, KeyRange.row(row), SPEC)) {
             return cells.hasNext() ? cells.next().value() : null;
