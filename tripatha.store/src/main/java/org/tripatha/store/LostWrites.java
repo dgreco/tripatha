@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.tripatha.store.spi;
+package org.tripatha.store;
 
 import java.util.HashSet;
 import java.util.Map;
@@ -21,6 +21,7 @@ import java.util.Set;
 import java.util.WeakHashMap;
 
 import org.tripatha.api.persist.RyaDAOException;
+import org.tripatha.store.spi.CellWriter;
 
 /**
  * Who must be told that buffered writes were lost. Threads can share a {@link CellWriter}, and when

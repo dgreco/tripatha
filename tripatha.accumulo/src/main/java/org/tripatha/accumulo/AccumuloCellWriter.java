@@ -32,8 +32,8 @@ import org.apache.accumulo.core.data.Mutation;
 import org.apache.accumulo.core.security.ColumnVisibility;
 
 import org.tripatha.api.persist.RyaDAOException;
+import org.tripatha.store.LostWrites;
 import org.tripatha.store.spi.CellWriter;
-import org.tripatha.store.spi.LostWrites;
 import org.tripatha.store.spi.RowMutation;
 import org.tripatha.store.spi.TableWriter;
 import org.tripatha.store.trace.StoreTrace;
