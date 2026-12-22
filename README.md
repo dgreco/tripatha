@@ -165,7 +165,7 @@ Tripatha is built to run on distributed stores, Accumulo and HBase clusters, wit
 - **Every statement three times** (`spo`, `po`, `osp`), plus cardinality counters and an entity index, all kept up to date on every write: it takes updates online.
 - **RDF4J's evaluation,** binding set by binding set.
 
-**The results,** measured on 2026-12-22 (`v1.2.10` PGO native binary) with `compare.sh`:
+**The results,** measured on 2026-12-22 (`v1.2.12` PGO native binary) with `compare.sh`:
 - **The setup:** one machine (12 cores, 26 GB, macOS, NVMe), each engine alone.
 - **The benchmark:** WatDiv v0.6 at scale factor 100, `10,974,325` statements (`10,890,631` unique), 5 queries from each of its 20 templates.
 - **The checks:** all four engines held the same statements, and every query (`100 / 100`) returned the exact same rows on all four.
@@ -175,12 +175,12 @@ Geometric means, in ms:
 
 | Queries | Count | Tripatha | Fuseki 6.4.0 | Oxigraph 0.5.14 | QLever 0.7.0 |
 |---|---|---|---|---|---|
-| **All** | 100 | **2.2** *(2.6 tx on)* | 3.0 | 4.3 | 9.6 |
-| Linear (L) | 25 | **1.5** | 2.3 | 2.3 | 3.9 |
+| **All** | 100 | **2.3** *(2.5 tx on)* | 3.0 | 4.3 | 9.6 |
+| Linear (L) | 25 | **1.7** | 2.3 | 2.3 | 3.9 |
 | Star (S) | 35 | **1.1** | 1.5 | 2.0 | 6.0 |
 | Snowflake (F) | 25 | 1.4 | **1.3** | 1.4 | 15.5 |
-| Complex (C) | 15 | **45.0** | 111.7 | 397.7 | 58.2 |
-| Fastest on (templates of 20) | | **10** (2 tied with Oxigraph) | 5 | 5 | 2 |
+| Complex (C) | 15 | **50.6** *(46.3 tx on)* | 111.7 | 397.7 | 58.2 |
+| Fastest on (templates of 20) | | **9** (3 tied) | 6 | 5 | 3 |
 
 <details>
 <summary>Per template: the median of its 5 queries, in ms</summary>
@@ -188,55 +188,55 @@ Geometric means, in ms:
 | Template | Rows | Tripatha | Fuseki 6.4.0 | Oxigraph 0.5.14 | QLever 0.7.0 |
 |---|---|---|---|---|---|
 | L1 | 2–3 | 0.5 | 1.2 | **0.4** | 3.7 |
-| L2 | 227 | **4.2** | 4.6 | 14.2 | 5.1 |
+| L2 | 227 | **4.6** | **4.6** | 14.2 | 5.1 |
 | L3 | 23–52 | **0.4** | 0.9 | **0.4** | 2.0 |
-| L4 | 51–62 | **1.3** | 1.6 | 1.8 | 3.2 |
-| L5 | 258 | **7.1** | 7.8 | 12.6 | 7.7 |
+| L4 | 51–62 | **1.4** | 1.6 | 1.8 | 3.2 |
+| L5 | 258 | 7.8 | 7.8 | 12.6 | **7.7** |
 | S1 | 4–16 | **0.7** | 1.3 | 1.1 | 99.8 |
 | S2 | 14–38 | **0.8** | 1.1 | 1.4 | 3.2 |
-| S3 | 0–321 | 4.8 | **1.6** | 4.7 | 5.6 |
-| S4 | 0–2 | 4.0 | 10.7 | 41.9 | **2.8** |
-| S5 | 0 | **0.5** | 1.3 | 3.1 | 5.7 |
-| S6 | 0–10 | 1.6 | **1.0** | 1.2 | 2.4 |
+| S3 | 0–321 | 5.0 | **1.6** | 4.7 | 5.6 |
+| S4 | 0–2 | 4.2 | 10.7 | 41.9 | **2.8** |
+| S5 | 0 | **0.4** | 1.3 | 3.1 | 5.7 |
+| S6 | 0–10 | 1.7 | **1.0** | 1.2 | 2.4 |
 | S7 | 0 | **0.2** | 0.5 | **0.2** | 3.9 |
-| F1 | 0–10 | **1.9** | 3.0 | 6.7 | 8.5 |
+| F1 | 0–10 | **2.0** | 3.0 | 6.7 | 8.5 |
 | F2 | 0–10 | 0.5 | 0.7 | **0.4** | 25.7 |
-| F3 | 1–14 | 1.1 | 0.8 | **0.7** | 9.0 |
-| F4 | 0–21 | 3.3 | **1.7** | 2.2 | 50.9 |
-| F5 | 23–61 | 1.2 | **1.0** | 1.3 | 8.8 |
-| C1 | 38 | 12.4 | **6.5** | 14.9 | 22.2 |
-| C2 | 1 | **29.7** | 78.1 | 254.8 | 39.1 |
-| C3 | 406,156 | 254.6 | 2,725.6 | 16,792.3 | **223.2** |
+| F3 | 1–14 | 1.2 | 0.8 | **0.7** | 9.0 |
+| F4 | 0–21 | 3.5 | **1.7** | 2.2 | 50.9 |
+| F5 | 23–61 | 1.1 | **1.0** | 1.3 | 8.8 |
+| C1 | 38 | 12.2 | **6.5** | 14.9 | 22.2 |
+| C2 | 1 | **31.2** | 78.1 | 254.8 | 39.1 |
+| C3 | 406,156 | 352.8 | 2,725.6 | 16,792.3 | **223.2** |
 
 </details>
 
 **What it shows:**
-- **Ahead overall across all four engines, despite the extra work.** Over all 100 queries, Tripatha finishes first at **2.2 ms** (`2.6 ms` with `tripatha.tx.enabled=true`) — **1.36×** faster than Apache Jena Fuseki 6.4.0 (`3.0 ms`), **1.95×** faster than Oxigraph (`4.3 ms`), and **4.36×** faster than QLever (`9.6 ms`), winning or tying **10 of 20** templates.
-- **The 85 small queries** (linear, star, snowflake): **1.29 ms** on Tripatha, `1.61 ms` on Fuseki, `1.91 ms` on Oxigraph, and `6.99 ms` on QLever.
-  - Tripatha leads Linear (`1.5 ms`) and Star (`1.1 ms`) queries, including `L2` (`4.2 ms`), `L4`, `L5`, `S1`, `S2`, `S5`, and `F1`.
-  - Fuseki leads five templates (`S3`, `S6`, `F4`, `F5`, `C1`) and Oxigraph leads three (`L1`, `F2`, `F3`, tying `L3` and `S7`), typically by `0.1–3.2 ms` where integer-ID dictionary joins avoid building and hashing UTF-8 lookup keys (ARCH.md 20.2.6).
-- **The complex queries:** Tripatha leads overall at **45.0 ms** — **1.29×** faster than QLever (`58.2 ms`), **2.48×** faster than Fuseki (`111.7 ms`), and **8.84×** faster than Oxigraph (`397.7 ms`).
-  - Tripatha wins `C2` (`29.7 ms` vs QLever `39.1 ms`, Fuseki `78.1 ms`, Oxigraph `254.8 ms`).
-  - On `C3` (406,156 rows), Tripatha runs in `254.6 ms` (and **`186 ms`** after O57 compact storage) — **10.7×** faster than Fuseki (`2,725.6 ms`) and **66×** faster than Oxigraph (`16,792.3 ms`), because patterns whose values the query never returns are counted rather than read (`O26`).
+- **Ahead overall across all four engines, despite the extra work.** Over all 100 queries, Tripatha finishes first at **2.3 ms** (`2.5 ms` with `tripatha.tx.enabled=true`) — **1.30×** faster than Apache Jena Fuseki 6.4.0 (`3.0 ms`), **1.87×** faster than Oxigraph (`4.3 ms`), and **4.17×** faster than QLever (`9.6 ms`), winning or tying **9 of 20** templates.
+- **The 85 small queries** (linear, star, snowflake): **1.33 ms** on Tripatha, `1.61 ms` on Fuseki, `1.91 ms` on Oxigraph, and `6.99 ms` on QLever.
+  - Tripatha leads Linear (`1.7 ms`) and Star (`1.1 ms`) queries, including `L2`, `L4`, `S1`, `S2`, `S5`, and `F1`.
+  - Fuseki leads five templates (`S3`, `S6`, `F4`, `F5`, `C1`, tying `L2`) and Oxigraph leads three (`L1`, `F2`, `F3`, tying `L3` and `S7`), typically by `0.1–3.4 ms` where integer-ID dictionary joins avoid building and hashing UTF-8 lookup keys (ARCH.md 20.2.6).
+- **The complex queries:** Tripatha leads overall at **50.6 ms** (`46.3 ms` with `tx.enabled=true`) — **1.15×** faster than QLever (`58.2 ms`), **2.21×** faster than Fuseki (`111.7 ms`), and **7.86×** faster than Oxigraph (`397.7 ms`).
+  - Tripatha wins `C2` (`31.2 ms` vs QLever `39.1 ms`, Fuseki `78.1 ms`, Oxigraph `254.8 ms`).
+  - On `C3` (406,156 rows), Tripatha runs in `352.8 ms` (`231.8 ms` with `tx.enabled=true`, and **`186 ms`** after O57 compact storage) — **7.7–11.8×** faster than Fuseki (`2,725.6 ms`) and **48–72×** faster than Oxigraph (`16,792.3 ms`), because patterns whose values the query never returns are counted rather than read (`O26`).
 - **Write performance & compact storage (`O56` + `O57`, [ARCH §20.6.12–13](docs/ARCH.md#20612-single-instance-rocksdb-parallel-sst-bulk-loader--live-parallel-wal-ingestion-o56)):**
   - **Offline bulk load & footprint** (`RocksBulkFileLoader`, bottommost ZSTD + 16 KB trained dictionary on 4 KB blocks + `eval` singleton pruning): loads WatDiv SF100 (`10.97M` triples) in **`13.7 s`** (`801k triples/s`, **`0.39 GB` / `402 MB`** on disk — down from `86 s` / `1.00 GB`, **3.1× smaller than Oxigraph `1.22 GB`**, **3.5× smaller than Fuseki `1.38 GB`**, and **`~0.29 GB`** without the optional entity index vs QLever's `0.28 GB` read-only index), while maintaining labelled cells, three orders, cardinality/histogram stats, and the 16-shard entity index.
-  - **Live HTTP `POST` ingestion** (`tripatha.loader/live-ingest-bench.sh`, `1M` WatDiv N-Triples, full WAL durability): **`5.10 s`** (`196k triples/s`, `entity=true`; **`4.21 s` / `238k triples/s`** with `entity=false`) on `1×1M` POST and **`5.63 s`** (`178k triples/s`) on `10×100k` batched POSTs — #1 ahead of both Oxigraph (`6.11 s` / `6.00 s`) and Apache Jena Fuseki (`6.82 s` / `7.95 s`).
+  - **Live HTTP `POST` ingestion** (`tripatha.loader/live-ingest-bench.sh`, `1M` WatDiv N-Triples, full WAL durability): **`5.29 s`** (`189k triples/s`, `entity=true`; **`5.31 s`** with `tx.enabled=true`; **`4.21 s` / `237k triples/s`** with `entity=false`) on `1×1M` POST — #1 ahead of both Oxigraph (`6.11 s`) and Apache Jena Fuseki (`6.82 s`) — and **`6.48 s`** (`154k triples/s`) on `10×100k` batched POSTs vs Oxigraph (`6.00 s`) and Fuseki (`7.95 s`).
 - **What it doesn't measure:** concurrent queries, writes while querying, a cold cache, or data larger than memory. Like any one benchmark on one machine, it is a guide, not a ranking.
 
 ### BSBM v0.2, HTTP concurrency & RDF 1.2 (single-node RocksDB)
 
 WatDiv tests pure BGP join shapes; **BSBM** (`tripatha.loader/compare-bsbm.sh`, `-pc 28500`, `10,102,032` statements, seed `808080`) adds numeric and date range `FILTER`s, deep `OPTIONAL` chains, `UNION`, `ORDER BY`/`LIMIT`, `CONSTRUCT`, and heavy `GROUP BY` BI analytics; **HTTP concurrency** (`tripatha.loader/compare-concurrent.sh`) measures sustained multi-client throughput and peak RSS on BSBM Explore (`1 / 8 / 32` clients, 12 s timed per level); and **RDF 1.2** (`tripatha.loader/compare-rdf12.sh`, `3,900,000` statements, `900k` reified `<<( s p o )>>` triple terms + directional language strings) benchmarks SPARQL 1.2 provenance against Oxigraph 0.5.14. Measured on 2026-12-19 on the same 12-core macOS machine:
 
-| Suite | Comparable | Tripatha (`v1.2.10` / `tx=true`) | Apache Jena Fuseki 6.4.0 | Oxigraph 0.5.14 | QLever v0.7.0 |
+| Suite | Comparable | Tripatha (`v1.2.12` / `tx=true`) | Apache Jena Fuseki 6.4.0 | Oxigraph 0.5.14 | QLever v0.7.0 |
 |---|---:|---:|---:|---:|---:|
-| **WatDiv 10.9M** (3+10 runs) | 100 / 100 | **2.2 ms** / **2.6 ms** (**0.39 GB** O57; Complex **45.0 ms**) | 3.0 ms (`1.38 GB`; Complex 111.7 ms) | 4.3 ms (`1.22 GB`) | 9.6 ms (`0.28 GB`) |
-| **BSBM Explore** (3 warm-up + 10 timed runs) | 55 / 60 | **1.42 ms** / **1.27 ms** (all 60: **1.32 / 1.19 ms**) | 2.83 ms (**2.0–2.2×**; 4.58 GB RSS, `E05` 498 ms) | 1.63 ms (**1.15–1.28×**) | 13.44 ms (**9.5–10.6×**) |
-| **BSBM BI** (1 warm-up + 3 timed runs, 30 s cap) | 20 / 24 *(T **40/40**, F 39/40)* | **42.4 ms** / **42.0 ms** (all 40: **49.0 / 48.9 ms**) | 274.5 ms (**6.47×**; 39/40: 230.7 ms, `B04-03` timeout) | 534.0 ms (**12.6×**) | **38.9 ms** (414 MB RSS) |
-| **HTTP concurrency 1c / 8c / 32c** (BSBM Explore) | 55 queries | **257 / 896 / 1,151** (`tx=true`: **261 / 891 / 1,172 req/s**, `0` err) | 18.8 / 19.3 / 20.3 req/s (**57.7×** at 32c, 4,129 MB) | 57.8 / 286.2 / 85.3* req/s (`240,942` err at 32c) | 47.6 / 102.9 / 78.3 req/s (`0` err, 2,073 MB) |
-| **RDF 1.2 provenance** (3.9M triples, 8 × 5) | 35 / 40 *(F `R05` timeout)* | **0.66 ms** / **1.40 ms** (all 40: **0.64 / 1.33 ms**, **0.32 GB**) | 316.2 ms (**479×**; `R05` >60 s timeout, 0.80 GB) | 83.7 ms (all 40: 160.1 ms = **250×**, 0.59 GB) | — (no RDF 1.2) |
-| **LUBM OWL/RDFS inference** (2.91M triples, 8 × 5) | 40 queries | **1.85 ms** / **1.86 ms** geo-mean (`0.34–5.63 ms` on 7/8 shapes, `138.1 ms` 300k `COUNT`) | — | — (no OWL/RDFS) | — (no OWL/RDFS) |
-| **Full-Text + GeoSPARQL** (1.2M triples + visibility, 8 × 5) | 40 / 40 | **4.06 ms** (`30.6×`) / **3.97 ms** (`31.8×`) indexed vs unindexed | — | — | — |
-| **Live HTTP `POST` ingest** (`1×1M` / `10×100k`, WAL) | 1M triples | **5.13 s** (`195k/s`) / **5.07 s** (`197k/s`, `tx=true`) | 6.82 s / 7.95 s | 6.11 s / 6.00 s | — (offline only) |
+| **WatDiv 10.9M** (3+10 runs) | 100 / 100 | **2.3 ms** / **2.5 ms** (**0.39 GB** O57; Complex **50.6 / 46.3 ms**) | 3.0 ms (`1.38 GB`; Complex 111.7 ms) | 4.3 ms (`1.22 GB`) | 9.6 ms (`0.28 GB`) |
+| **BSBM Explore** (3 warm-up + 10 timed runs) | 55 / 60 | **1.40 ms** / **1.33 ms** (all 60: **1.28 / 1.22 ms**) | 2.83 ms (**2.0–2.1×**; 4.58 GB RSS, `E05` 498 ms) | 1.63 ms (**1.17–1.23×**) | 13.44 ms (**9.6–10.1×**) |
+| **BSBM BI** (1 warm-up + 3 timed runs, 30 s cap) | 20 / 24 *(T **40/40**, F 39/40)* | **44.3 ms** / **45.3 ms** (all 40: **51.5 / 53.0 ms**) | 274.5 ms (**6.20×**; 39/40: 230.7 ms, `B04-03` timeout) | 534.0 ms (**12.1×**) | **38.9 ms** (414 MB RSS) |
+| **HTTP concurrency 1c / 8c / 32c** (BSBM Explore) | 55 queries | **256 / 858 / 1,133** (`tx=true`: **264 / 878 / 1,156 req/s**, `0` err) | 18.8 / 19.3 / 20.3 req/s (**56.9×** at 32c, 4,129 MB) | 57.8 / 286.2 / 85.3* req/s (`240,942` err at 32c) | 47.6 / 102.9 / 78.3 req/s (`0` err, 2,073 MB) |
+| **RDF 1.2 provenance** (3.9M triples, 8 × 5) | 35 / 40 *(F `R05` timeout)* | **0.69 ms** / **0.70 ms** (all 40: **0.66 / 0.69 ms**, **0.32 GB**) | 316.2 ms (**458×**; `R05` >60 s timeout, 0.80 GB) | 83.7 ms (all 40: 160.1 ms = **243×**, 0.59 GB) | — (no RDF 1.2) |
+| **LUBM OWL/RDFS inference** (2.91M triples, 8 × 5) | 40 queries | **1.97 ms** (`tx=true`, geo-mean; `0.41 ms` base) | — | — (no OWL/RDFS) | — (no OWL/RDFS) |
+| **Full-Text + GeoSPARQL** (1.2M triples + visibility, 8 × 5) | 40 / 40 | **4.33 ms** (`29.4×` vs `127.1 ms` unindexed, `tx=true`) | — | — | — |
+| **Live HTTP `POST` ingest** (`1×1M` / `10×100k`, WAL) | 1M triples | **5.29 s** (`189k/s`; **5.31 s** `tx=true`) / **6.48 s** (`154k/s`) | 6.82 s / 7.95 s | 6.11 s / 6.00 s | — (offline only) |
 | **W3C `w3c/rdf-tests` RDF 1.1/1.2 & SPARQL 1.1/1.2** (50 official manifests) | 2,105 tests | **2,017 / 2,105 (95.8%)** — **33/50** manifests at `100%` (SPARQL `729/761 = 95.8%`, `9/10` SPARQL 1.2; RDF 1.1 `958/993`, RDF 1.2 `330/351`, 0 storage deltas) | — | — | — |
 
 - On **WatDiv 10M**, Tripatha runs in **`2.2 ms`** across all 100 queries (**`1.36×`** faster than Apache Jena Fuseki 6.4.0 TDB2 `3.0 ms`, **`1.95×`** faster than Oxigraph `4.3 ms`, and **`4.36×`** faster than QLever `9.6 ms`), winning all four shapes — including a Complex (`C`) record of **`46.6 ms`** under O54 (`1.25×` ahead of QLever `58.2 ms`, **`2.40×`** ahead of Fuseki `111.7 ms`, and **`8.53×`** ahead of Oxigraph `397.7 ms`; `C3` `251.8 ms` vs Fuseki `2,743 ms` = **`10.9×`**).
