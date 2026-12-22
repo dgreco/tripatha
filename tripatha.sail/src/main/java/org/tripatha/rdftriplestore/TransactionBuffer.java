@@ -67,6 +67,9 @@ final class TransactionBuffer {
     record StagedClear(Resource[] contexts) implements StagedOp {
     }
 
+    /** The most statements a transaction's {@code CLEAR}s may delete one by one (see {@link #statementsToClear}). */
+    private static final int MAX_CLEARED_STATEMENTS = 20_000;
+
     private final int maxOperations;
     private final List<StagedOp> ops = new ArrayList<>();
     /** Net statements added in this transaction that have not been cancelled by a later delete/clear. */
@@ -335,6 +338,16 @@ final class TransactionBuffer {
                     }
                 }
                 case StagedClear clear -> {
+                    final List<RyaStatement> cleared = statementsToClear(dao, conf, clear, i, entries.size());
+                    if (cleared != null) {
+                        for (final RyaStatement match : cleared) {
+                            if (match.getTimestamp() != null && match.getTimestamp() > maxDeletedTs) {
+                                maxDeletedTs = match.getTimestamp();
+                            }
+                            entries.add(new TxBatch.Delete(match));
+                        }
+                        continue;
+                    }
                     final List<RyaIRI> graphs = new ArrayList<>(clear.contexts().length);
                     for (final Resource ctx : clear.contexts()) {
                         graphs.add(ctx == null ? null : RdfToRyaConversions.convertResource(ctx));
@@ -358,6 +371,72 @@ final class TransactionBuffer {
         final String[] authsArr = conf.getAuths();
         final String auths = authsArr == null ? "" : String.join(",", authsArr);
         return new TxBatch(txId, auths, entries);
+    }
+
+    /**
+     * The stored statements that a {@code CLEAR} removes, or {@code null} to leave it to the DAO.
+     * No store can look up a graph's cells: they are found by reading a whole table. Doing it here,
+     * once, keeps that out of the time in which the commit writes and consistent reads must wait;
+     * the DAO would read every table then. Not where readers have snapshots and never wait; nor for
+     * the default graph, which only a read of all graphs finds here; nor with subject locks, where
+     * each deleted subject would need a version of its own; nor for more statements than a journal
+     * entry should hold.
+     */
+    private List<RyaStatement> statementsToClear(final RyaStoreDAO dao, final StoreRdfConfiguration conf,
+            final StagedClear clear, final int index, final int entriesSoFar) {
+        if (clear.contexts().length == 0 || dao.getStore().supportsSnapshots()
+                || TxLockMode.parse(conf.getTxLocking()) == TxLockMode.SUBJECT) {
+            return null;
+        }
+        for (final Resource ctx : clear.contexts()) {
+            if (ctx == null) {
+                return null;
+            }
+        }
+        // What an earlier operation deletes must not be deleted, and counted, twice.
+        final List<StagedOp> earlier = new ArrayList<>();
+        for (final StagedOp op : ops.subList(0, index)) {
+            if (!(op instanceof StagedAdd)) {
+                earlier.add(op);
+            }
+        }
+        final int limit = MAX_CLEARED_STATEMENTS - entriesSoFar;
+        if (limit <= 0 || earlier.size() > 100) {
+            return null;
+        }
+        final Set<Resource> distinctContexts = new LinkedHashSet<>(Arrays.asList(clear.contexts()));
+        final List<RyaStatement> out = new ArrayList<>();
+        for (final Resource ctx : distinctContexts) {
+            try (CloseableIteration<RyaStatement> found =
+                    dao.getQueryEngine().query(pattern(null, null, null, ctx), conf)) {
+                while (found.hasNext()) {
+                    final RyaStatement st = found.next();
+                    if (isRemovedBy(earlier, st)) {
+                        continue;
+                    }
+                    if (out.size() == limit) {
+                        return null;
+                    }
+                    out.add(st);
+                }
+            }
+        }
+        return out;
+    }
+
+    private static boolean isRemovedBy(final List<StagedOp> removals, final RyaStatement stored) {
+        if (removals.isEmpty()) {
+            return false;
+        }
+        final Statement st = toRdfStatement(stored);
+        for (final StagedOp op : removals) {
+            if (op instanceof StagedDelete del
+                    ? matches(st, del.subject(), del.predicate(), del.object(), del.contexts())
+                    : matchesContext(st.getContext(), ((StagedClear) op).contexts())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean isCancelledAfter(final Statement stmt, final int addIndex) {

@@ -299,7 +299,7 @@ public final class TxCoordinator {
 
     private record TxLogSnapshot(Map<String, Long> versions, Map<String, byte[]> lockCells,
             List<ActiveCell> activeCells, List<TxJournal.PendingEntry> pendingEntries,
-            Map<String, TxJournal.PendingEntry> pendingByTxId) {
+            Map<String, TxJournal.PendingEntry> pendingByTxId, boolean unreadableEntries) {
         long version(final String scope) {
             return versions.getOrDefault(scope, 0L);
         }
@@ -331,7 +331,7 @@ public final class TxCoordinator {
             }
         }
         if (ranges.isEmpty()) {
-            return new TxLogSnapshot(Map.of(), Map.of(), List.of(), List.of(), Map.of());
+            return new TxLogSnapshot(Map.of(), Map.of(), List.of(), List.of(), Map.of(), false);
         }
 
         final Map<String, Long> versions = new LinkedHashMap<>(scopeSet.allScopes().size());
@@ -376,6 +376,7 @@ public final class TxCoordinator {
 
         final List<TxJournal.PendingEntry> pending = new ArrayList<>();
         final Map<String, TxJournal.PendingEntry> pendingByTxId = new LinkedHashMap<>();
+        boolean unreadable = false;
         for (final Map.Entry<ByteBuffer, byte[]> e : txEntries.entrySet()) {
             final byte[] row = e.getKey().array();
             final byte[] leaseVal = txLeases.get(e.getKey());
@@ -384,9 +385,12 @@ public final class TxCoordinator {
             if (pending.size() > beforeSize) {
                 final TxJournal.PendingEntry added = pending.get(pending.size() - 1);
                 pendingByTxId.put(added.txId(), added);
+            } else if (e.getValue() != null && e.getValue().length > 0) {
+                // A free slot is empty.
+                unreadable = true;
             }
         }
-        return new TxLogSnapshot(versions, lockCells, activeCells, pending, pendingByTxId);
+        return new TxLogSnapshot(versions, lockCells, activeCells, pending, pendingByTxId, unreadable);
     }
 
     private ReadStability evaluateStability(final TxLockMode mode, final boolean useJournal, final long leaseMs,
@@ -401,6 +405,9 @@ public final class TxCoordinator {
                     continue;
                 }
                 if (entry.expiresAtMs() >= now) {
+                    if (stillPreparing(useJournal, entry.txId(), snap)) {
+                        continue;
+                    }
                     return ReadStability.BUSY;
                 }
                 if (useJournal) {
@@ -420,11 +427,14 @@ public final class TxCoordinator {
             if (val == null || val.length < Long.BYTES) {
                 continue;
             }
+            final String holder = TxLockManager.decodeTxId(val);
             if (TxLockManager.decodeExpiry(val) >= now) {
+                if (stillPreparing(useJournal, holder, snap)) {
+                    continue;
+                }
                 return ReadStability.BUSY;
             }
             if (useJournal) {
-                final String holder = TxLockManager.decodeTxId(val);
                 final TxJournal.PendingEntry pending = snap.pendingByTxId().get(holder);
                 if (pending != null) {
                     journal.recoverEntry(pending, recoveryApplier, true, leaseMs);
@@ -448,6 +458,19 @@ public final class TxCoordinator {
             }
         }
         return ReadStability.CLEAR;
+    }
+
+    /**
+     * Whether the holder of a live lock has not changed any data yet. With the journal, a commit
+     * writes its entry before the first change, bumps its versions after the last one, and only then
+     * removes the entry. So when a check finds no entry, the reads before it saw none of the
+     * changes, or all of them, and the versions read next tell which. A recovery holds its locks
+     * under an id of its own, for an entry of another transaction, and may be writing; an entry that
+     * this version cannot read may be anyone's.
+     */
+    private static boolean stillPreparing(final boolean useJournal, final String holder, final TxLogSnapshot snap) {
+        return useJournal && !snap.unreadableEntries() && !holder.startsWith(TxJournal.RECOVERY_ID_PREFIX)
+                && !snap.pendingByTxId().containsKey(holder);
     }
 
     private static boolean startsWith(final byte[] bytes, final byte[] prefix) {
