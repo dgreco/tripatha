@@ -17,6 +17,9 @@
 #   - Embeddable Maven library artifacts published to GitHub Packages (org.tripatha)
 #   - GraalVM native standalone binaries (linux-x64, linux-arm64, macos-arm64), each smoke-tested
 #   - Multi-arch (linux/amd64 + linux/arm64) RocksDB native container image pushed to ghcr.io/<owner>/tripatha
+# The release doesn't wait for macOS, whose runners can be unavailable for hours: the macOS binary and the
+# Homebrew formula, which needs its checksum, are added once it is built. If its job finds no runner, re-run
+# the failed jobs; the release stays as it is meanwhile.
 name: Release
 
 on:
@@ -84,11 +87,9 @@ jobs:
             label: linux-x64
           - os: ubuntu-24.04-arm
             label: linux-arm64
-          - os: macos-latest
-            label: macos-arm64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
-    steps:
+    steps: &native-steps
       - uses: actions/checkout@v7
 
       - uses: graalvm/setup-graalvm@v1
@@ -129,6 +130,17 @@ jobs:
           name: native-${{ matrix.label }}
           path: release-native/*.tar.gz
           retention-days: 7
+
+  native-macos:
+    name: Native standalone (${{ matrix.label }})
+    strategy:
+      matrix:
+        include:
+          - os: macos-latest
+            label: macos-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps: *native-steps
 
   docker-build:
     name: Build RocksDB container (${{ matrix.platform }})
@@ -314,18 +326,48 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          pattern: native-*
+          pattern: native-linux-*
           path: dist
           merge-multiple: true
 
-      - name: Generate SHA-256 checksums, Homebrew formula, and upload release assets
+      - name: Generate SHA-256 checksums and upload release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          if ! gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "${{ github.repository }}" --title "Tripatha ${TAG#v}" --generate-notes
+          fi
+          gh release upload "$TAG" --repo "${{ github.repository }}" --clobber *
+
+  publish-macos:
+    name: Attach the macOS binary and Homebrew formula to the GitHub Release
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    needs: [native-macos, publish-release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: native-macos-arm64
+          path: dist
+
+      - name: Add to the SHA-256 checksums, generate the Homebrew formula, and upload
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: |
           VER="${TAG#v}"
           cd dist
-          sha256sum * > SHA256SUMS.txt
+          MACOS="tripatha-${TAG}-macos-arm64.tar.gz"
+          gh release download "$TAG" --repo "${{ github.repository }}" --pattern SHA256SUMS.txt --output published.txt
+          { grep -vF "$MACOS" published.txt; sha256sum "$MACOS"; } | sort -k 2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
           python3 - "$VER" ../deploy/homebrew/tripatha.rb SHA256SUMS.txt tripatha.rb <<'PY'
           import re, sys
@@ -349,7 +391,4 @@ jobs:
               )
           open(out, "w").write(text)
           PY
-          if ! gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release create "$TAG" --repo "${{ github.repository }}" --title "Tripatha ${TAG#v}" --generate-notes
-          fi
-          gh release upload "$TAG" --repo "${{ github.repository }}" --clobber *
+          gh release upload "$TAG" --repo "${{ github.repository }}" --clobber "$MACOS" SHA256SUMS.txt tripatha.rb
