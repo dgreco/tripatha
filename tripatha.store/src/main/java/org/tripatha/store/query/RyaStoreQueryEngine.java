@@ -511,6 +511,28 @@ public class RyaStoreQueryEngine implements RyaQueryEngine<StoreRdfConfiguration
     }
 
     /**
+     * Every statement in any of these named graphs, in no particular order. No table is ordered by
+     * graph, so this reads the whole of {@code spo}: once, whatever the number of graphs, and in
+     * parallel where the store can.
+     */
+    public CloseableIteration<RyaStatement> queryGraphs(final Collection<RyaIRI> graphs, StoreRdfConfiguration conf) {
+        Preconditions.checkArgument(!graphs.isEmpty(), "No graphs to read");
+        if (conf == null) {
+            conf = configuration;
+        }
+        final ScanSpec.Builder spec = spec(null, null, null, null, conf, null).toBuilder()
+                .threads(Math.max(numThreads(conf), RdfCloudTripleStoreConstants.NUM_THREADS));
+        for (final RyaIRI graph : graphs) {
+            spec.family(utf8(graph.getData()));
+        }
+        try (StoreTrace.Reason why = StoreTrace.reason(() -> "every statement of " + graphs.size() + " graph"
+                + (graphs.size() == 1 ? "" : "s"))) {
+            return limit(new RyaStatementCellIterator(TABLE_LAYOUT.SPO, ryaContext,
+                    store.batchScan(table(TABLE_LAYOUT.SPO, conf), List.of(KeyRange.all()), spec.build())), conf);
+        }
+    }
+
+    /**
      * How many statements a lookup of each pattern would return (ARCH.md 20.2.7, O26): the cells of
      * its range under the configuration's labels, graph, time range and row filters, counted by the
      * store ({@link org.tripatha.store.spi.Store#countRanges}), so none is read or decoded here. The
