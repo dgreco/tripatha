@@ -3052,6 +3052,68 @@ public class TransactionIT extends RyaSailITBase {
         }
     }
 
+    /** However many graphs a commit clears, their statements are found by reading {@code spo} once. */
+    @Test
+    public void clearsOfSeveralGraphsReadTheTableOnce() {
+        final StoreRdfConfiguration conf = txConf("graph");
+        conf.setTxRecoveryIntervalMs(0L);
+        final java.util.concurrent.atomic.AtomicInteger reads = new java.util.concurrent.atomic.AtomicInteger();
+        final String spo = conf.getTableLayoutStrategy().getSpo();
+        final org.tripatha.store.spi.Store delegate = withoutSnapshots(getStore());
+        final org.tripatha.store.spi.Store counting = (org.tripatha.store.spi.Store) java.lang.reflect.Proxy.newProxyInstance(
+                org.tripatha.store.spi.Store.class.getClassLoader(),
+                new Class<?>[] { org.tripatha.store.spi.Store.class },
+                (proxy, method, args) -> {
+                    if (args != null && args.length == 3 && spo.equals(args[0])
+                            && (("scan".equals(method.getName()) && args[1] == org.tripatha.store.spi.KeyRange.all())
+                                    || ("batchScan".equals(method.getName())
+                                            && args[1] instanceof java.util.Collection<?> ranges
+                                            && ranges.contains(org.tripatha.store.spi.KeyRange.all())))) {
+                        reads.incrementAndGet();
+                    }
+                    try {
+                        return method.invoke(delegate, args);
+                    } catch (final java.lang.reflect.InvocationTargetException e) {
+                        throw e.getTargetException();
+                    }
+                });
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail = RyaSailFactory.createSail(counting, conf);
+        final SailRepository repo = new SailRepository(sail);
+        repo.init();
+        try {
+            final RyaStoreDAO dao = (RyaStoreDAO) sail.getRyaDAO();
+            replaceBoth(repo, "old");
+            try (SailRepositoryConnection c = repo.getConnection()) {
+                c.add(ALICE, STATE, VF.createLiteral("no graph"));
+            }
+            reads.set(0);
+            final TxBatch replace = captureBatch(dao, () -> replaceBoth(repo, "new"));
+            assertEquals(1, reads.get());
+            assertEquals(2, replace.entries().stream().filter(TxBatch.Delete.class::isInstance).count());
+            assertTrue(replace.entries().stream().noneMatch(TxBatch.Clear.class::isInstance));
+            assertEquals(Set.of("new", "no graph"), selectValues(repo,
+                    "SELECT ?v WHERE { { ?s <urn:state> ?v } UNION { GRAPH ?g { ?s <urn:state> ?v } } }"));
+
+            // The same graph twice, with an add between: it is deleted and counted once.
+            final TxBatch twice = captureBatch(dao, () -> {
+                try (SailRepositoryConnection c = repo.getConnection()) {
+                    c.begin();
+                    c.clear(G1);
+                    c.add(BOB, STATE, VF.createLiteral("cancelled"), G1);
+                    c.clear(G1, G2);
+                    c.add(BOB, STATE, VF.createLiteral("last"), G2);
+                    c.commit();
+                }
+            });
+            assertEquals(2, twice.entries().stream().filter(TxBatch.Delete.class::isInstance).count());
+            assertEquals(Set.of("last", "no graph"), selectValues(repo,
+                    "SELECT ?v WHERE { { ?s <urn:state> ?v } UNION { GRAPH ?g { ?s <urn:state> ?v } } }"));
+            assertEquals(2L, predicateCount(dao, conf));
+        } finally {
+            repo.shutDown();
+        }
+    }
+
     /** A graph with more statements than one journal entry should hold is still cleared as a whole. */
     @Test
     public void clearOfLargeGraphIsLeftToTheDao() throws Exception {
@@ -3066,16 +3128,21 @@ public class TransactionIT extends RyaSailITBase {
             dao.add(java.util.stream.IntStream.rangeClosed(0, 20_000).mapToObj(i -> new RyaStatement(
                     new RyaIRI("urn:s:" + i), new RyaIRI("urn:p"), new RyaType("" + i),
                     new RyaIRI(G1.stringValue()))).iterator());
+            dao.add(new RyaStatement(new RyaIRI("urn:s:small"), new RyaIRI("urn:p"), new RyaType("small"),
+                    new RyaIRI(G2.stringValue())));
             dao.flush();
             final TxBatch cleared = captureBatch(dao, () -> {
                 try (SailRepositoryConnection c = repo.getConnection()) {
                     c.begin();
                     c.clear(G1);
+                    c.clear(G2);
                     c.add(ALICE, STATE, VF.createLiteral("after"), G1);
                     c.commit();
                 }
             });
-            assertTrue(cleared.entries().stream().noneMatch(TxBatch.Delete.class::isInstance));
+            // The small graph cleared with it is resolved all the same.
+            assertEquals(1, cleared.entries().stream().filter(TxBatch.Clear.class::isInstance).count());
+            assertEquals(1, cleared.entries().stream().filter(TxBatch.Delete.class::isInstance).count());
             try (SailRepositoryConnection c = repo.getConnection()) {
                 assertEquals(1L, c.size());
                 assertTrue(c.hasStatement(ALICE, STATE, VF.createLiteral("after"), false, G1));

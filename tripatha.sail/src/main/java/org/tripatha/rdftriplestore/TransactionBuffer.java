@@ -18,9 +18,11 @@ package org.tripatha.rdftriplestore;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Predicate;
@@ -318,6 +320,15 @@ final class TransactionBuffer {
         final List<TxBatch.Entry> entries = new ArrayList<>(ops.size());
         long maxDeletedTs = 0L;
         final List<Integer> addEntryIndices = new ArrayList<>();
+        final List<StagedClear> clears = new ArrayList<>();
+        for (final StagedOp op : ops) {
+            if (op instanceof StagedClear clear && canResolve(dao, conf, clear)) {
+                clears.add(clear);
+            }
+        }
+        final Map<String, List<RyaStatement>> stored = clears.isEmpty() ? null : readClearedGraphs(dao, conf, clears);
+        // Too many statements in all: with several clears, the small ones are still worth finding alone.
+        final boolean resolveClears = stored != null || clears.size() > 1;
         for (int i = 0; i < ops.size(); i++) {
             final StagedOp op = ops.get(i);
             switch (op) {
@@ -338,7 +349,8 @@ final class TransactionBuffer {
                     }
                 }
                 case StagedClear clear -> {
-                    final List<RyaStatement> cleared = statementsToClear(dao, conf, clear, i, entries.size());
+                    final List<RyaStatement> cleared = resolveClears && canResolve(dao, conf, clear)
+                            ? statementsToClear(dao, conf, clear, i, entries.size(), stored) : null;
                     if (cleared != null) {
                         for (final RyaStatement match : cleared) {
                             if (match.getTimestamp() != null && match.getTimestamp() > maxDeletedTs) {
@@ -376,23 +388,15 @@ final class TransactionBuffer {
     /**
      * The stored statements that a {@code CLEAR} removes, or {@code null} to leave it to the DAO.
      * No store can look up a graph's cells: they are found by reading a whole table. Doing it here,
-     * once, keeps that out of the time in which the commit writes and consistent reads must wait;
-     * the DAO would read every table then. Not where readers have snapshots and never wait; nor for
-     * the default graph, which only a read of all graphs finds here; nor with subject locks, where
-     * each deleted subject would need a version of its own; nor for more statements than a journal
-     * entry should hold.
+     * once for all the {@code CLEAR}s of the commit, keeps that out of the time in which the commit
+     * writes and consistent reads must wait; the DAO would read every table then. Not where
+     * {@link #canResolve} says so, nor for more statements than a journal entry should hold.
+     *
+     * @param stored what {@link #readClearedGraphs} found, or {@code null} to read this one's graphs alone
      */
     private List<RyaStatement> statementsToClear(final RyaStoreDAO dao, final StoreRdfConfiguration conf,
-            final StagedClear clear, final int index, final int entriesSoFar) {
-        if (clear.contexts().length == 0 || dao.getStore().supportsSnapshots()
-                || TxLockMode.parse(conf.getTxLocking()) == TxLockMode.SUBJECT) {
-            return null;
-        }
-        for (final Resource ctx : clear.contexts()) {
-            if (ctx == null) {
-                return null;
-            }
-        }
+            final StagedClear clear, final int index, final int entriesSoFar,
+            final Map<String, List<RyaStatement>> stored) {
         // What an earlier operation deletes must not be deleted, and counted, twice.
         final List<StagedOp> earlier = new ArrayList<>();
         for (final StagedOp op : ops.subList(0, index)) {
@@ -404,24 +408,71 @@ final class TransactionBuffer {
         if (limit <= 0 || earlier.size() > 100) {
             return null;
         }
-        final Set<Resource> distinctContexts = new LinkedHashSet<>(Arrays.asList(clear.contexts()));
         final List<RyaStatement> out = new ArrayList<>();
-        for (final Resource ctx : distinctContexts) {
-            try (CloseableIteration<RyaStatement> found =
-                    dao.getQueryEngine().query(pattern(null, null, null, ctx), conf)) {
-                while (found.hasNext()) {
-                    final RyaStatement st = found.next();
-                    if (isRemovedBy(earlier, st)) {
-                        continue;
+        if (stored != null) {
+            for (final RyaIRI graph : graphsOf(List.of(clear))) {
+                for (final RyaStatement st : stored.getOrDefault(graph.getData(), List.of())) {
+                    if (!isRemovedBy(earlier, st)) {
+                        out.add(st);
                     }
-                    if (out.size() == limit) {
-                        return null;
-                    }
-                    out.add(st);
                 }
+            }
+            return out.size() > limit ? null : out;
+        }
+        try (CloseableIteration<RyaStatement> found = dao.getQueryEngine().queryGraphs(graphsOf(List.of(clear)), conf)) {
+            while (found.hasNext()) {
+                final RyaStatement st = found.next();
+                if (isRemovedBy(earlier, st)) {
+                    continue;
+                }
+                if (out.size() == limit) {
+                    return null;
+                }
+                out.add(st);
             }
         }
         return out;
+    }
+
+    /**
+     * Whether a {@code CLEAR} may be resolved to the statements it removes. Not where readers have
+     * snapshots and never wait; nor for the default graph, which only a read of all graphs finds
+     * here; nor with subject locks, where each deleted subject would need a version of its own.
+     */
+    private static boolean canResolve(final RyaStoreDAO dao, final StoreRdfConfiguration conf, final StagedClear clear) {
+        return clear.contexts().length > 0 && !Arrays.asList(clear.contexts()).contains(null)
+                && !dao.getStore().supportsSnapshots()
+                && TxLockMode.parse(conf.getTxLocking()) != TxLockMode.SUBJECT;
+    }
+
+    private static Set<RyaIRI> graphsOf(final List<StagedClear> clears) {
+        final Set<RyaIRI> graphs = new LinkedHashSet<>();
+        for (final StagedClear clear : clears) {
+            for (final Resource ctx : clear.contexts()) {
+                graphs.add(RdfToRyaConversions.convertResource(ctx));
+            }
+        }
+        return graphs;
+    }
+
+    /**
+     * The stored statements of every graph that these {@code CLEAR}s remove, by graph, from one read;
+     * {@code null} if there are more than {@link #MAX_CLEARED_STATEMENTS}.
+     */
+    private static Map<String, List<RyaStatement>> readClearedGraphs(final RyaStoreDAO dao,
+            final StoreRdfConfiguration conf, final List<StagedClear> clears) {
+        final Map<String, List<RyaStatement>> byGraph = new HashMap<>();
+        int n = 0;
+        try (CloseableIteration<RyaStatement> found = dao.getQueryEngine().queryGraphs(graphsOf(clears), conf)) {
+            while (found.hasNext()) {
+                final RyaStatement st = found.next();
+                if (++n > MAX_CLEARED_STATEMENTS) {
+                    return null;
+                }
+                byGraph.computeIfAbsent(st.getContext().getData(), g -> new ArrayList<>()).add(st);
+            }
+        }
+        return byGraph;
     }
 
     private static boolean isRemovedBy(final List<StagedOp> removals, final RyaStatement stored) {
