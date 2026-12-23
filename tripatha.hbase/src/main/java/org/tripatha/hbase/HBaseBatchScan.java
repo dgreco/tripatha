@@ -21,6 +21,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Queue;
+import java.util.TreeSet;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -110,11 +111,14 @@ final class HBaseBatchScan implements CellScanner {
         if (rows.isEmpty()) {
             return units;
         }
-        for (final HRegionLocation region : store.regions(table)) {
-            final byte[] rs = region.getRegion().getStartKey();
-            final byte[] re = region.getRegion().getEndKey();
+        final List<byte[]> starts = startKeys(store.regions(table));
+        for (int i = 0; i < starts.size(); i++) {
+            final byte[] rs = starts.get(i);
+            final byte[] re = i + 1 < starts.size() ? starts.get(i + 1) : new byte[0];
             final List<MultiRowRangeFilter.RowRange> inRegion = new ArrayList<>();
+            boolean everyRow = false;
             for (final KeyRange r : rows) {
+                everyRow |= r.start() == null && r.end() == null;
                 if (intersects(r, rs, re)) {
                     inRegion.add(new MultiRowRangeFilter.RowRange(orEmpty(HBaseCodec.bound(r.start())), r.startInclusive(),
                             orEmpty(HBaseCodec.bound(r.end())), r.end() == null || r.endInclusive()));
@@ -123,6 +127,7 @@ final class HBaseBatchScan implements CellScanner {
             if (inRegion.isEmpty()) {
                 continue;
             }
+            final boolean unfiltered = everyRow;
             units.add((t, out) -> {
                 final MultiRowRangeFilter ranges1 = new MultiRowRangeFilter(inRegion);
                 final Scan scan = new Scan().addFamily(HBaseCodec.FAMILY);
@@ -135,7 +140,7 @@ final class HBaseBatchScan implements CellScanner {
                 if (re.length > 0) {
                     scan.withStopRow(re, false);
                 }
-                store.configure(scan, spec, ranges1);
+                store.configure(scan, spec, unfiltered ? null : ranges1);
                 scan.setTimeRange(HBaseStore.minTs(spec), HBaseStore.maxTs(spec));
                 try (ResultScanner scanner = t.getScanner(scan)) {
                     Result r;
@@ -146,6 +151,20 @@ final class HBaseBatchScan implements CellScanner {
             });
         }
         return units;
+    }
+
+    /**
+     * Where to divide a table, in order, from the empty key on: each part runs to the next key and the
+     * last one to the end, so together they hold every row exactly once. The regions as listed may
+     * not, if one splits, merges or moves meanwhile, and a read that leaves out rows doesn't fail.
+     */
+    static List<byte[]> startKeys(final List<HRegionLocation> regions) {
+        final TreeSet<byte[]> keys = new TreeSet<>(Arrays::compareUnsigned);
+        keys.add(new byte[0]);
+        for (final HRegionLocation region : regions) {
+            keys.add(region.getRegion().getStartKey());
+        }
+        return List.copyOf(keys);
     }
 
     private static byte[] orEmpty(final byte[] b) {
