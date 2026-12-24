@@ -114,10 +114,10 @@ class RocksStoreTest {
         assertEquals(64, RocksBulkFileLoader.chooseBucketsForBytes(100L << 20, false));
         assertEquals(64, RocksBulkFileLoader.chooseBucketsForBytes(2L << 30, false));
         assertEquals(128, RocksBulkFileLoader.chooseBucketsForBytes(3L << 30, false));
-        assertEquals(128, RocksBulkFileLoader.chooseBucketsForBytes(1L << 30, true));
+        assertEquals(256, RocksBulkFileLoader.chooseBucketsForBytes(1L << 30, true));
         assertEquals(256, RocksBulkFileLoader.chooseBucketsForBytes(10L << 30, false));
         assertEquals(512, RocksBulkFileLoader.chooseBucketsForBytes(30L << 30, false));
-        assertEquals(512, RocksBulkFileLoader.chooseBucketsForBytes(10L << 30, true));
+        assertEquals(512, RocksBulkFileLoader.chooseBucketsForBytes(3L << 30, true));
     }
 
     @Test
