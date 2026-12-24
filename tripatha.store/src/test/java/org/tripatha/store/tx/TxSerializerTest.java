@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.ByteArrayOutputStream;
@@ -156,5 +157,34 @@ class TxSerializerTest {
         assertFalse(TxLockManager.scopesOverlap(g1, g1TenantA));
         assertFalse(TxLockManager.scopesOverlap(all, g1TenantA));
         assertTrue(TxLockManager.scopesOverlap(allTenantA, g1TenantA));
+    }
+
+    @Test
+    void aHeadKeepsEverythingButTheOperations() {
+        final RyaStatement add = new RyaStatement(new RyaIRI("urn:s1"), new RyaIRI("urn:p1"),
+                new RyaType(XSD.STRING, "v"), new RyaIRI("urn:g1"), null, null, null, 5L);
+        final TxBatch batch = new TxBatch("tx-head", "A,B",
+                List.of(new TxBatch.Clear(List.of(new RyaIRI("urn:g1"))), new TxBatch.Add(add)),
+                List.of("g:\u0001urn:g1"), List.of("g:\u0001urn:g1", "any:"), java.util.Map.of("g:\u0001urn:g1", 7L));
+
+        final byte[] encoded = TxSerializer.serializeHead(batch);
+        assertTrue(TxSerializer.isKnownFormatVersion(encoded));
+        assertTrue(TxSerializer.isHead(encoded));
+        assertFalse(TxSerializer.isHead(TxSerializer.serialize(batch)));
+        assertTrue(encoded.length < TxSerializer.serialize(batch).length);
+
+        final TxSerializer.Head head = TxSerializer.deserializeHead(encoded);
+        assertEquals(2, head.operations());
+        assertEquals("tx-head", head.batch().txId());
+        assertEquals("A,B", head.batch().auths());
+        assertTrue(head.batch().entries().isEmpty());
+        assertEquals(batch.lockScopes(), head.batch().lockScopes());
+        assertEquals(batch.bumpScopes(), head.batch().bumpScopes());
+        assertEquals(batch.preCommitVersions(), head.batch().preCommitVersions());
+
+        // Never read as a batch: it would be a commit that changes nothing.
+        assertThrows(org.tripatha.api.persist.RyaDAOException.class, () -> TxSerializer.deserialize(encoded));
+        assertThrows(org.tripatha.api.persist.RyaDAOException.class,
+                () -> TxSerializer.deserializeHead(TxSerializer.serialize(batch)));
     }
 }
