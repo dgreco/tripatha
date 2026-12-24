@@ -115,5 +115,3 @@ tripatha:
     max-query-timeout: 30m
     # Let requests be traced (trace= and the /sparql/trace stream): their plan and every Accumulo scan and write.
     allow-trace: true
-    # Show the built-in Examples / sample-data menu in the web UI (off by default).
-    ui-examples: false

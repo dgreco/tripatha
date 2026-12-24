@@ -444,7 +444,6 @@ Instead of the connection arguments, `--tripatha.accumulo.client-properties` can
 | `tripatha.sparql.api-key` | `""` | Optional single shared secret required via `Authorization: Bearer` or `X-API-Key` on `/sparql/**` and `/admin/**` |
 | `tripatha.sparql.api-keys.<name>.*` | `{}` | Named multi-tenant API keys (`secret`, `authorizations`, `default-visibility`, `read-only`, `allow-request-visibility`, `allow-admin`) — see [Multi-tenant API keys](#multi-tenant-api-keys-compaction--audit-logging) |
 | `tripatha.sparql.jwt.*` | disabled | Pure-JDK OIDC/JWT bearer auth (`jwks-uri`, `issuer`, `audience`, `auths-claim`, `visibility-claim`, `roles-claim`) mapped directly to cell-level visibility and RBAC |
-| `tripatha.sparql.ui-examples` | `false` | Show the built-in sample dataset & query **Examples** menu in the YASGUI query page |
 | `tripatha.sparql.result-cache-mb` | `0` | Bounded write-invalidating SPARQL query result cache in MiB (automatically partitioned by effective authorizations) |
 | `tripatha.sparql.allow-federation` | `false` | Enable SSRF-hardened SPARQL 1.1 `SERVICE` / `SERVICE SILENT` federated queries (optionally scoped by `federation-allowed-hosts`) |
 | `tripatha.sparql.audit-log` | `false` | Emit single-line JSON audit records under logger `org.tripatha.sparql.audit` (never logs API key secrets) |
@@ -481,7 +480,6 @@ Open the server's root URL (for example `http://localhost:8080/`) for a query pa
 
 **Writing queries:**
 - Syntax highlighting, autocompletion and several query tabs, which the browser remembers.
-- An optional **Examples** menu (disabled by default; enable with `--tripatha.sparql.ui-examples=true` or `TRIPATHA_SPARQL_UI_EXAMPLES=true`) with queries to load sample data (Rome landmarks), browse it, size the named graphs, run text and geo searches, and try RDF 1.2 annotations, triple terms, graph exploration and text directions.
 - SPARQL 1.2 syntax is accepted and highlighted. YASGUI itself checks SPARQL 1.1 only, so a query that uses 1.2 syntax is checked by the server when it runs, not while you type.
 - Every new tab starts with the `rdf:`, `rdfs:`, `xsd:`, `text:`, `geo:`, `geof:`, `uom:` and `stats:` prefixes.
 
