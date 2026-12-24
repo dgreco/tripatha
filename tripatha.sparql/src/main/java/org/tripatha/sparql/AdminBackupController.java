@@ -183,7 +183,7 @@ public class AdminBackupController {
             json.append("{\"txId\":\"").append(jsonEscape(e.txId()))
                     .append("\",\"createdAt\":\"").append(Instant.ofEpochMilli(e.createdAtMs()))
                     .append("\",\"leaseExpiresAt\":\"").append(Instant.ofEpochMilli(e.leaseExpiresAtMs()))
-                    .append("\",\"operations\":").append(e.batch().entries().size()).append('}');
+                    .append("\",\"operations\":").append(e.operations()).append('}');
         }
         json.append("]}\n");
         return ResponseEntity.ok().contentType(MediaType.APPLICATION_JSON).body(json.toString());

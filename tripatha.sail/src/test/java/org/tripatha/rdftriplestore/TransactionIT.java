@@ -3194,7 +3194,8 @@ public class TransactionIT extends RyaSailITBase {
         final java.util.concurrent.atomic.AtomicReference<TxBatch> batch =
                 new java.util.concurrent.atomic.AtomicReference<>();
         dao.setBeforeTxFlushHookForTest(() ->
-                batch.compareAndSet(null, dao.pendingTransactions(false).get(0).batch()));
+                batch.compareAndSet(null, dao.txCoordinator().journal()
+                        .getPending(dao.pendingTransactions(false).get(0).txId()).batch()));
         try {
             work.run();
         } finally {
@@ -3220,5 +3221,228 @@ public class TransactionIT extends RyaSailITBase {
         stats.init();
         return (long) stats.getCardinality(conf,
                 org.tripatha.api.persist.RdfEvalStatsDAO.CARDINALITY_OF.PREDICATE, List.of(STATE));
+    }
+
+    /** Statements enough for an entry that is stored as a head and a body (above 16 KiB). */
+    private static final int LARGE = 400;
+
+    private static void addLarge(final SailRepositoryConnection c, final String value) {
+        for (int i = 0; i < LARGE; i++) {
+            c.add(VF.createIRI("urn:large:subject:" + i), STATE, VF.createLiteral(value + " " + i), G1);
+        }
+    }
+
+    /**
+     * A large commit's entry holds only its head where the entries of running commits are read: the
+     * operations are in a row of their own, read for a replay only, and both are gone afterwards.
+     */
+    @Test
+    public void largeCommitJournalsItsOperationsApartFromItsScopes() {
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail = RyaSailFactory.createSail(getStore(), txConf("graph"));
+        final SailRepository repo = new SailRepository(sail);
+        repo.init();
+        try {
+            final RyaStoreDAO dao = (RyaStoreDAO) sail.getRyaDAO();
+            final java.util.concurrent.atomic.AtomicReference<String> seen = new java.util.concurrent.atomic.AtomicReference<>();
+            dao.setBeforeTxFlushHookForTest(() -> {
+                dao.setBeforeTxFlushHookForTest(null);
+                final var pending = dao.pendingTransactions(false);
+                final var journal = dao.txCoordinator().journal();
+                final var whole = pending.size() == 1 ? journal.getPending(pending.get(0).txId()) : null;
+                seen.set(pending.size() + " pending"
+                        + (whole == null ? "" : ", head only " + pending.get(0).headOnly()
+                                + ", operations " + pending.get(0).operations()
+                                + ", read with the scopes " + pending.get(0).batch().entries().size()
+                                + ", scopes " + !pending.get(0).batch().effectiveLockScopes().isEmpty()
+                                + ", read whole " + whole.batch().entries().size() + " head only " + whole.headOnly()
+                                + ", bodies " + journal.bodyIds().equals(List.of(pending.get(0).txId()))));
+            });
+            try (SailRepositoryConnection c = repo.getConnection()) {
+                c.begin();
+                addLarge(c, "v1");
+                c.commit();
+            } finally {
+                dao.setBeforeTxFlushHookForTest(null);
+            }
+            assertEquals("1 pending, head only true, operations " + LARGE + ", read with the scopes 0, scopes true"
+                    + ", read whole " + LARGE + " head only false, bodies true", seen.get());
+            assertTrue(dao.pendingTransactions(false).isEmpty());
+            assertEquals(List.of(), dao.txCoordinator().journal().bodyIds(), "a completed commit leaves no body");
+            try (SailRepositoryConnection c = repo.getConnection()) {
+                assertEquals(LARGE, c.size(G1));
+            }
+
+            if (Integer.getInteger("tripatha.test.txJournalInline") != null) {
+                return; // this run stores every entry in two parts
+            }
+            // A small one is stored in one piece, as before.
+            dao.setBeforeTxFlushHookForTest(() -> {
+                dao.setBeforeTxFlushHookForTest(null);
+                final var pending = dao.pendingTransactions(false);
+                seen.set(pending.size() + " pending, head only " + pending.get(0).headOnly() + ", bodies "
+                        + dao.txCoordinator().journal().bodyIds().size());
+            });
+            try (SailRepositoryConnection c = repo.getConnection()) {
+                c.begin();
+                c.add(ALICE, STATE, VF.createLiteral("small"), G2);
+                c.commit();
+            } finally {
+                dao.setBeforeTxFlushHookForTest(null);
+            }
+            assertEquals("1 pending, head only false, bodies 0", seen.get());
+        } finally {
+            repo.shutDown();
+        }
+    }
+
+    /** A large commit that crashed while applying is replayed whole, from its body, by another reader. */
+    @Test
+    public void crashedLargeCommitIsReplayedFromItsBody() {
+        final StoreRdfConfiguration conf = txConf("graph");
+        conf.setTxLockLeaseMs(1_000L);
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail = RyaSailFactory.createSail(getStore(), conf);
+        final SailRepository repo = new SailRepository(sail);
+        repo.init();
+        try {
+            final RyaStoreDAO dao = (RyaStoreDAO) sail.getRyaDAO();
+            try (SailRepositoryConnection c = repo.getConnection()) {
+                c.begin();
+                c.add(ALICE, STATE, VF.createLiteral("before"), G1);
+                c.commit();
+            }
+            dao.setBeforeTxFlushHookForTest(() -> {
+                dao.setBeforeTxFlushHookForTest(null);
+                throw new RuntimeException("simulated crash while applying a large commit");
+            });
+            try (SailRepositoryConnection c = repo.getConnection()) {
+                c.begin();
+                c.clear(G1);
+                addLarge(c, "v2");
+                assertThrows(RepositoryException.class, c::commit);
+            } finally {
+                dao.setBeforeTxFlushHookForTest(null);
+            }
+            final var pending = dao.pendingTransactions(false);
+            assertEquals(1, pending.size());
+            assertTrue(pending.get(0).headOnly());
+            assertEquals(List.of(pending.get(0).txId()), dao.txCoordinator().journal().bodyIds());
+
+            final long deadline = System.currentTimeMillis() + 60_000L;
+            int recovered = 0;
+            while (recovered == 0 && System.currentTimeMillis() < deadline) {
+                recovered = dao.recoverTransactions(true);
+                if (recovered == 0) {
+                    try {
+                        Thread.sleep(200L);
+                    } catch (final InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(e);
+                    }
+                }
+            }
+            assertEquals(1, recovered);
+            assertTrue(dao.pendingTransactions(false).isEmpty());
+            assertEquals(List.of(), dao.txCoordinator().journal().bodyIds(), "a replayed entry leaves no body");
+            try (SailRepositoryConnection c = repo.getConnection()) {
+                assertEquals(LARGE, c.size(G1));
+                assertFalse(c.hasStatement(ALICE, STATE, null, false, G1));
+                assertTrue(c.hasStatement(VF.createIRI("urn:large:subject:7"), STATE, VF.createLiteral("v2 7"), false, G1));
+            }
+        } finally {
+            repo.shutDown();
+        }
+    }
+
+    /**
+     * A body that no entry refers to (its commit crashed before writing its head, or after clearing
+     * it) is deleted once it is old; a young one may be about to get its head, and one with an
+     * entry is needed for the replay, however old.
+     */
+    @Test
+    public void bodiesWithoutAnEntryAreDeletedOnceOld() {
+        final StoreRdfConfiguration conf = txConf("graph");
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail = RyaSailFactory.createSail(getStore(), conf);
+        final SailRepository repo = new SailRepository(sail);
+        repo.init();
+        try {
+            final RyaStoreDAO dao = (RyaStoreDAO) sail.getRyaDAO();
+            dao.txCoordinator().ensureTable();
+            final var journal = dao.txCoordinator().journal();
+            final long now = System.currentTimeMillis();
+            final String txLog = conf.getTableLayoutStrategy().getTxLog();
+            final byte[] family = "j".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            try (var writer = getStore().newWriter(org.tripatha.store.spi.WriterOptions.DEFAULT)) {
+                for (final var body : Map.of("old-orphan", now - 2 * org.tripatha.store.tx.TxJournal.ORPHAN_BODY_AGE_MS,
+                        "young-orphan", now - 1_000L).entrySet()) {
+                    writer.table(txLog).write(new org.tripatha.store.spi.RowMutation(
+                            ("txb:" + body.getKey()).getBytes(java.nio.charset.StandardCharsets.UTF_8))
+                            .put(family, "created".getBytes(java.nio.charset.StandardCharsets.UTF_8), new byte[0],
+                                    java.nio.ByteBuffer.allocate(Long.BYTES).putLong(body.getValue()).array())
+                            .put(family, "entry".getBytes(java.nio.charset.StandardCharsets.UTF_8), new byte[0],
+                                    new byte[] {2}));
+                }
+                writer.flush();
+            }
+            // An entry with its body, pending since before the age limit (seen from two hours ahead).
+            final RyaIRI ryaG1 = RdfToRyaConversions.convertIRI(G1);
+            final String scopeG1 = TxLockManager.graphScope(ryaG1, "");
+            final String scopeAny = TxLockManager.anyWriteScope("");
+            final RyaStatement add = new RyaStatement(RdfToRyaConversions.convertIRI(ALICE),
+                    RdfToRyaConversions.convertIRI(STATE), new RyaType("kept"), ryaG1, null, null, null, now);
+            journal.setInlineBytesForTest(0);
+            journal.writeCommittedAt(new TxBatch("pending-large", "", List.of(new TxBatch.Add(add)), List.of(scopeG1),
+                    List.of(scopeG1, scopeAny), Map.of()), now, now + 600_000L);
+            assertEquals(Set.of("old-orphan", "young-orphan", "pending-large"), new HashSet<>(journal.bodyIds()));
+
+            assertEquals(1, journal.deleteOrphanBodies(now, true));
+            assertEquals(Set.of("young-orphan", "pending-large"), new HashSet<>(journal.bodyIds()));
+
+            final long later = now + 2 * org.tripatha.store.tx.TxJournal.ORPHAN_BODY_AGE_MS;
+            assertEquals(1, journal.deleteOrphanBodies(later, true));
+            assertEquals(List.of("pending-large"), journal.bodyIds());
+            assertEquals(1, journal.getPending("pending-large").batch().entries().size());
+
+            journal.markComplete("pending-large");
+            assertEquals(List.of(), journal.bodyIds());
+            assertTrue(dao.pendingTransactions(false).isEmpty());
+        } finally {
+            repo.shutDown();
+        }
+    }
+
+    /** A large entry that can never be replayed is quarantined whole: its operations too, and no body is left. */
+    @Test
+    public void quarantinedLargeEntryKeepsItsOperations() {
+        final StoreRdfConfiguration conf = txConf("graph");
+        conf.setTxRecoveryIntervalMs(0L);
+        final RdfCloudTripleStore<StoreRdfConfiguration> sail = RyaSailFactory.createSail(getStore(), conf);
+        final SailRepository repo = new SailRepository(sail);
+        repo.init();
+        try {
+            final RyaStoreDAO dao = (RyaStoreDAO) sail.getRyaDAO();
+            dao.txCoordinator().ensureTable();
+            final var journal = dao.txCoordinator().journal();
+            final long now = System.currentTimeMillis();
+            final RyaIRI bad = new RyaIRI("urn:bad\u0000g");
+            final String scope = TxLockManager.graphScope(bad, "");
+            final TxBatch batch = new TxBatch("poison-pill-large", "", List.of(new TxBatch.Add(new RyaStatement(
+                    new RyaIRI("urn:a"), new RyaIRI("urn:p"), new RyaType("x"), bad, null, null, null, now - 5_000L))),
+                    List.of(scope), List.of(scope, TxLockManager.anyWriteScope("")), Map.of());
+            journal.setInlineBytesForTest(0);
+            journal.writeCommittedAt(batch, now - 35_000L, now - 2_000L);
+            assertTrue(dao.pendingTransactions(false).get(0).headOnly());
+
+            assertEquals(0, dao.recoverTransactions(true));
+            assertTrue(dao.pendingTransactions(false).isEmpty());
+            assertEquals(List.of(), journal.bodyIds());
+            // The entry as one stored in one piece: 17 bytes of status and times, then the whole batch.
+            final byte[] preserved = journal.readQuarantinedEntry("poison-pill-large");
+            final TxBatch kept = org.tripatha.store.tx.TxSerializer.deserialize(
+                    java.util.Arrays.copyOfRange(preserved, 17, preserved.length));
+            assertEquals("poison-pill-large", kept.txId());
+            assertEquals(1, kept.entries().size());
+        } finally {
+            repo.shutDown();
+        }
     }
 }
