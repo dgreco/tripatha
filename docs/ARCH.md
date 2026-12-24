@@ -2081,7 +2081,7 @@ flowchart TD
 ### 17.3 The query page
 
 `src/main/resources/static/index.html` and `ui/` hold the browser page:
-- **`tripatha-ui.js`** sets up YASGUI on `/sparql`, with the optional Examples / sample-data menu (off by default, enabled via `tripatha.sparql.ui-examples=true` and read from `GET /ui/config`) and header fields the browser remembers: **Authorizations** (sent as `auths=`), **Timeout** (sent as `timeout=`) and the **Trace** switch.
+- **`tripatha-ui.js`** sets up YASGUI on `/sparql`, with header fields the browser remembers: **Authorizations** (sent as `auths=`), **Timeout** (sent as `timeout=`) and the **Trace** switch.
 - **`tripatha-trace.js`** is the resizable trace panel on the right ([section 17.5](#175-tracing-a-query)).
 - **`tripatha-sparql12.js`** adds RDF 1.2 to YASGUI 4, which knows SPARQL 1.1 only, by replacing a few of its methods at load time (YASGUI's files are not changed):
   - `Yasqe.checkSyntax`: a small tokenizer of our own looks for SPARQL 1.2 syntax. A query that has some loses YASGUI's error marker, is highlighted by that tokenizer (a CodeMirror overlay), and gets its query-or-update kind from it. Other queries are left to YASGUI.

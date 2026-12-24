@@ -53,7 +53,6 @@ spec:
             - "--tripatha.sparql.result-cache-mb={{ .Values.tripatha.sparql.resultCacheMb }}"
             - "--tripatha.sparql.allow-federation={{ .Values.tripatha.sparql.allowFederation }}"
             - "--tripatha.sparql.audit-log={{ .Values.tripatha.sparql.auditLog }}"
-            - "--tripatha.sparql.ui-examples={{ .Values.tripatha.sparql.uiExamples }}"
             {{- if .Values.tripatha.tx.enabled }}
             - "--tripatha.tx.enabled=true"
             - "--tripatha.tx.journal={{ .Values.tripatha.tx.journal }}"
