@@ -54,6 +54,9 @@ tripatha:
   # With tripatha.backend=rocksdb: the directory of the store. One process at a time can open it.
   rocksdb:
     path:
+    # Optional shared off-heap LRU block cache size in MiB (unset auto-sizes 32–256 MiB; raise e.g. to
+    # 2048–8192 for 100M–500M triple stores to avoid repeated ZSTD block decompression on hot lookups).
+    # block-cache-mb: 256
   table-prefix: tripatha_
   inference: false
   # How often the ontology is reloaded for inference.
