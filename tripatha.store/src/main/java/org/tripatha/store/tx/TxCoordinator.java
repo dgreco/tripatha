@@ -611,7 +611,7 @@ public final class TxCoordinator {
                 final TxLockManager.AcquireResult res = locks.tryAcquireLeases(
                         txId, currentLockScopes, leaseMs, useJournal ? journal::hasPending : id -> false);
                 if (res instanceof TxLockManager.AcquireResult.NeedsRecovery needs) {
-                    final TxJournal.PendingEntry pending = journal.getPending(needs.expiredTxId());
+                    final TxJournal.PendingEntry pending = journal.peekPending(needs.expiredTxId());
                     if (pending != null) {
                         journal.recoverEntry(pending, recoveryApplier, true, leaseMs);
                     }
@@ -630,7 +630,7 @@ public final class TxCoordinator {
                     final String expiredAny = locks.checkConcurrentLocksForVisibilities(
                             anyReadVisibilities, txId, useJournal ? journal::hasPending : id -> false);
                     if (expiredAny != null) {
-                        expiredOverlapping = journal.getPending(expiredAny);
+                        expiredOverlapping = journal.peekPending(expiredAny);
                         if (expiredOverlapping != null) {
                             continue;
                         }
@@ -638,7 +638,7 @@ public final class TxCoordinator {
                     final String expiredRead = locks.checkReadScopeLocks(
                             readOnlyScopes, txId, useJournal ? journal::hasPending : id -> false);
                     if (expiredRead != null) {
-                        expiredOverlapping = journal.getPending(expiredRead);
+                        expiredOverlapping = journal.peekPending(expiredRead);
                         if (expiredOverlapping != null) {
                             continue;
                         }

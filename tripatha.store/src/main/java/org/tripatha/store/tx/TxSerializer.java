@@ -42,10 +42,18 @@ import org.tripatha.api.resolver.RyaTypeResolverException;
  * <p>Format v2 appends {@code lockScopes}, {@code bumpScopes}, and {@code preCommitVersions} so
  * crash recovery enforces the exact lock and version invariants of the original commit; v1 records
  * remain readable for rolling upgrades.
+ *
+ * <p>Format v3 is the <em>head</em> of a large entry: the transaction's id, labels, scopes and
+ * versions and the number of its operations, without the operations. {@link TxJournal} stores it
+ * where the entry goes and the whole entry (v2) in a row of its own, so that the many readers
+ * which only need to know what a running commit touches don't read what it writes.
  */
 public final class TxSerializer {
     private static final byte FORMAT_VERSION_V1 = 1;
     private static final byte FORMAT_VERSION_V2 = 2;
+    private static final byte FORMAT_VERSION_HEAD = 3;
+    /** The first byte of a head. */
+    static final byte HEAD_VERSION = FORMAT_VERSION_HEAD;
     private static final byte TAG_ADD = 1;
     private static final byte TAG_DELETE = 2;
     private static final byte TAG_CLEAR = 3;
@@ -56,7 +64,92 @@ public final class TxSerializer {
     /** Returns {@code true} if {@code payload} begins with a format version supported by this code. */
     public static boolean isKnownFormatVersion(final byte[] payload) {
         return payload != null && payload.length > 0
-                && (payload[0] == FORMAT_VERSION_V1 || payload[0] == FORMAT_VERSION_V2);
+                && (payload[0] == FORMAT_VERSION_V1 || payload[0] == FORMAT_VERSION_V2
+                        || payload[0] == FORMAT_VERSION_HEAD);
+    }
+
+    /** Whether {@code payload} is the head of an entry whose operations are stored elsewhere. */
+    public static boolean isHead(final byte[] payload) {
+        return payload != null && payload.length > 0 && payload[0] == FORMAT_VERSION_HEAD;
+    }
+
+    /**
+     * What a head says about its entry.
+     *
+     * @param batch the entry's id, labels, scopes and versions, with no operations: never apply it
+     * @param operations how many operations the entry has
+     */
+    public record Head(TxBatch batch, int operations) {
+    }
+
+    /** The head of {@code batch}: everything but its operations. */
+    public static byte[] serializeHead(final TxBatch batch) {
+        try {
+            final ByteArrayOutputStream baos = new ByteArrayOutputStream(256);
+            final DataOutputStream out = new DataOutputStream(baos);
+            out.writeByte(FORMAT_VERSION_HEAD);
+            writeString(out, batch.txId());
+            writeString(out, batch.auths());
+            out.writeInt(batch.entries().size());
+            writeCoordination(out, batch);
+            out.flush();
+            return baos.toByteArray();
+        } catch (final IOException e) {
+            throw new RyaDAOException("Failed to serialize the head of transaction batch " + batch.txId(), e);
+        }
+    }
+
+    /** Reads what {@link #serializeHead} wrote. */
+    public static Head deserializeHead(final byte[] bytes) {
+        try {
+            final DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes));
+            final byte version = in.readByte();
+            if (version != FORMAT_VERSION_HEAD) {
+                throw new RyaDAOException("Not the head of a txlog entry: format version " + version);
+            }
+            final String txId = readString(in);
+            final String auths = readString(in);
+            final int operations = in.readInt();
+            return new Head(readCoordination(in, txId, auths, List.of()), operations);
+        } catch (final IOException e) {
+            throw new RyaDAOException("Failed to deserialize the head of a transaction batch", e);
+        }
+    }
+
+    private static void writeCoordination(final DataOutputStream out, final TxBatch batch) throws IOException {
+        out.writeInt(batch.lockScopes().size());
+        for (final String scope : batch.lockScopes()) {
+            writeString(out, scope);
+        }
+        out.writeInt(batch.bumpScopes().size());
+        for (final String scope : batch.bumpScopes()) {
+            writeString(out, scope);
+        }
+        out.writeInt(batch.preCommitVersions().size());
+        for (final Map.Entry<String, Long> e : batch.preCommitVersions().entrySet()) {
+            writeString(out, e.getKey());
+            out.writeLong(e.getValue());
+        }
+    }
+
+    private static TxBatch readCoordination(final DataInputStream in, final String txId, final String auths,
+            final List<TxBatch.Entry> entries) throws IOException {
+        final int lockCount = in.readInt();
+        final List<String> lockScopes = new ArrayList<>(lockCount);
+        for (int i = 0; i < lockCount; i++) {
+            lockScopes.add(readString(in));
+        }
+        final int bumpCount = in.readInt();
+        final List<String> bumpScopes = new ArrayList<>(bumpCount);
+        for (int i = 0; i < bumpCount; i++) {
+            bumpScopes.add(readString(in));
+        }
+        final int verCount = in.readInt();
+        final Map<String, Long> preCommitVersions = new LinkedHashMap<>(verCount);
+        for (int i = 0; i < verCount; i++) {
+            preCommitVersions.put(readString(in), in.readLong());
+        }
+        return new TxBatch(txId, auths, entries, lockScopes, bumpScopes, preCommitVersions);
     }
 
     public static byte[] serialize(final TxBatch batch) {
@@ -86,19 +179,7 @@ public final class TxSerializer {
                     }
                 }
             }
-            out.writeInt(batch.lockScopes().size());
-            for (final String scope : batch.lockScopes()) {
-                writeString(out, scope);
-            }
-            out.writeInt(batch.bumpScopes().size());
-            for (final String scope : batch.bumpScopes()) {
-                writeString(out, scope);
-            }
-            out.writeInt(batch.preCommitVersions().size());
-            for (final Map.Entry<String, Long> e : batch.preCommitVersions().entrySet()) {
-                writeString(out, e.getKey());
-                out.writeLong(e.getValue());
-            }
+            writeCoordination(out, batch);
             out.flush();
             return baos.toByteArray();
         } catch (final IOException | RyaTypeResolverException e) {
@@ -110,6 +191,10 @@ public final class TxSerializer {
         try {
             final DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes));
             final byte version = in.readByte();
+            if (version == FORMAT_VERSION_HEAD) {
+                // Never as a batch: it would look like a commit that changes nothing.
+                throw new RyaDAOException("A txlog entry's head has no operations: read it with deserializeHead");
+            }
             if (version != FORMAT_VERSION_V1 && version != FORMAT_VERSION_V2) {
                 throw new RyaDAOException("Unsupported txlog format version: " + version);
             }
@@ -137,22 +222,7 @@ public final class TxSerializer {
             if (version == FORMAT_VERSION_V1) {
                 return new TxBatch(txId, auths, entries);
             }
-            final int lockCount = in.readInt();
-            final List<String> lockScopes = new ArrayList<>(lockCount);
-            for (int i = 0; i < lockCount; i++) {
-                lockScopes.add(readString(in));
-            }
-            final int bumpCount = in.readInt();
-            final List<String> bumpScopes = new ArrayList<>(bumpCount);
-            for (int i = 0; i < bumpCount; i++) {
-                bumpScopes.add(readString(in));
-            }
-            final int verCount = in.readInt();
-            final Map<String, Long> preCommitVersions = new LinkedHashMap<>(verCount);
-            for (int i = 0; i < verCount; i++) {
-                preCommitVersions.put(readString(in), in.readLong());
-            }
-            return new TxBatch(txId, auths, entries, lockScopes, bumpScopes, preCommitVersions);
+            return readCoordination(in, txId, auths, entries);
         } catch (final IOException | RyaTypeResolverException e) {
             throw new RyaDAOException("Failed to deserialize transaction batch", e);
         }
