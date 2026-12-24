@@ -803,7 +803,7 @@ def parse(argv):
     p.add_argument("--seed", default="1", help="same seed = same choices, though not the same timing")
     p.add_argument("--smoke", action="store_true", help="short run: 90 s of load, small graphs")
     p.add_argument("--keep", action="store_true", help="leave the test graphs in the store")
-    p.add_argument("--out", type=Path, help="directory for logs and report.json (default target/cluster-tx/RUN)")
+    p.add_argument("--out", type=Path, help="directory for logs and report.json (default cluster-tx-reports/RUN: not under target/, which mvn clean deletes)")
     o = p.parse_args(argv)
     if o.smoke:
         o.duration, o.fault_every, o.ledger_rows, o.drop_triples = min(o.duration, 90), 12, min(o.ledger_rows, 500), min(o.drop_triples, 20_000)
@@ -818,7 +818,7 @@ def parse(argv):
 def main(argv=None):
     options = parse(argv)
     run = time.strftime("%m%d%H%M%S-") + uuid.uuid4().hex[:6]
-    out = options.out or Path("target/cluster-tx") / run
+    out = options.out or Path("cluster-tx-reports") / run
     out.mkdir(parents=True, exist_ok=True)
     key, check = os.environ.get("TRIPATHA_API_KEY"), Check()
     report = {"run": run, "options": {k: str(v) if isinstance(v, Path) else v for k, v in vars(options).items() if k != "launch"}}

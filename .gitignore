@@ -73,7 +73,8 @@ GEMINI.local.md
 opencode.local.json
 .codex/hooks.json
 
-# Tripatha: loader progress files and the files the configuration wizards write
+# Tripatha: loader progress files, cluster transaction test reports and the files the configuration wizards write
 tripatha-loader-*.progress
+cluster-tx-reports/
 tripatha-sparql.sh
 accumulo-client.properties
