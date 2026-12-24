@@ -163,7 +163,8 @@ public final class RocksBulkFileLoader {
     }
 
     static int chooseBucketsForBytes(final long fileBytes, final boolean gzipped) {
-        final long estimatedBytes = gzipped && fileBytes <= Long.MAX_VALUE / 4L ? fileBytes * 4L : fileBytes;
+        // RDF N-Triples / N-Quads gzip typically compresses 10x–15x; use 12x to avoid undersizing buckets.
+        final long estimatedBytes = gzipped && fileBytes <= Long.MAX_VALUE / 12L ? fileBytes * 12L : fileBytes;
         if (estimatedBytes <= 2L << 30) {
             return DEFAULT_BUCKETS;
         }
@@ -311,10 +312,18 @@ public final class RocksBulkFileLoader {
 
                 final long maxHeap = Runtime.getRuntime().maxMemory();
                 final int concurrentSorts = Math.max(2,
-                        Math.min(workers, (int) Math.max(2, (maxHeap / 2) / (128L << 20))));
+                        Math.min(workers, (int) Math.max(2, (maxHeap / 2) / (256L << 20))));
                 final ArrayBlockingQueue<SortScratch> scratchPool = new ArrayBlockingQueue<>(concurrentSorts);
                 for (int i = 0; i < concurrentSorts; i++) {
                     scratchPool.add(new SortScratch(emptyCellVal));
+                }
+
+                final ConcurrentHashMap<Path, Long> uncompressedSizes = new ConcurrentHashMap<>();
+                spoBuckets.recordSizes(uncompressedSizes);
+                poBuckets.recordSizes(uncompressedSizes);
+                ospBuckets.recordSizes(uncompressedSizes);
+                if (entityBuckets != null) {
+                    entityBuckets.recordSizes(uncompressedSizes);
                 }
 
                 final AtomicLong ingestNanos = new AtomicLong();
@@ -326,25 +335,25 @@ public final class RocksBulkFileLoader {
                     final List<Path> entityBins = Collections.synchronizedList(new ArrayList<>());
                     final List<Callable<Void>> preSplits = new ArrayList<>();
                     collectSkewSplitTasks(preSplits, spoBuckets.paths, spoBins, tempDir, "spo", false, true,
-                            SKEW_SPLIT_THRESHOLD_BYTES);
+                            SKEW_SPLIT_THRESHOLD_BYTES, uncompressedSizes);
                     collectSkewSplitTasks(preSplits, poBuckets.paths, poBins, tempDir, "po", false, false,
-                            SKEW_SPLIT_THRESHOLD_BYTES);
+                            SKEW_SPLIT_THRESHOLD_BYTES, uncompressedSizes);
                     collectSkewSplitTasks(preSplits, ospBuckets.paths, ospBins, tempDir, "osp", false, false,
-                            SKEW_SPLIT_THRESHOLD_BYTES);
+                            SKEW_SPLIT_THRESHOLD_BYTES, uncompressedSizes);
                     if (entityOn) {
                         // Entity shards are evenly murmur3-hashed; only split if a shard exceeds in-memory limit.
                         collectSkewSplitTasks(preSplits, entityBuckets.paths, entityBins, tempDir, "entity", false, false,
-                                MAX_IN_MEMORY_BUCKET_BYTES);
+                                MAX_IN_MEMORY_BUCKET_BYTES, uncompressedSizes);
                     }
                     if (!preSplits.isEmpty()) {
                         awaitAll(pool.invokeAll(preSplits));
                     }
 
                     // Sort largest buckets first within each table so no single big bucket creates a tail straggler.
-                    sortLargestFirst(spoBins);
-                    sortLargestFirst(poBins);
-                    sortLargestFirst(ospBins);
-                    sortLargestFirst(entityBins);
+                    sortLargestFirst(spoBins, uncompressedSizes);
+                    sortLargestFirst(poBins, uncompressedSizes);
+                    sortLargestFirst(ospBins, uncompressedSizes);
+                    sortLargestFirst(entityBins, uncompressedSizes);
 
                     final List<CompletableFuture<Void>> allDone = Collections.synchronizedList(new ArrayList<>());
                     final CompletableFuture<Void> evalDone = new CompletableFuture<>();
@@ -360,13 +369,14 @@ public final class RocksBulkFileLoader {
                         // Close evalBuckets, skew-split any huge eval bucket, and enqueue eval sort+ingest on SAME pool.
                         try {
                             evalBuckets.closeAll();
+                            evalBuckets.recordSizes(uncompressedSizes);
                             final List<Path> evalBins = Collections.synchronizedList(new ArrayList<>());
                             final List<Callable<Void>> evalSplitsTasks = new ArrayList<>();
                             collectSkewSplitTasks(evalSplitsTasks, evalBuckets.paths, evalBins, tempDir, "eval", true,
-                                    false, SKEW_SPLIT_THRESHOLD_BYTES);
+                                    false, SKEW_SPLIT_THRESHOLD_BYTES, uncompressedSizes);
                             final Runnable submitEvalSort = () -> {
                                 try {
-                                    sortLargestFirst(evalBins);
+                                    sortLargestFirst(evalBins, uncompressedSizes);
                                     if (evalBins.isEmpty()) {
                                         evalDone.complete(null);
                                         return;
@@ -380,7 +390,7 @@ public final class RocksBulkFileLoader {
                                         pool.execute(() -> {
                                             try {
                                                 if (sortBucket(database, bin, sst, tempDir, "eval-" + idx, true,
-                                                        skipSubjectOnes, emptyCellVal, scratchPool)) {
+                                                        skipSubjectOnes, emptyCellVal, scratchPool, uncompressedSizes)) {
                                                     evalSsts.add(sst);
                                                 }
                                                 if (evalRem.decrementAndGet() == 0) {
@@ -430,12 +440,13 @@ public final class RocksBulkFileLoader {
                                     try {
                                         if (sortSpoAndEmitSubjectCounters(database, bin, sst, tempDir, "spo-" + idx,
                                                 emptyCellVal, statsOn, skipSubjectOnes, visBytes,
-                                                evalBuckets, evalSplits, sc)) {
+                                                evalBuckets, evalSplits, sc, uncompressedSizes)) {
                                             spoSsts.add(sst);
                                         }
                                     } finally {
                                         scratchPool.put(sc);
                                         Files.deleteIfExists(bin);
+                                        uncompressedSizes.remove(bin);
                                     }
                                 } catch (final Exception e) {
                                     evalDone.completeExceptionally(e);
@@ -450,12 +461,12 @@ public final class RocksBulkFileLoader {
 
                     // Submit po, osp, entity immediately into the SAME pool (zero barrier wait!).
                     submitTablePipeline(pool, database, tables.getPo(), poBins, sstDir, "po", emptyCellVal,
-                            scratchPool, tempDir, ingestNanos, allDone);
+                            scratchPool, tempDir, ingestNanos, allDone, uncompressedSizes);
                     submitTablePipeline(pool, database, tables.getOsp(), ospBins, sstDir, "osp", emptyCellVal,
-                            scratchPool, tempDir, ingestNanos, allDone);
+                            scratchPool, tempDir, ingestNanos, allDone, uncompressedSizes);
                     if (entityOn) {
                         submitTablePipeline(pool, database, tables.getEntity(), entityBins, sstDir, "entity",
-                                emptyCellVal, scratchPool, tempDir, ingestNanos, allDone);
+                                emptyCellVal, scratchPool, tempDir, ingestNanos, allDone, uncompressedSizes);
                     }
                     if (!allGraphs.isEmpty()) {
                         allDone.add(CompletableFuture.runAsync(() -> {
@@ -493,7 +504,8 @@ public final class RocksBulkFileLoader {
     private static void submitTablePipeline(final ExecutorService pool, final RocksDatabase database,
             final String tableName, final List<Path> bins, final Path sstDir, final String prefix,
             final byte[] emptyCellVal, final ArrayBlockingQueue<SortScratch> scratchPool, final Path tempDir,
-            final AtomicLong ingestNanos, final List<CompletableFuture<Void>> allDone) {
+            final AtomicLong ingestNanos, final List<CompletableFuture<Void>> allDone,
+            final Map<Path, Long> uncompressedSizes) {
         if (bins.isEmpty()) {
             return;
         }
@@ -508,7 +520,7 @@ public final class RocksBulkFileLoader {
             pool.execute(() -> {
                 try {
                     if (sortBucket(database, bin, sst, tempDir, prefix + "-" + idx, false, false,
-                            emptyCellVal, scratchPool)) {
+                            emptyCellVal, scratchPool, uncompressedSizes)) {
                         ssts.add(sst);
                     }
                     if (remaining.decrementAndGet() == 0) {
@@ -524,10 +536,12 @@ public final class RocksBulkFileLoader {
 
     private static boolean sortBucket(final RocksDatabase database, final Path bin, final Path sst,
             final Path tempDir, final String runPrefix, final boolean isCounter, final boolean skipSubjectOnes,
-            final byte[] emptyCellVal, final ArrayBlockingQueue<SortScratch> scratchPool) throws Exception {
-        final long fileSize = Files.size(bin);
+            final byte[] emptyCellVal, final ArrayBlockingQueue<SortScratch> scratchPool,
+            final Map<Path, Long> uncompressedSizes) throws Exception {
+        final long fileSize = uncompressedSize(bin, uncompressedSizes);
         if (fileSize == 0L) {
             Files.deleteIfExists(bin);
+            uncompressedSizes.remove(bin);
             return false;
         }
         final SortScratch sc = scratchPool.take();
@@ -542,7 +556,16 @@ public final class RocksBulkFileLoader {
         } finally {
             scratchPool.put(sc);
             Files.deleteIfExists(bin);
+            uncompressedSizes.remove(bin);
         }
+    }
+
+    private static long uncompressedSize(final Path bin, final Map<Path, Long> uncompressedSizes) throws IOException {
+        final Long known = uncompressedSizes.get(bin);
+        if (known != null) {
+            return known;
+        }
+        return Files.exists(bin) ? Files.size(bin) : 0L;
     }
 
     private static void timedIngest(final RocksDatabase database, final String table, final List<Path> ssts,
@@ -557,14 +580,14 @@ public final class RocksBulkFileLoader {
         }
     }
 
-    private static void sortLargestFirst(final List<Path> bins) {
+    private static void sortLargestFirst(final List<Path> bins, final Map<Path, Long> uncompressedSizes) {
         if (bins.size() <= 1) {
             return;
         }
         final Map<Path, Long> sizes = new HashMap<>(bins.size() * 2);
         for (final Path p : bins) {
             try {
-                sizes.put(p, Files.size(p));
+                sizes.put(p, uncompressedSize(p, uncompressedSizes));
             } catch (final IOException e) {
                 sizes.put(p, 0L);
             }
@@ -605,12 +628,43 @@ public final class RocksBulkFileLoader {
             if (arena.length < size) {
                 arena = new byte[Math.max(size, arena.length + (arena.length >>> 1))];
             }
+            byte[] compBuf = null;
+            final byte[] hdr = new byte[FastLz4.FRAME_HEADER_BYTES];
+            final ByteBuffer hdrBb = ByteBuffer.wrap(hdr);
+            int off = 0;
             try (FileChannel ch = FileChannel.open(bin, StandardOpenOption.READ)) {
-                final ByteBuffer bb = ByteBuffer.wrap(arena, 0, size);
-                while (bb.hasRemaining()) {
-                    if (ch.read(bb) < 0) {
-                        throw new EOFException("Unexpected EOF reading " + bin);
+                while (off < size) {
+                    hdrBb.clear();
+                    while (hdrBb.hasRemaining()) {
+                        if (ch.read(hdrBb) < 0) {
+                            throw new EOFException("Unexpected EOF reading frame header in " + bin);
+                        }
                     }
+                    final int rawLen = (int) INT_BE.get(hdr, 0);
+                    final int compLen = (int) INT_BE.get(hdr, 4);
+                    if (rawLen < 0 || off + rawLen > size) {
+                        throw new IOException("Invalid frame rawLen=" + rawLen + " at offset " + off + " in " + bin);
+                    }
+                    if (compLen == 0) {
+                        final ByteBuffer bb = ByteBuffer.wrap(arena, off, rawLen);
+                        while (bb.hasRemaining()) {
+                            if (ch.read(bb) < 0) {
+                                throw new EOFException("Unexpected EOF reading raw frame in " + bin);
+                            }
+                        }
+                    } else {
+                        if (compBuf == null || compBuf.length < compLen) {
+                            compBuf = new byte[Math.max(compLen, 64 << 10)];
+                        }
+                        final ByteBuffer bb = ByteBuffer.wrap(compBuf, 0, compLen);
+                        while (bb.hasRemaining()) {
+                            if (ch.read(bb) < 0) {
+                                throw new EOFException("Unexpected EOF reading compressed frame in " + bin);
+                            }
+                        }
+                        FastLz4.decompress(compBuf, 0, compLen, arena, off, rawLen);
+                    }
+                    off += rawLen;
                 }
             }
             return arena;
@@ -1368,25 +1422,44 @@ public final class RocksBulkFileLoader {
         return false;
     }
 
-    // ------------------------------------------------------------------ Bucket spill I/O
+    // ------------------------------------------------------------------ Bucket spill I/O (LZ4-framed)
 
     private static final class BucketFiles {
         final Path[] paths;
         final BufferedOutputStream[] streams;
+        final AtomicLong[] uncompressedBytes;
 
         BucketFiles(final Path dir, final String prefix, final int count) throws IOException {
             this.paths = new Path[count];
             this.streams = new BufferedOutputStream[count];
+            this.uncompressedBytes = new AtomicLong[count];
             for (int i = 0; i < count; i++) {
                 paths[i] = dir.resolve(prefix + "-" + i + ".bin");
-                streams[i] = new BufferedOutputStream(Files.newOutputStream(paths[i]), 1 << 17);
+                streams[i] = new BufferedOutputStream(Files.newOutputStream(paths[i]), 1 << 16);
+                uncompressedBytes[i] = new AtomicLong();
             }
         }
 
         void append(final int bucket, final byte[] data, final int len) throws IOException {
+            if (len <= 0) {
+                return;
+            }
+            final byte[] frame = new byte[FastLz4.FRAME_HEADER_BYTES + Math.max(len, FastLz4.maxCompressedLength(len))];
+            final int frameLen = FastLz4.encodeFrame(data, len, frame, new int[FastLz4.HASH_SIZE]);
+            appendFrame(bucket, len, frame, frameLen);
+        }
+
+        void appendFrame(final int bucket, final int rawLen, final byte[] frame, final int frameLen) throws IOException {
+            uncompressedBytes[bucket].addAndGet(rawLen);
             final BufferedOutputStream out = streams[bucket];
             synchronized (out) {
-                out.write(data, 0, len);
+                out.write(frame, 0, frameLen);
+            }
+        }
+
+        void recordSizes(final Map<Path, Long> sizes) {
+            for (int i = 0; i < paths.length; i++) {
+                sizes.put(paths[i], uncompressedBytes[i].get());
             }
         }
 
@@ -1401,6 +1474,8 @@ public final class RocksBulkFileLoader {
         private final BucketFiles files;
         private final byte[][] bufs;
         private final int[] pos;
+        private final int[] lz4Hash = new int[FastLz4.HASH_SIZE];
+        private byte[] frameBuf = new byte[FastLz4.FRAME_HEADER_BYTES + FastLz4.maxCompressedLength(WORKER_BUCKET_BUF_BYTES)];
 
         LocalBuffers(final BucketFiles files) {
             this.files = files;
@@ -1445,8 +1520,13 @@ public final class RocksBulkFileLoader {
         private void flush(final int bucket) {
             final int len = pos[bucket];
             if (len > 0) {
+                final int maxFrame = FastLz4.FRAME_HEADER_BYTES + Math.max(len, FastLz4.maxCompressedLength(len));
+                if (frameBuf.length < maxFrame) {
+                    frameBuf = new byte[maxFrame];
+                }
+                final int frameLen = FastLz4.encodeFrame(bufs[bucket], len, frameBuf, lz4Hash);
                 try {
-                    files.append(bucket, bufs[bucket], len);
+                    files.appendFrame(bucket, len, frameBuf, frameLen);
                 } catch (final IOException e) {
                     throw new RyaDAOException(e);
                 }
@@ -1465,21 +1545,23 @@ public final class RocksBulkFileLoader {
 
     private static void collectSkewSplitTasks(final List<Callable<Void>> tasks, final Path[] rawBuckets,
             final List<Path> outBins, final Path tempDir, final String prefix, final boolean isCounter,
-            final boolean subjectAligned, final long thresholdBytes) throws IOException {
+            final boolean subjectAligned, final long thresholdBytes,
+            final Map<Path, Long> uncompressedSizes) throws IOException {
         for (int i = 0; i < rawBuckets.length; i++) {
             final int idx = i;
             final Path bin = rawBuckets[i];
-            final long size = Files.size(bin);
+            final long size = uncompressedSize(bin, uncompressedSizes);
             if (size == 0L) {
                 Files.deleteIfExists(bin);
+                uncompressedSizes.remove(bin);
             } else if (size <= thresholdBytes) {
                 outBins.add(bin);
             } else {
                 tasks.add(() -> {
                     final int ways = (int) Math.min(32L,
                             Math.max(2L, (size + SKEW_TARGET_SUBBUCKET_BYTES - 1) / SKEW_TARGET_SUBBUCKET_BYTES));
-                    final List<Path> sub = splitSingleBucket(bin, tempDir, prefix + "-" + idx + "-sub",
-                            ways, isCounter, subjectAligned);
+                    final List<Path> sub = splitSingleBucket(bin, size, tempDir, prefix + "-" + idx + "-sub",
+                            ways, isCounter, subjectAligned, uncompressedSizes);
                     outBins.addAll(sub);
                     return null;
                 });
@@ -1487,12 +1569,16 @@ public final class RocksBulkFileLoader {
         }
     }
 
-    /** Fast chunk-buffered reader for bucket skew-splitting (zero per-byte synchronization). */
+    /** Fast LZ4-frame-decompressing reader for bucket skew-splitting and external merge runs. */
     private static final class FastBinReader implements AutoCloseable {
         private final FileChannel ch;
+        private final byte[] hdr = new byte[FastLz4.FRAME_HEADER_BYTES];
+        private final ByteBuffer hdrBb = ByteBuffer.wrap(hdr);
+        private byte[] compBuf = new byte[64 << 10];
         private byte[] buf = new byte[1 << 20];
         private int pos;
         private int limit;
+        private boolean eof;
 
         FastBinReader(final Path path) throws IOException {
             this.ch = FileChannel.open(path, StandardOpenOption.READ);
@@ -1512,13 +1598,53 @@ public final class RocksBulkFileLoader {
             }
             pos = 0;
             limit = rem;
-            while (limit < need) {
-                final int n = ch.read(ByteBuffer.wrap(buf, limit, buf.length - limit));
-                if (n < 0) {
+            while (limit < need && !eof) {
+                if (!readNextFrame()) {
                     return false;
                 }
-                limit += n;
             }
+            return limit >= need;
+        }
+
+        private boolean readNextFrame() throws IOException {
+            hdrBb.clear();
+            final int first = ch.read(hdrBb);
+            if (first < 0) {
+                eof = true;
+                return false;
+            }
+            while (hdrBb.hasRemaining()) {
+                if (ch.read(hdrBb) < 0) {
+                    throw new EOFException("Truncated LZ4 frame header");
+                }
+            }
+            final int rawLen = (int) INT_BE.get(hdr, 0);
+            final int compLen = (int) INT_BE.get(hdr, 4);
+            if (limit + rawLen > buf.length) {
+                final byte[] next = new byte[Math.max(limit + rawLen, buf.length * 2)];
+                System.arraycopy(buf, 0, next, 0, limit);
+                buf = next;
+            }
+            if (compLen == 0) {
+                final ByteBuffer bb = ByteBuffer.wrap(buf, limit, rawLen);
+                while (bb.hasRemaining()) {
+                    if (ch.read(bb) < 0) {
+                        throw new EOFException("Truncated raw frame");
+                    }
+                }
+            } else {
+                if (compBuf.length < compLen) {
+                    compBuf = new byte[Math.max(compLen, compBuf.length * 2)];
+                }
+                final ByteBuffer bb = ByteBuffer.wrap(compBuf, 0, compLen);
+                while (bb.hasRemaining()) {
+                    if (ch.read(bb) < 0) {
+                        throw new EOFException("Truncated compressed frame");
+                    }
+                }
+                FastLz4.decompress(compBuf, 0, compLen, buf, limit, rawLen);
+            }
+            limit += rawLen;
             return true;
         }
 
@@ -1552,9 +1678,9 @@ public final class RocksBulkFileLoader {
         }
     }
 
-    private static List<Path> splitSingleBucket(final Path bin, final Path tempDir, final String subPrefix,
-            final int ways, final boolean isCounter, final boolean subjectAligned) throws IOException {
-        final long size = Files.size(bin);
+    private static List<Path> splitSingleBucket(final Path bin, final long size, final Path tempDir,
+            final String subPrefix, final int ways, final boolean isCounter, final boolean subjectAligned,
+            final Map<Path, Long> uncompressedSizes) throws IOException {
         final int targetSamples = Math.min(4096, ways * 128);
         final long stride = Math.max(1L, size / targetSamples);
         final List<byte[]> sample = new ArrayList<>(targetSamples);
@@ -1592,9 +1718,12 @@ public final class RocksBulkFileLoader {
         final BufferedOutputStream[] outs = new BufferedOutputStream[actualWays];
         final byte[][] outBufs = new byte[actualWays][32 << 10];
         final int[] outPos = new int[actualWays];
+        final long[] subUncompressed = new long[actualWays];
+        final int[] lz4Hash = new int[FastLz4.HASH_SIZE];
+        byte[] frameBuf = new byte[FastLz4.FRAME_HEADER_BYTES + FastLz4.maxCompressedLength(32 << 10)];
         for (int i = 0; i < actualWays; i++) {
             subPaths[i] = tempDir.resolve(subPrefix + "-" + i + ".bin");
-            outs[i] = new BufferedOutputStream(Files.newOutputStream(subPaths[i]), 1 << 17);
+            outs[i] = new BufferedOutputStream(Files.newOutputStream(subPaths[i]), 1 << 16);
         }
         try (FastBinReader r = new FastBinReader(bin)) {
             byte[] keyScratch = new byte[4096];
@@ -1612,7 +1741,14 @@ public final class RocksBulkFileLoader {
                 final int b = splits.bucketOf(keyScratch, klen);
                 final int need = headerBytes + klen;
                 if (outPos[b] + need > outBufs[b].length) {
-                    outs[b].write(outBufs[b], 0, outPos[b]);
+                    final int flushLen = outPos[b];
+                    final int maxFrame = FastLz4.FRAME_HEADER_BYTES + Math.max(flushLen, FastLz4.maxCompressedLength(flushLen));
+                    if (frameBuf.length < maxFrame) {
+                        frameBuf = new byte[maxFrame];
+                    }
+                    final int frameLen = FastLz4.encodeFrame(outBufs[b], flushLen, frameBuf, lz4Hash);
+                    outs[b].write(frameBuf, 0, frameLen);
+                    subUncompressed[b] += flushLen;
                     outPos[b] = 0;
                     if (need > outBufs[b].length) {
                         outBufs[b] = new byte[Math.max(need, outBufs[b].length * 2)];
@@ -1631,18 +1767,27 @@ public final class RocksBulkFileLoader {
         } finally {
             for (int i = 0; i < actualWays; i++) {
                 if (outPos[i] > 0) {
-                    outs[i].write(outBufs[i], 0, outPos[i]);
+                    final int flushLen = outPos[i];
+                    final int maxFrame = FastLz4.FRAME_HEADER_BYTES + Math.max(flushLen, FastLz4.maxCompressedLength(flushLen));
+                    if (frameBuf.length < maxFrame) {
+                        frameBuf = new byte[maxFrame];
+                    }
+                    final int frameLen = FastLz4.encodeFrame(outBufs[i], flushLen, frameBuf, lz4Hash);
+                    outs[i].write(frameBuf, 0, frameLen);
+                    subUncompressed[i] += flushLen;
                 }
                 outs[i].close();
             }
             Files.deleteIfExists(bin);
+            uncompressedSizes.remove(bin);
         }
         final List<Path> nonEmpty = new ArrayList<>(actualWays);
-        for (final Path p : subPaths) {
-            if (Files.size(p) > 0L) {
-                nonEmpty.add(p);
+        for (int i = 0; i < actualWays; i++) {
+            if (subUncompressed[i] > 0L) {
+                uncompressedSizes.put(subPaths[i], subUncompressed[i]);
+                nonEmpty.add(subPaths[i]);
             } else {
-                Files.deleteIfExists(p);
+                Files.deleteIfExists(subPaths[i]);
             }
         }
         return nonEmpty;
@@ -1653,8 +1798,9 @@ public final class RocksBulkFileLoader {
     private static boolean sortSpoAndEmitSubjectCounters(final RocksDatabase database, final Path bin, final Path sst,
             final Path tempDir, final String runPrefix, final byte[] emptyCellVal, final boolean statsOn,
             final boolean skipSubjectOnes, final byte[] visBytes, final BucketFiles evalBuckets,
-            final SplitIndex evalSplits, final SortScratch sc) throws IOException, RocksDBException {
-        final long fileSize = Files.size(bin);
+            final SplitIndex evalSplits, final SortScratch sc,
+            final Map<Path, Long> uncompressedSizes) throws IOException, RocksDBException {
+        final long fileSize = uncompressedSize(bin, uncompressedSizes);
         if (fileSize == 0L) {
             return false;
         }
