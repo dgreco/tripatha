@@ -211,7 +211,7 @@ public final class CompareBench {
     private HttpRequest request(final Endpoint e, final String sparql, final boolean graph) {
         return HttpRequest.newBuilder(e.query()).timeout(Duration.ofSeconds(settings.timeoutSeconds))
                 .header("Content-Type", "application/sparql-query; charset=utf-8")
-                .header("Accept", graph ? "application/n-triples" : "text/tab-separated-values")
+                .header("Accept", graph ? "application/n-triples, */*;q=0.1" : "text/tab-separated-values, */*;q=0.1")
                 .POST(HttpRequest.BodyPublishers.ofString(sparql, StandardCharsets.UTF_8)).build();
     }
 
@@ -228,9 +228,14 @@ public final class CompareBench {
         final Map<String, String> checks = new LinkedHashMap<>();
         final List<String> total = select(e, "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }");
         checks.put("statements", total.isEmpty() ? "none" : total.get(0));
-        for (final String line : select(e, "SELECT ?g (COUNT(*) AS ?n) WHERE { GRAPH ?g { ?s ?p ?o } } GROUP BY ?g")) {
-            final String[] f = line.split("\t", -1);
-            checks.put("graph " + f[0], f.length > 1 ? f[1] : "");
+        // Endpoints pinned to a single default-graph-uri (e.g. Virtuoso) still expose internal
+        // system graphs via GRAPH ?g; skip per-graph checks when the endpoint scopes to one graph.
+        final String rawQuery = e.query().getRawQuery();
+        if (rawQuery == null || !rawQuery.contains("default-graph-uri=")) {
+            for (final String line : select(e, "SELECT ?g (COUNT(*) AS ?n) WHERE { GRAPH ?g { ?s ?p ?o } } GROUP BY ?g")) {
+                final String[] f = line.split("\t", -1);
+                checks.put("graph " + f[0], f.length > 1 ? f[1] : "");
+            }
         }
         return checks;
     }
