@@ -844,12 +844,57 @@ public final class HBaseStore implements Store {
         }
     }
 
-    /** Region boundaries of a table, for batched reads. */
+    /** How many times a failed region lookup is tried in all, and the pause before the second try. */
+    static final int REGION_LOOKUP_TRIES = 5;
+    static final long REGION_LOOKUP_PAUSE_MS = 200;
+
+    /**
+     * Region boundaries of a table, for batched reads. The lookup scans {@code hbase:meta}, and right
+     * after a region server dies that scan can fail at once, with an error the client doesn't retry
+     * (a {@code LeaseException}, which it also logs as a NullPointerException "locs is null"): it is
+     * tried again here, so the request waits for the lookup rather than being refused.
+     */
     List<HRegionLocation> regions(final String table) {
-        try (var locator = connection.getRegionLocator(name(table))) {
-            return locator.getAllRegionLocations();
-        } catch (final IOException e) {
-            throw new RyaDAOException(e);
+        final TableName name = name(table);
+        return retrying(() -> {
+            try (var locator = connection.getRegionLocator(name)) {
+                return locator.getAllRegionLocations();
+            }
+        }, REGION_LOOKUP_TRIES, REGION_LOOKUP_PAUSE_MS);
+    }
+
+    /** A call that may fail with an {@link IOException}. */
+    @FunctionalInterface
+    interface IoCall<T> {
+        T call() throws IOException;
+    }
+
+    /**
+     * The call's result, calling it up to {@code tries} times: after a failure it waits
+     * {@code pauseMs}, twice as long each time. A missing table is not tried again, and an
+     * interrupted thread stops waiting; the last failure is thrown as a {@link RyaDAOException}.
+     */
+    static <T> T retrying(final IoCall<T> call, final int tries, final long pauseMs) {
+        long pause = pauseMs;
+        for (int attempt = 1;; attempt++) {
+            try {
+                return call.call();
+            } catch (final org.apache.hadoop.hbase.TableNotFoundException e) {
+                throw new RyaDAOException(e);
+            } catch (final IOException e) {
+                if (attempt >= tries) {
+                    throw new RyaDAOException(e);
+                }
+                log.warn("Region lookup failed (try {} of {}), trying again in {} ms: {}", attempt, tries, pause,
+                        e.toString().lines().findFirst().orElse(""));
+                try {
+                    Thread.sleep(pause);
+                } catch (final InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new RyaDAOException(e);
+                }
+                pause *= 2;
+            }
         }
     }
 
