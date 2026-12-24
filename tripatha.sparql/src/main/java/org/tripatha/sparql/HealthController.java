@@ -56,8 +56,7 @@ public class HealthController {
     @GetMapping(path = "/ui/config", produces = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<String> uiConfig() {
         final RyaProperties.Sparql sparql = props.sparql();
-        final String body = "{\"examples\":" + sparql.uiExamples()
-                + ",\"allowTrace\":" + sparql.allowTrace()
+        final String body = "{\"allowTrace\":" + sparql.allowTrace()
                 + ",\"readOnly\":" + sparql.readOnly()
                 + "}\n";
         return ResponseEntity.ok()

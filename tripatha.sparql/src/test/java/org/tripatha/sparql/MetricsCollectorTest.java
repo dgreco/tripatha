@@ -33,7 +33,7 @@ class MetricsCollectorTest {
                 null, null, null, null, true, null, true, false, List.of(), false, false, null, true, false,
                 RyaProperties.Tx.defaults(),
                 new RyaProperties.Sparql(List.of(), "", false, Duration.ofSeconds(120), Duration.ofMinutes(30), true,
-                        false, "", Map.of(), List.of(), "", 0, 0, Duration.ZERO, 0, false, List.of(), false, false, null));
+                        false, "", Map.of(), List.of(), "", 0, 0, Duration.ZERO, 0, false, List.of(), false, null));
     }
 
     @Test
