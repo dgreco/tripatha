@@ -19,7 +19,7 @@
     <parent>
         <groupId>org.tripatha</groupId>
         <artifactId>tripatha</artifactId>
-        <version>1.2.17</version>
+        <version>1.2.18-SNAPSHOT</version>
     </parent>
 
     <artifactId>tripatha.spark</artifactId>
