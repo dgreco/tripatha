@@ -17,7 +17,7 @@
 # Compares Tripatha's endpoint on RocksDB with QLever and Oxigraph on a standard benchmark, WatDiv
 # (ARCH.md 20.1). See tripatha.loader/README.md for the installation on macOS and Linux.
 #
-#   tripatha.loader/compare.sh [--check] [--build] [--scale 100] [--per-template 5] [--engines tripatha,qlever,oxigraph,fuseki]
+#   tripatha.loader/compare.sh [--check] [--build] [--scale 100] [--per-template 5] [--engines tripatha,qlever,oxigraph,fuseki,virtuoso]
 #                              [--only a,b] [--warmup 3] [--runs 10] [--timeout 120] [--out DIR]
 #
 # --check only checks that everything it needs is installed, and says how to install what isn't;
@@ -71,12 +71,14 @@ PORT_TRIPATHA=7101
 PORT_QLEVER=7102
 PORT_OXIGRAPH=7103
 PORT_FUSEKI=7104
+PORT_VIRTUOSO=7105
+PORT_VIRTUOSO_SQL=17105
 
 build=false
 check_only=false
 scale=100
 per_template=5
-engines=tripatha,qlever,oxigraph,fuseki
+engines=tripatha,qlever,oxigraph,fuseki,virtuoso
 only=""
 warmup=3
 runs=10
@@ -118,8 +120,8 @@ has() {
 }
 for e in $(printf '%s' "$engines" | tr ',' ' '); do
   case "$e" in
-    tripatha|qlever|oxigraph|fuseki) ;;
-    *) echo "unknown engine $e: tripatha, qlever, oxigraph or fuseki" >&2; exit 2 ;;
+    tripatha|qlever|oxigraph|fuseki|virtuoso) ;;
+    *) echo "unknown engine $e: tripatha, qlever, oxigraph, fuseki or virtuoso" >&2; exit 2 ;;
   esac
 done
 
@@ -204,6 +206,24 @@ fuseki_jar() { # path to fuseki-server.jar, or non-zero if Apache Jena Fuseki is
     bin="$(command -v fuseki-server)"
     dir="$(cd "$(dirname "$bin")" && pwd)"
     if [ -f "$dir/fuseki-server.jar" ]; then printf '%s' "$dir/fuseki-server.jar"; return 0; fi
+  fi
+  return 1
+}
+
+virtuoso_tool() { # NAME: virtuoso-t or isql
+  local name="$1" p
+  if [ -n "${VIRTUOSO_BIN:-}" ] && [ -x "$VIRTUOSO_BIN/$name" ]; then
+    printf '%s' "$VIRTUOSO_BIN/$name"; return 0
+  fi
+  for p in "/opt/homebrew/opt/virtuoso/bin/$name" "/usr/local/opt/virtuoso/bin/$name"; do
+    if [ -x "$p" ]; then printf '%s' "$p"; return 0; fi
+  done
+  if [ "$name" = "isql" ]; then
+    for p in isql-vt isql-v isql; do
+      if command -v "$p" >/dev/null 2>&1; then command -v "$p"; return 0; fi
+    done
+  elif command -v "$name" >/dev/null 2>&1; then
+    command -v "$name"; return 0
   fi
   return 1
 }
@@ -319,16 +339,7 @@ preflight() {
     fi
   fi
   if has qlever; then
-    if has fuseki; then
-    if ! fuseki_jar >/dev/null 2>&1; then
-      if $mac; then
-        missing+=("Apache Jena Fuseki: brew install fuseki (or set FUSEKI_JAR, or omit fuseki from --engines)")
-      else
-        missing+=("Apache Jena Fuseki: download apache-jena-fuseki and set FUSEKI_JAR=.../fuseki-server.jar (or omit fuseki from --engines)")
-      fi
-    fi
-  fi
-  local t
+    local t
     for t in qlever-index qlever-server; do
       if ! qlever_tool "$t" >/dev/null 2>&1; then
         if $mac; then
@@ -347,6 +358,18 @@ preflight() {
         missing+=("Apache Jena Fuseki: download apache-jena-fuseki and set FUSEKI_JAR=.../fuseki-server.jar (or omit fuseki from --engines)")
       fi
     fi
+  fi
+  if has virtuoso; then
+    local vt
+    for vt in virtuoso-t isql; do
+      if ! virtuoso_tool "$vt" >/dev/null 2>&1; then
+        if $mac; then
+          missing+=("Virtuoso's $vt: brew install virtuoso (or set VIRTUOSO_BIN, or omit virtuoso from --engines)")
+        else
+          missing+=("Virtuoso's $vt: install virtuoso-opensource (or set VIRTUOSO_BIN, or omit virtuoso from --engines)")
+        fi
+      fi
+    done
   fi
   local t
   for t in curl gzip awk; do
@@ -380,6 +403,10 @@ if has oxigraph; then
 fi
 if has fuseki; then
   fjar="$(fuseki_jar)"
+fi
+if has virtuoso; then
+  vbin="$(virtuoso_tool virtuoso-t)"
+  visql="$(virtuoso_tool isql)"
 fi
 
 # ---- the programs of this repository ----
@@ -443,14 +470,30 @@ fi
 store="$dir/tripatha"
 prefix=watdiv_
 if has tripatha; then
-  echo "Loading Tripatha's store..." >&2
-  start=$(date +%s)
-  "$java_bin" --sun-misc-unsafe-memory-access=allow --enable-native-access=ALL-UNNAMED "-Xmx${TRIPATHA_HEAP:-6g}" \
-    -Dorg.slf4j.simpleLogger.defaultLogLevel=warn -cp "$bench_cp" org.tripatha.loader.bench.RdfFileLoad \
-    --rocksdb-path "$store" --file "$data" --id "$(cat "$dir/data.sha256")" --table-prefix "$prefix" > "$dir/tripatha-load.log" 2>&1 ||
-    { echo "Tripatha's load failed: see $dir/tripatha-load.log" >&2; exit 1; }
-  if grep -q "Loaded and compacted" "$dir/tripatha-load.log"; then
+  data_id="$(cat "$dir/data.sha256")"
+  if [ "${TRIPATHA_LOAD:-native}" = "jvm" ]; then
+    echo "Loading Tripatha's store (JVM RdfFileLoad)..." >&2
+    start=$(date +%s)
+    "$java_bin" --sun-misc-unsafe-memory-access=allow --enable-native-access=ALL-UNNAMED "-Xmx${TRIPATHA_HEAP:-6g}" \
+      -Dorg.slf4j.simpleLogger.defaultLogLevel=warn -cp "$bench_cp" org.tripatha.loader.bench.RdfFileLoad \
+      --rocksdb-path "$store" --file "$data" --id "$data_id" --table-prefix "$prefix" > "$dir/tripatha-load.log" 2>&1 ||
+      { echo "Tripatha's load failed: see $dir/tripatha-load.log" >&2; exit 1; }
+    if grep -q "Loaded" "$dir/tripatha-load.log"; then
+      echo $(( $(date +%s) - start )) > "$dir/tripatha-load-seconds"
+    fi
+  elif [ ! -f "$dir/tripatha-loaded-id" ] || [ "$(cat "$dir/tripatha-loaded-id")" != "$data_id" ] || [ ! -d "$store" ]; then
+    echo "Loading Tripatha's store (native bulk-load)..." >&2
+    rm -rf "$store"
+    heap="${TRIPATHA_HEAP:-6g}"
+    min_heap="${TRIPATHA_MIN_HEAP-$heap}"
+    load_args=(--file "$data" --rocksdb-path "$store" --table-prefix "$prefix" --entity-index)
+    if [ -n "${TRIPATHA_TEMP_DIR:-}" ]; then load_args+=(--temp-dir "$TRIPATHA_TEMP_DIR"); fi
+    if [ -n "${TRIPATHA_BUCKETS:-}" ]; then load_args+=(--buckets "$TRIPATHA_BUCKETS"); fi
+    start=$(date +%s)
+    "$native" "-Xmx$heap" ${min_heap:+"-Xms$min_heap"} bulk-load "${load_args[@]}" > "$dir/tripatha-load.log" 2>&1 ||
+      { echo "Tripatha's load failed: see $dir/tripatha-load.log" >&2; exit 1; }
     echo $(( $(date +%s) - start )) > "$dir/tripatha-load-seconds"
+    printf '%s\n' "$data_id" > "$dir/tripatha-loaded-id"
   fi
 fi
 
@@ -485,8 +528,9 @@ if has fuseki && [ ! -f "$fdir/ready" ]; then
   echo "Loading Apache Jena Fuseki (TDB2 parallel + stats.opt)..." >&2
   rm -rf "$fdir"
   mkdir -p "$fdir"
+  fheap="${FUSEKI_HEAP:-6g}"
   start=$(date +%s)
-  "$java_bin" -Xms4g -Xmx4g -cp "$fjar" tdb2.tdbloader --loader=parallel --loc="$fdir/store" "$data" > "$fdir/load.log" 2>&1 ||
+  "$java_bin" "-Xms$fheap" "-Xmx$fheap" -cp "$fjar" tdb2.tdbloader --loader=parallel --loc="$fdir/store" "$data" > "$fdir/load.log" 2>&1 ||
     { echo "Fuseki TDB2 load failed: see $fdir/load.log" >&2; exit 1; }
   if [ -d "$fdir/store/Data-0001" ]; then
     "$java_bin" -Xms2g -Xmx2g -cp "$fjar" tdb2.tdbstats --loc="$fdir/store" > "$fdir/store/Data-0001/stats.opt.tmp" 2>> "$fdir/load.log" &&
@@ -494,6 +538,87 @@ if has fuseki && [ ! -f "$fdir/ready" ]; then
   fi
   echo $(( $(date +%s) - start )) > "$fdir/load-seconds"
   touch "$fdir/ready"
+fi
+
+vdir="$dir/virtuoso"
+vgraph="http://tripatha.org/bench/default"
+write_virtuoso_ini() { # DIR DATA_DIR HTTP_PORT SQL_PORT TIMEOUT
+  local vmem="${VIRTUOSO_MEMORY_GB:-6}"
+  local nbuf=$(( vmem * 85000 ))
+  local dbuf=$(( vmem * 64000 ))
+  cat > "$1/virtuoso.ini" <<EOF
+[Database]
+DatabaseFile = $1/virtuoso.db
+ErrorLogFile = $1/virtuoso.log
+LockFile = $1/virtuoso.lck
+TransactionFile = $1/virtuoso.trx
+xa_persistent_file = $1/virtuoso.pxa
+MaxCheckpointRemap = 20000
+Striping = 0
+TempStorage = TempDatabase
+
+[TempDatabase]
+DatabaseFile = $1/virtuoso-temp.db
+TransactionFile = $1/virtuoso-temp.trx
+MaxCheckpointRemap = 20000
+Striping = 0
+
+[Parameters]
+ServerPort = 127.0.0.1:$4
+LiteMode = 0
+DisableUnixSocket = 1
+DisableTcpSocket = 0
+ServerThreads = 32
+CheckpointInterval = 60
+O_DIRECT = 0
+NumberOfBuffers = $nbuf
+MaxDirtyBuffers = $dbuf
+DirsAllowed = ., $1, $2
+
+[HTTPServer]
+ServerPort = 127.0.0.1:$3
+ServerRoot = $1
+ServerThreads = 32
+MaxKeepAlives = 10
+Charset = UTF-8
+
+[URIQA]
+DynamicLocal = 0
+DefaultHost = 127.0.0.1:$3
+
+[SPARQL]
+ResultSetMaxRows = 10000000
+MaxQueryExecutionTime = $5
+DefaultGraph = $vgraph
+EOF
+}
+if has virtuoso && [ ! -f "$vdir/ready" ]; then
+  echo "Loading OpenLink Virtuoso..." >&2
+  rm -rf "$vdir"
+  mkdir -p "$vdir"
+  write_virtuoso_ini "$vdir" "$dir" "$PORT_VIRTUOSO" "$PORT_VIRTUOSO_SQL" "$timeout"
+  start=$(date +%s)
+  "$vbin" +configfile "$vdir/virtuoso.ini" +foreground > "$vdir/load-server.log" 2>&1 &
+  vpid=$!
+  vup=false
+  for i in $(seq 1 120); do
+    if "$visql" "127.0.0.1:$PORT_VIRTUOSO_SQL" dba dba exec="status();" >/dev/null 2>&1; then vup=true; break; fi
+    if ! kill -0 "$vpid" 2>/dev/null; then break; fi
+    sleep 1
+  done
+  if ! $vup; then
+    kill "$vpid" 2>/dev/null || true
+    echo "Virtuoso failed to start for loading: see $vdir/load-server.log" >&2
+    exit 1
+  fi
+  "$visql" "127.0.0.1:$PORT_VIRTUOSO_SQL" dba dba \
+    exec="ld_dir('$dir', '$(basename "$data")', '$vgraph'); rdf_loader_run(); checkpoint;" > "$vdir/load.log" 2>&1 ||
+    { "$visql" "127.0.0.1:$PORT_VIRTUOSO_SQL" dba dba exec="shutdown();" >/dev/null 2>&1 || kill "$vpid" 2>/dev/null || true
+      echo "Virtuoso load failed: see $vdir/load.log" >&2; exit 1; }
+  "$visql" "127.0.0.1:$PORT_VIRTUOSO_SQL" dba dba exec="shutdown();" >/dev/null 2>&1 || kill "$vpid" 2>/dev/null || true
+  wait "$vpid" 2>/dev/null || true
+  echo $(( $(date +%s) - start )) > "$vdir/load-seconds"
+  touch "$vdir/ready"
 fi
 
 # ---- the engines, one at a time ----
@@ -509,7 +634,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-for port in $PORT_TRIPATHA $PORT_QLEVER $PORT_OXIGRAPH $PORT_FUSEKI; do
+for port in $PORT_TRIPATHA $PORT_QLEVER $PORT_OXIGRAPH $PORT_FUSEKI $PORT_VIRTUOSO; do
   if curl -s -o /dev/null "http://127.0.0.1:$port/"; then
     echo "port $port is already in use" >&2
     exit 1
@@ -519,7 +644,7 @@ done
 wait_ready() { # NAME URL
   local i
   for i in $(seq 1 180); do
-    if curl -sf -o /dev/null -X POST -H 'Content-Type: application/sparql-query' -H 'Accept: text/tab-separated-values' \
+    if curl -sf -o /dev/null -X POST -H 'Content-Type: application/sparql-query' -H 'Accept: text/tab-separated-values, */*;q=0.1' \
         --data-binary 'SELECT ?x WHERE { BIND(1 AS ?x) }' "$2"; then
       return 0
     fi
@@ -534,7 +659,11 @@ wait_ready() { # NAME URL
 }
 
 stop() {
-  kill "$pid" 2>/dev/null || true
+  if [ "${1:-}" = "virtuoso" ] && [ -n "${visql:-}" ]; then
+    "$visql" "127.0.0.1:$PORT_VIRTUOSO_SQL" dba dba exec="shutdown();" >/dev/null 2>&1 || kill "$pid" 2>/dev/null || true
+  else
+    kill "$pid" 2>/dev/null || true
+  fi
   wait "$pid" 2>/dev/null || true
   pid=""
 }
@@ -552,7 +681,7 @@ measure() { # NAME URL [CLEAR-URL]: the engine's server is the only one running
   "$java_bin" -cp "$bench_cp" org.tripatha.loader.bench.CompareBench --queries "$dir/queries" --endpoint "$1=$2" \
     ${3:+--clear "$3"} "${suite_args[@]}" --raw "$results/$1.tsv" > "$work/logs/measure-$1.log" 2>&1 ||
     { echo "measuring $1 failed: see $work/logs/measure-$1.log" >&2; exit 1; }
-  stop
+  stop "$1"
 }
 
 info=(--info "WatDiv v0.6 (G. Aluç, O. Hartig, M. T. Özsu and K. Daudjee, Diversified stress testing of RDF data management \
@@ -626,6 +755,18 @@ if has fuseki; then
   reports+=(--result "$results/fuseki.tsv")
   info+=(--info "Apache Jena Fuseki $fver (TDB2 + stats.opt): -Xmx$fheap -Xms$fheap; loaded in \
 $(cat "$fdir/load-seconds") s ($(gigabytes "$fdir/store") on disk).")
+fi
+
+if has virtuoso; then
+  vmem="${VIRTUOSO_MEMORY_GB:-6}"
+  write_virtuoso_ini "$vdir" "$dir" "$PORT_VIRTUOSO" "$PORT_VIRTUOSO_SQL" "$timeout"
+  "$vbin" +configfile "$vdir/virtuoso.ini" +foreground > "$work/logs/virtuoso.log" 2>&1 &
+  pid=$!
+  vver="$("$vbin" "-?" 2>&1 | awk '/Version/ { print $2; exit }' || true)"
+  measure virtuoso "http://127.0.0.1:$PORT_VIRTUOSO/sparql?default-graph-uri=http%3A%2F%2Ftripatha.org%2Fbench%2Fdefault"
+  reports+=(--result "$results/virtuoso.tsv")
+  info+=(--info "OpenLink Virtuoso ${vver:-7}: ${vmem}G buffer pool; loaded in \
+$(cat "$vdir/load-seconds") s ($(gigabytes "$vdir") on disk).")
 fi
 
 cd "$HERE"
