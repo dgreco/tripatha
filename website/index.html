@@ -381,6 +381,44 @@ footer a:hover { color: var(--fg); }
         </div>
       </div>
       <p class="score-note" style="margin-top: 22px; max-width: 78ch">Measured on 2026-12-22 on <span style="font-family: var(--mono)">v1.2.12</span> (Oracle GraalVM 25 PGO native binary), one engine at a time on one machine (12 cores, 26 GB, macOS, NVMe): the median of 10 timed runs (after 3 warm-up runs) to the last byte of a TSV result over HTTP, with a warm cache. All four engines held the same statements, and every query (100/100) returned the exact same rows on all four. With full ACIDity on (<code>tripatha.tx.enabled=true</code>, per-query native RocksDB snapshots), Tripatha runs in <strong>2.5 ms</strong> overall (Complex <strong>46.3 ms</strong>) — still faster than Fuseki, Oxigraph and QLever. <a href="https://github.com/dgreco/tripatha#benchmarks">The full report, and how to run it yourself</a>.</p>
+
+      <div class="section-head" style="margin-top: 48px">
+        <p class="eyebrow">WatDiv · scale factor 1000 · 109,065,147 statements (10× scale)</p>
+        <h3 style="font-size: var(--step-2); font-weight: 600; letter-spacing: -0.02em; margin-top: 4px">Still ahead of QLever at 109M triples on one laptop.</h3>
+        <p>At 10× scale on the same 26 GB machine, Tripatha's standalone native executable loads 109.8M triples directly into RocksDB SSTs via <code>tripatha bulk-load</code> in <strong>252.5 s</strong> (<code>435k triples/s</code>, <code>13.36 GB</code> peak scratch, <code>4.03 GB</code> final store) and serves with a 4 GB off-heap RocksDB block cache.</p>
+      </div>
+
+      <div class="race" id="race-100m">
+        <article class="race-card">
+          <div><h3>All 60 queries (109M)</h3><p class="sub">20 WatDiv templates × 3, geo-mean p50</p></div>
+          <div class="bars">
+            <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 82.3%"></div></div><span class="val">10.2 ms</span></div>
+            <div class="bar"><span class="who">QLever</span><div class="track"><div class="fill q" style="--w: 100%"></div></div><span class="val">12.4 ms</span></div>
+          </div>
+          <p class="verdict">Fastest overall: <em>1.21×</em> faster than QLever v0.7.0 (60/60 exact row parity)</p>
+        </article>
+        <article class="race-card">
+          <div><h3>Star &amp; Snowflake (36 queries)</h3><p class="sub">Star (21 queries) shown · Snowflake 8.6 vs 16.9 ms</p></div>
+          <div class="bars">
+            <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 58.7%"></div></div><span class="val">4.4 ms</span></div>
+            <div class="bar"><span class="who">QLever</span><div class="track"><div class="fill q" style="--w: 100%"></div></div><span class="val">7.5 ms</span></div>
+          </div>
+          <p class="verdict"><em>1.70×</em> faster on Star, <em>1.97×</em> on Snowflake · Linear tied at <em>3.7 ms</em></p>
+        </article>
+        <article class="race-card">
+          <div><h3>C3 · 4.17M output rows</h3><p class="sub">largest scan on 109M triples (p50)</p></div>
+          <div class="bars">
+            <div class="bar"><span class="who">QLever</span><div class="track"><div class="fill q" style="--w: 97.6%"></div></div><span class="val">2,201 ms</span></div>
+            <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 100%"></div></div><span class="val">2,254 ms</span></div>
+          </div>
+          <p class="verdict">Matches QLever on 4.17M-row scans · <em>4.03 GB</em> on disk (37 B/triple)</p>
+        </article>
+      </div>
+      <div class="legend" aria-hidden="true">
+        <span><i style="background: var(--ember)"></i>Tripatha (native, -Xmx6g, 4 GB RocksDB block cache, entity index · 4.03 GB)</span>
+        <span><i style="background: var(--lilac)"></i>QLever 0.7.0 (-m 10G · 3.03 GB)</span>
+      </div>
+      <p class="score-note" style="margin-top: 14px; max-width: 78ch">Measured on 2026-12-24 on the same 12-core, 26 GB macOS NVMe machine (median of 5 timed runs after 1 warm-up; QLever result cache cleared before each run; both engines held 109,065,147 unique statements and matched 60/60 queries). Complex geo-mean (9 queries): Tripatha 525.1 ms vs QLever 173.3 ms (C2: ~600 ms vs 54 ms; C3 4.17M rows: 2.25 s vs 2.20 s). Native binary tested without PGO.</p>
     </div>
   </section>
 
