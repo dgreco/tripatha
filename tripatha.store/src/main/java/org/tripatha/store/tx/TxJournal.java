@@ -34,6 +34,7 @@ import org.tripatha.api.persist.RyaDAOException;
 import org.tripatha.store.spi.Auths;
 import org.tripatha.store.spi.Cell;
 import org.tripatha.store.spi.CellScanner;
+import org.tripatha.store.spi.CellWriter;
 import org.tripatha.store.spi.Durability;
 import org.tripatha.store.spi.KeyRange;
 import org.tripatha.store.spi.RowMutation;
@@ -54,6 +55,18 @@ import org.tripatha.store.spi.WriterOptions;
  * record still exists under lock, replays pending records oldest-first while advancing optimistic
  * version counters, and deletes each entry before releasing locks so a later commit can never be
  * clobbered by a delayed replay.
+ *
+ * <p>A large entry is stored in two parts. Every consistent read and every commit reads the entries
+ * of all running commits to learn which scopes they touch, and would read megabytes for a commit
+ * that writes thousands of statements. So an entry above {@link #inlineBytes} keeps only its
+ * <em>head</em> there (id, labels, scopes and versions: {@link TxSerializer#serializeHead}), and
+ * its <em>body</em>, the whole entry, goes to a row of its own, {@code txb:<txId>}, written first.
+ * A head therefore always has its body, and the head alone still marks the commit as started, as
+ * the entry does. The body is deleted after the head is cleared. One left behind by a crash
+ * between the two writes belongs to no entry, and {@link #recover} deletes it once it is
+ * {@link #ORPHAN_BODY_AGE_MS} old, far longer than a commit may take between writing its body and
+ * its head. Versions before 1.2.17 don't know heads: they leave them alone and treat every lock
+ * holder as busy while one is there.
  */
 public final class TxJournal {
     private static final Logger log = LoggerFactory.getLogger(TxJournal.class);
@@ -73,6 +86,19 @@ public final class TxJournal {
             JOURNAL_SLOT_ROWS[i] = String.format("tx:s:%02d", i).getBytes(StandardCharsets.UTF_8);
         }
     }
+    /** Starts the row of a large entry's body; not under {@link #TX_PREFIX}, so that journal scans skip it. */
+    static final byte[] BODY_PREFIX = "txb:".getBytes(StandardCharsets.UTF_8);
+    /** When a body was written, in a column of its own: finding old ones doesn't read them. */
+    static final byte[] CQ_CREATED = "created".getBytes(StandardCharsets.UTF_8);
+    /** The age at which a body without an entry is deleted. */
+    public static final long ORPHAN_BODY_AGE_MS = 3_600_000L;
+    /** How often one process looks for such bodies. */
+    private static final long ORPHAN_BODY_CHECK_MS = 600_000L;
+    /**
+     * The largest serialized entry stored in one piece (16 KiB, about a hundred statements).
+     * {@code -Dtripatha.test.txJournalInline=0} splits every entry, to run the tests that way.
+     */
+    static final int DEFAULT_INLINE_BYTES = Integer.getInteger("tripatha.test.txJournalInline", 16 * 1024);
     private static final byte[] EMPTY = new byte[0];
     static final byte[] CF = "j".getBytes(StandardCharsets.UTF_8);
     static final byte[] CQ_ENTRY = "entry".getBytes(StandardCharsets.UTF_8);
@@ -90,6 +116,7 @@ public final class TxJournal {
     private static final ScanSpec FAILED_ENTRY_SCAN = ScanSpec.builder(Auths.NONE).column(FAILED_CF, FAILED_CQ_ENTRY).build();
     private static final ScanSpec LEASE_COL_SCAN = ScanSpec.builder(Auths.NONE).column(CF, CQ_LEASE).build();
     private static final ScanSpec MIN_TS_COL_SCAN = ScanSpec.builder(Auths.NONE).column(CF, CQ_MIN_TS).build();
+    private static final ScanSpec CREATED_COL_SCAN = ScanSpec.builder(Auths.NONE).column(CF, CQ_CREATED).build();
     private static final WriterOptions JOURNAL_WRITER = new WriterOptions(
             WriterOptions.DEFAULT.maxMemoryBytes(), WriterOptions.DEFAULT.maxLatencyMs(),
             WriterOptions.DEFAULT.timeoutMs(), 1, Durability.SYNC);
@@ -101,6 +128,8 @@ public final class TxJournal {
     private final String txLogTable;
     private final TxLockManager locks;
     private final ConcurrentHashMap<String, SlotClaim> activeClaims = new ConcurrentHashMap<>();
+    private volatile int inlineBytes = DEFAULT_INLINE_BYTES;
+    private volatile long lastOrphanBodyCheckMs;
 
     public TxJournal(final Store store, final String txLogTable) {
         this(store, txLogTable, new TxLockManager(store, txLogTable));
@@ -112,8 +141,25 @@ public final class TxJournal {
         this.locks = locks;
     }
 
-    /** A surviving committed journal entry awaiting crash replay. */
-    public record PendingEntry(String txId, long createdAtMs, long leaseExpiresAtMs, TxBatch batch) {
+    /**
+     * A surviving committed journal entry awaiting crash replay.
+     *
+     * @param batch the entry; of a large one read without its body, only the id, labels, scopes
+     *        and versions ({@code headOnly}): {@link #getPending} gives the operations too
+     * @param headOnly whether {@code batch} lacks the operations: such a batch must not be applied
+     * @param operations how many operations the entry has
+     */
+    public record PendingEntry(String txId, long createdAtMs, long leaseExpiresAtMs, TxBatch batch,
+            boolean headOnly, int operations) {
+        public PendingEntry(final String txId, final long createdAtMs, final long leaseExpiresAtMs,
+                final TxBatch batch) {
+            this(txId, createdAtMs, leaseExpiresAtMs, batch, false, batch.entries().size());
+        }
+    }
+
+    /** Sets the largest entry stored in one piece; for tests. */
+    public void setInlineBytesForTest(final int bytes) {
+        this.inlineBytes = bytes;
     }
 
     /**
@@ -127,7 +173,15 @@ public final class TxJournal {
 
     /** Persists a {@code COMMITTED} entry with explicit timestamps (also used by crash-recovery tests). */
     public void writeCommittedAt(final TxBatch batch, final long createdAtMs, final long leaseExpiresAtMs) {
-        final byte[] serialized = TxSerializer.serialize(batch);
+        final byte[] whole = TxSerializer.serialize(batch);
+        // Only with its scopes written out: a head has no operations to infer them from.
+        final boolean split = whole.length > inlineBytes && !batch.lockScopes().isEmpty()
+                && !batch.bumpScopes().isEmpty();
+        if (split) {
+            // First, and durably: from the moment its head is there, the entry must be replayable.
+            writeBody(batch.txId(), whole);
+        }
+        final byte[] serialized = split ? TxSerializer.serializeHead(batch) : whole;
         final byte[] payload = ByteBuffer.allocate(HEADER_BYTES + serialized.length)
                 .put(STATUS_COMMITTED)
                 .putLong(createdAtMs)
@@ -151,6 +205,107 @@ public final class TxJournal {
             throw new RyaDAOException("Duplicate transaction journal entry for " + batch.txId());
         }
         activeClaims.put(batch.txId(), new SlotClaim(row, payload, false));
+    }
+
+    private static byte[] bodyRow(final String txId) {
+        return ("txb:" + txId).getBytes(StandardCharsets.UTF_8);
+    }
+
+    private void writeBody(final String txId, final byte[] whole) {
+        // The time of this write, not the entry's: it says how long the body may be without a head.
+        final long nowMs = System.currentTimeMillis();
+        try (CellWriter writer = store.newWriter(JOURNAL_WRITER)) {
+            writer.table(txLogTable).write(new RowMutation(bodyRow(txId))
+                    .put(CF, CQ_CREATED, EMPTY, ByteBuffer.allocate(Long.BYTES).putLong(nowMs).array())
+                    .put(CF, CQ_ENTRY, EMPTY, whole));
+            writer.flush();
+        }
+    }
+
+    /** The whole entry of a head, or {@code null} if its body is not there. */
+    private TxBatch readBody(final String txId) {
+        try (CellScanner cells = store.scan(txLogTable, KeyRange.row(bodyRow(txId)), ENTRY_COL_SCAN)) {
+            if (!cells.hasNext()) {
+                return null;
+            }
+            final TxBatch batch = TxSerializer.deserialize(cells.next().value());
+            if (!txId.equals(batch.txId())) {
+                throw new RyaDAOException("The body of journal entry " + txId + " belongs to " + batch.txId());
+            }
+            return batch;
+        }
+    }
+
+    /** Deletes a body, after its head was cleared. Left behind if this fails: {@link #recover} removes it. */
+    private void deleteBody(final String txId) {
+        try (CellWriter writer = store.newWriter(JOURNAL_WRITER)) {
+            writer.table(txLogTable).write(new RowMutation(bodyRow(txId))
+                    .delete(CF, CQ_ENTRY, EMPTY).delete(CF, CQ_CREATED, EMPTY));
+            writer.flush();
+        } catch (final RuntimeException e) {
+            log.warn("Could not delete the body of completed journal entry {}; it is removed later: {}", txId,
+                    e.toString());
+        }
+    }
+
+    /** The transactions whose bodies are stored: those of the large entries, and any a crash left. */
+    public List<String> bodyIds() {
+        final List<String> ids = new ArrayList<>();
+        try (CellScanner cells = store.scan(txLogTable, KeyRange.prefix(BODY_PREFIX), CREATED_COL_SCAN)) {
+            while (cells.hasNext()) {
+                final byte[] row = cells.next().row();
+                ids.add(new String(row, BODY_PREFIX.length, row.length - BODY_PREFIX.length, StandardCharsets.UTF_8));
+            }
+        }
+        return ids;
+    }
+
+    /** Whether a journal cell holds the head of a large entry. */
+    private static boolean holdsHead(final byte[] cell) {
+        return cell != null && cell.length > HEADER_BYTES && cell[HEADER_BYTES] == TxSerializer.HEAD_VERSION;
+    }
+
+    /**
+     * Deletes the bodies that no entry refers to and that are {@link #ORPHAN_BODY_AGE_MS} old: a
+     * crash left them, before their head was written or after it was cleared. Looked for every
+     * {@link #ORPHAN_BODY_CHECK_MS} at most; {@code force} looks now.
+     *
+     * @return how many were deleted
+     */
+    public int deleteOrphanBodies(final long nowMs, final boolean force) {
+        if (!force && nowMs - lastOrphanBodyCheckMs < ORPHAN_BODY_CHECK_MS) {
+            return 0;
+        }
+        lastOrphanBodyCheckMs = nowMs;
+        final List<String> old = new ArrayList<>();
+        try (CellScanner cells = store.scan(txLogTable, KeyRange.prefix(BODY_PREFIX), CREATED_COL_SCAN)) {
+            while (cells.hasNext()) {
+                final Cell cell = cells.next();
+                final byte[] created = cell.value();
+                if (created != null && created.length == Long.BYTES
+                        && ByteBuffer.wrap(created).getLong() <= nowMs - ORPHAN_BODY_AGE_MS) {
+                    old.add(new String(cell.row(), BODY_PREFIX.length, cell.row().length - BODY_PREFIX.length,
+                            StandardCharsets.UTF_8));
+                }
+            }
+        }
+        if (old.isEmpty()) {
+            return 0;
+        }
+        // Read after the bodies: a head written since then has a body younger than these.
+        final Set<String> live = new java.util.HashSet<>();
+        for (final PendingEntry e : scanPending(KeyRange.prefix(TX_PREFIX), false, 0L)) {
+            live.add(e.txId());
+        }
+        int deleted = 0;
+        for (final String txId : old) {
+            if (!live.contains(txId)) {
+                log.warn("Deleting the body of journal entry {}, which no entry refers to", txId);
+                deleteBody(txId);
+                deleted++;
+            }
+        }
+        return deleted;
     }
 
     /**
@@ -315,15 +470,7 @@ public final class TxJournal {
      */
     public void markComplete(final String txId) {
         final SlotClaim local = activeClaims.remove(txId);
-        if (local != null) {
-            if (local.fixedSlot()) {
-                store.compareAndSet(txLogTable, local.row(), CF, CQ_ENTRY, local.payload(), EMPTY);
-            } else {
-                store.deleteVisible(txLogTable, List.of(KeyRange.row(local.row())), JOURNAL_FAMILY_SCAN, JOURNAL_WRITER);
-            }
-            return;
-        }
-        final SlotClaim found = scanSlotClaim(txId);
+        final SlotClaim found = local != null ? local : scanSlotClaim(txId);
         if (found == null) {
             return;
         }
@@ -332,10 +479,37 @@ public final class TxJournal {
         } else {
             store.deleteVisible(txLogTable, List.of(KeyRange.row(found.row())), JOURNAL_FAMILY_SCAN, JOURNAL_WRITER);
         }
+        if (holdsHead(found.payload())) {
+            // After the head: a head must never be without its body.
+            deleteBody(txId);
+        }
     }
 
-    /** Reads one specific pending {@code COMMITTED} entry by transaction id, or {@code null} if absent. */
+    /**
+     * Reads one specific pending {@code COMMITTED} entry by transaction id, with its operations, or
+     * {@code null} if absent.
+     *
+     * @throws RyaDAOException if the entry is there and its body is not: it cannot be replayed
+     */
     public PendingEntry getPending(final String txId) {
+        final PendingEntry found = peekPending(txId);
+        if (found == null || !found.headOnly()) {
+            return found;
+        }
+        final TxBatch whole = readBody(txId);
+        if (whole != null) {
+            return new PendingEntry(txId, found.createdAtMs(), found.leaseExpiresAtMs(), whole);
+        }
+        // Its commit may have completed meanwhile: the head is cleared before the body is deleted.
+        if (peekPending(txId) == null) {
+            return null;
+        }
+        throw new RyaDAOException("Journal entry " + txId + " has lost its body (row txb:" + txId + " of "
+                + txLogTable + "): it cannot be replayed, and its scopes stay locked until it is removed");
+    }
+
+    /** As {@link #getPending}, without the operations of a large entry ({@link PendingEntry#headOnly}). */
+    PendingEntry peekPending(final String txId) {
         if (txId == null || txId.isEmpty()) {
             return null;
         }
@@ -363,10 +537,13 @@ public final class TxJournal {
 
     /** Returns {@code true} if {@code tx:<txId>} still exists as {@code COMMITTED} in {@code <prefix>txlog}. */
     public boolean hasPending(final String txId) {
-        return getPending(txId) != null;
+        return peekPending(txId) != null;
     }
 
-    /** Lists pending {@code COMMITTED} entries in {@code <prefix>txlog}, ordered oldest-first. */
+    /**
+     * Lists pending {@code COMMITTED} entries in {@code <prefix>txlog}, ordered oldest-first; large
+     * ones without their operations ({@link PendingEntry#headOnly}).
+     */
     public List<PendingEntry> listPending(final boolean onlyExpired, final long nowMs) {
         final List<PendingEntry> out = scanPending(KeyRange.prefix(TX_PREFIX), onlyExpired, nowMs);
         out.sort(Comparator.comparingLong(PendingEntry::createdAtMs).thenComparing(PendingEntry::txId));
@@ -387,7 +564,13 @@ public final class TxJournal {
      */
     public int recover(final java.util.function.Consumer<TxBatch> applier, final boolean onlyExpired,
             final long leaseMs) {
-        final List<PendingEntry> pending = listPending(onlyExpired, System.currentTimeMillis());
+        final long nowMs = System.currentTimeMillis();
+        try {
+            deleteOrphanBodies(nowMs, false);
+        } catch (final RuntimeException e) {
+            log.warn("Could not look for journal bodies without an entry: {}", e.toString());
+        }
+        final List<PendingEntry> pending = listPending(onlyExpired, nowMs);
         int recovered = 0;
         for (final PendingEntry entry : pending) {
             if (recoverEntry(entry, applier, onlyExpired, leaseMs)) {
@@ -458,6 +641,9 @@ public final class TxJournal {
             }
             if (onlyExpired && fresh.leaseExpiresAtMs() >= System.currentTimeMillis()) {
                 return false;
+            }
+            if (fresh.headOnly()) {
+                throw new IllegalStateException("Journal entry " + fresh.txId() + " was read without its operations");
             }
 
             final Map<String, Long> pre = fresh.batch().preCommitVersions();
@@ -591,9 +777,19 @@ public final class TxJournal {
         final String reason = error.getMessage() == null ? error.getClass().getName() : error.getMessage();
         log.error("Quarantining unrecoverable expired transaction {} to failed:{}: {}", txId, txId, reason, error);
         final SlotClaim found = findSlotClaim(txId);
-        final byte[] rawEntry = found == null ? null : found.payload();
+        byte[] rawEntry = found == null ? null : found.payload();
         if (rawEntry == null) {
             return;
+        }
+        if (holdsHead(rawEntry)) {
+            // Preserve the operations, in the form of an entry stored in one piece.
+            try (CellScanner cells = store.scan(txLogTable, KeyRange.row(bodyRow(txId)), ENTRY_COL_SCAN)) {
+                if (cells.hasNext()) {
+                    final byte[] whole = cells.next().value();
+                    rawEntry = ByteBuffer.allocate(HEADER_BYTES + whole.length)
+                            .put(rawEntry, 0, HEADER_BYTES).put(whole).array();
+                }
+            }
         }
         final byte[] failedRow = ("failed:" + txId).getBytes(StandardCharsets.UTF_8);
         final boolean savedEntry = store.compareAndSet(txLogTable, failedRow, FAILED_CF, FAILED_CQ_ENTRY,
@@ -639,7 +835,8 @@ public final class TxJournal {
                     continue;
                 }
                 try {
-                    final TxBatch batch = TxSerializer.deserialize(payload);
+                    final TxBatch batch = TxSerializer.isHead(payload)
+                            ? TxSerializer.deserializeHead(payload).batch() : TxSerializer.deserialize(payload);
                     if (txId.equals(batch.txId())) {
                         return new SlotClaim(cell.row(), val, true);
                     }
@@ -720,13 +917,16 @@ public final class TxJournal {
             return;
         }
         try {
-            final TxBatch batch = TxSerializer.deserialize(payload);
+            final TxSerializer.Head head = TxSerializer.isHead(payload) ? TxSerializer.deserializeHead(payload) : null;
+            final TxBatch batch = head != null ? head.batch() : TxSerializer.deserialize(payload);
             final long renewedExpiry = decodeLeaseForTx(leaseVal, batch.txId());
             final long effectiveExpiry = Math.max(headerExpiry, renewedExpiry);
             if (onlyExpired && effectiveExpiry >= nowMs) {
                 return;
             }
-            out.add(new PendingEntry(batch.txId(), createdAt, effectiveExpiry, batch));
+            out.add(head != null
+                    ? new PendingEntry(batch.txId(), createdAt, effectiveExpiry, batch, true, head.operations())
+                    : new PendingEntry(batch.txId(), createdAt, effectiveExpiry, batch));
         } catch (final RuntimeException corrupt) {
             final String txId = row.length > TX_PREFIX.length
                     ? new String(row, TX_PREFIX.length, row.length - TX_PREFIX.length, StandardCharsets.UTF_8)
