@@ -131,7 +131,11 @@ public record RyaProperties(
                 Assert.isTrue("coprocessor".equalsIgnoreCase(mode) || "increment".equalsIgnoreCase(mode),
                         "tripatha.hbase.counters must be coprocessor or increment");
             }
-            case "rocksdb" -> Assert.hasText(rocksdb.path(), "tripatha.rocksdb.path must be set");
+            case "rocksdb" -> {
+                Assert.hasText(rocksdb.path(), "tripatha.rocksdb.path must be set");
+                Assert.isTrue(rocksdb.blockCacheMb() == null || rocksdb.blockCacheMb() > 0,
+                        "tripatha.rocksdb.block-cache-mb must be positive");
+            }
             default -> throw new IllegalArgumentException("tripatha.backend must be accumulo, hbase or rocksdb");
         }
         Assert.isTrue(inferenceRefresh.isPositive() && inferenceRefresh.getNano() % 1_000_000 == 0
@@ -165,8 +169,9 @@ public record RyaProperties(
      * A RocksDB store: a local directory, opened by this process alone.
      *
      * @param path the directory of the database, created if it doesn't exist
+     * @param blockCacheMb optional shared off-heap LRU block cache size in MiB (unset uses 32–256 MiB auto-sizing)
      */
-    public record RocksDB(String path) {
+    public record RocksDB(String path, Integer blockCacheMb) {
     }
 
     /**

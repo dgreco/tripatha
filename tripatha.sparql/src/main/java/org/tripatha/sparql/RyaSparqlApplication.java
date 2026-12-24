@@ -19,15 +19,20 @@ package org.tripatha.sparql;
  * under the License.
  */
 
+import java.util.Arrays;
+
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.boot.context.properties.ConfigurationPropertiesScan;
 
-/** Starts the Tripatha SPARQL endpoint. */
+/** Starts the Tripatha SPARQL endpoint, or dispatches offline CLI subcommands ({@code bulk-load}). */
 @SpringBootApplication
 @ConfigurationPropertiesScan
 public class RyaSparqlApplication {
     public static void main(final String[] args) {
+        if (args.length > 0 && "bulk-load".equals(args[0])) {
+            System.exit(BulkLoadCli.run(Arrays.copyOfRange(args, 1, args.length), System.out, System.err));
+        }
         SpringApplication.run(RyaSparqlApplication.class, args);
     }
 }
