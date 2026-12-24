@@ -112,6 +112,7 @@ public final class RocksBulkFileLoader {
     private static final int SAMPLE_MAX_STATEMENTS = 20_000;
     private static final int STREAM_CHUNK_BYTES = 4 << 20;
     private static final int DEFAULT_BUCKETS = 64;
+    private static final int MAX_AUTO_BUCKETS = 512;
     private static final int WORKER_BUCKET_BUF_BYTES = 32 << 10;
     private static final int COUNTER_FLUSH_THRESHOLD = 400_000;
     private static final long SKEW_SPLIT_THRESHOLD_BYTES = 128L << 20;
@@ -152,10 +153,50 @@ public final class RocksBulkFileLoader {
     }
 
     /**
+     * Scales range-partition buckets from input file size so 10M-triple loads keep 64 buckets
+     * while 100M–500M+ loads spread across 256–512 buckets and avoid unnecessary skew-splits.
+     */
+    static int chooseBuckets(final Path file) throws IOException {
+        final long fileBytes = Files.size(file);
+        final boolean gzipped = file.getFileName() != null && file.getFileName().toString().endsWith(".gz");
+        return chooseBucketsForBytes(fileBytes, gzipped);
+    }
+
+    static int chooseBucketsForBytes(final long fileBytes, final boolean gzipped) {
+        final long estimatedBytes = gzipped && fileBytes <= Long.MAX_VALUE / 4L ? fileBytes * 4L : fileBytes;
+        if (estimatedBytes <= 2L << 30) {
+            return DEFAULT_BUCKETS;
+        }
+        if (estimatedBytes <= 8L << 30) {
+            return 128;
+        }
+        if (estimatedBytes <= 24L << 30) {
+            return 256;
+        }
+        return MAX_AUTO_BUCKETS;
+    }
+
+    /**
      * Bulk-loads an N-Triples or N-Quads file (plain or {@code .gz}) into {@code store}.
      */
     public static LoadStats load(final RocksStore store, final StoreRdfConfiguration conf, final Path file,
             final RyaIRI defaultGraph, final boolean forceGraph, final String visibility, final int threads,
+            final Function<String, RyaStatement> fallback) throws Exception {
+        return load(store, conf, file, defaultGraph, forceGraph, visibility, threads, null, 0, fallback);
+    }
+
+    /**
+     * Bulk-loads an N-Triples or N-Quads file (plain or {@code .gz}) into {@code store} with
+     * optional scratch directory and range-partition bucket count.
+     *
+     * @param tempDirParent optional directory under which temporary bucket/SST scratch files are
+     *        created ({@code null} creates them inside {@code store.directory()})
+     * @param requestedBuckets number of range-partition buckets per table ({@code <= 0} auto-scales
+     *        from {@code 64} up to {@value #MAX_AUTO_BUCKETS} based on estimated uncompressed size)
+     */
+    public static LoadStats load(final RocksStore store, final StoreRdfConfiguration conf, final Path file,
+            final RyaIRI defaultGraph, final boolean forceGraph, final String visibility, final int threads,
+            final Path tempDirParent, final int requestedBuckets,
             final Function<String, RyaStatement> fallback) throws Exception {
         if (conf.isTextIndex() || conf.isGeoIndex()) {
             throw new UnsupportedOperationException(
@@ -171,7 +212,7 @@ public final class RocksBulkFileLoader {
         final byte[] defaultGraphBytes = defaultGraph == null
                 ? EMPTY : defaultGraph.getData().getBytes(StandardCharsets.UTF_8);
         final int workers = threads > 0 ? threads : Math.max(2, Math.min(12, Runtime.getRuntime().availableProcessors()));
-        final int buckets = DEFAULT_BUCKETS;
+        final int buckets = requestedBuckets > 0 ? requestedBuckets : chooseBuckets(file);
         final long commitTs = System.currentTimeMillis();
 
         // Ensure all tables + metadata + READY index definitions exist before ingesting SSTs.
@@ -190,7 +231,9 @@ public final class RocksBulkFileLoader {
         final byte[][] shardRows = entityOn ? entityIndex.shardRows().toArray(new byte[0][]) : null;
         final boolean skipSubjectOnes = storeWasEmpty && statsOn;
 
-        final Path tempDir = Files.createTempDirectory(store.directory(), ".bulk-load-");
+        final Path tempRoot = tempDirParent != null ? tempDirParent : store.directory();
+        Files.createDirectories(tempRoot);
+        final Path tempDir = Files.createTempDirectory(tempRoot, ".bulk-load-");
         try {
             // ---- Step 1: Read first 2 MB chunk & sample split keys ----
             final long totalStatements;

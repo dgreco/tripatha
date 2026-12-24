@@ -33,6 +33,7 @@ import org.tripatha.api.domain.RyaIRI;
 import org.tripatha.api.domain.RyaStatement;
 import org.tripatha.api.persist.RyaDAOException;
 import org.tripatha.store.StoreRdfConfiguration;
+import org.tripatha.store.bulk.FastBulkFileLoader;
 import org.tripatha.store.bulk.FastStreamIngester;
 import org.tripatha.store.spi.BulkImport;
 import org.tripatha.store.spi.Capabilities;
@@ -66,7 +67,7 @@ import org.tripatha.store.trace.TracedScans;
  *       JVM share the open database.</li>
  * </ul>
  */
-public final class RocksStore implements Store, FastStreamIngester {
+public final class RocksStore implements Store, FastStreamIngester, FastBulkFileLoader {
     /** The backend's id. */
     public static final String ID = "rocksdb";
 
@@ -85,7 +86,15 @@ public final class RocksStore implements Store, FastStreamIngester {
 
     /** Opens the store of a directory, creating it if needed. */
     public static RocksStore open(final Path directory) {
-        return new RocksStore(RocksDatabase.acquire(directory));
+        return open(directory, 0L);
+    }
+
+    /**
+     * Opens the store of a directory with an explicit off-heap LRU block cache size in bytes
+     * ({@code <= 0} uses the default 32–256 MiB auto-sized cache).
+     */
+    public static RocksStore open(final Path directory, final long blockCacheBytes) {
+        return new RocksStore(RocksDatabase.acquire(directory, blockCacheBytes));
     }
 
     /** The directory the store is in. */
@@ -102,6 +111,16 @@ public final class RocksStore implements Store, FastStreamIngester {
             final boolean forceGraph, final byte[] visibility, final Function<String, RyaStatement> fallback)
             throws IOException {
         return RocksLiveIngest.ingestLines(database, conf, input, defaultGraph, forceGraph, visibility, fallback);
+    }
+
+    @Override
+    public FastBulkFileLoader.Result bulkLoadFile(final StoreRdfConfiguration conf, final Path file,
+            final RyaIRI defaultGraph, final boolean forceGraph, final String visibility, final int threads,
+            final Path tempDir, final int buckets, final Function<String, RyaStatement> fallback) throws Exception {
+        final RocksBulkFileLoader.LoadStats stats = RocksBulkFileLoader.load(
+                this, conf, file, defaultGraph, forceGraph, visibility, threads, tempDir, buckets, fallback);
+        return new FastBulkFileLoader.Result(stats.statements(), stats.parseAndPartitionSeconds(),
+                stats.sortAndSstSeconds(), stats.ingestSeconds(), stats.totalSeconds());
     }
 
     /** Writes a table's memory to disk and fully compacts it. */

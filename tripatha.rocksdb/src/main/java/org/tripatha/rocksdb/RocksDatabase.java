@@ -72,6 +72,7 @@ final class RocksDatabase {
     private final ColumnFamilyOptions familyOptions;
     private final CompressionOptions bottommostCompressionOptions;
     private final Cache blockCache;
+    private final long blockCacheBytes;
     private final UInt64AddOperator add;
     private final ColumnFamilyHandle metadata;
     private final Map<String, ColumnFamilyHandle> families = new ConcurrentHashMap<>();
@@ -90,6 +91,15 @@ final class RocksDatabase {
 
     /** Opens the database of a directory, or shares the one this JVM already has open. Pair with {@link #release()}. */
     static RocksDatabase acquire(final Path directory) {
+        return acquire(directory, 0L);
+    }
+
+    /**
+     * Opens the database of a directory with an optional explicit off-heap LRU block cache size in
+     * bytes ({@code <= 0} uses {@link #defaultBlockCacheBytes()}), or shares the one this JVM
+     * already has open. Pair with {@link #release()}.
+     */
+    static RocksDatabase acquire(final Path directory, final long blockCacheBytes) {
         final Path path;
         try {
             Files.createDirectories(directory);
@@ -100,7 +110,7 @@ final class RocksDatabase {
         synchronized (OPEN) {
             RocksDatabase database = OPEN.get(path);
             if (database == null) {
-                database = new RocksDatabase(path);
+                database = new RocksDatabase(path, blockCacheBytes);
                 OPEN.put(path, database);
             }
             database.uses++;
@@ -108,20 +118,29 @@ final class RocksDatabase {
         }
     }
 
-    private RocksDatabase(final Path directory) {
+    static long defaultBlockCacheBytes() {
+        return Math.min(256L * 1024 * 1024,
+                Math.max(32L * 1024 * 1024, Runtime.getRuntime().maxMemory() / 16));
+    }
+
+    long blockCacheBytes() {
+        return blockCacheBytes;
+    }
+
+    private RocksDatabase(final Path directory, final long requestedBlockCacheBytes) {
         this.directory = directory;
         this.add = new UInt64AddOperator();
         final int bgJobs = Math.max(4, Math.min(8, Runtime.getRuntime().availableProcessors()));
         // Keep LZ4 on upper levels for fast live writes, and ZSTD + 16 KB trained dictionary on
-        // bottommost / bulk-ingested 4 KB SST blocks with a shared LRU block cache (32–256 MB,
-        // scaled to max heap) so point lookups stay fast while cutting disk footprint by ~60% (O57).
+        // bottommost / bulk-ingested 4 KB SST blocks with a shared LRU block cache (default 32–256 MB,
+        // scaled to max heap, or configured via rocksdb.block-cache-mb) so point lookups stay fast
+        // while cutting disk footprint by ~60% (O57).
         this.bottommostCompressionOptions = new CompressionOptions()
                 .setLevel(3)
                 .setMaxDictBytes(16 * 1024)
                 .setZStdMaxTrainBytes(256 * 1024);
-        final long cacheBytes = Math.min(256L * 1024 * 1024,
-                Math.max(32L * 1024 * 1024, Runtime.getRuntime().maxMemory() / 16));
-        this.blockCache = new LRUCache(cacheBytes);
+        this.blockCacheBytes = requestedBlockCacheBytes > 0L ? requestedBlockCacheBytes : defaultBlockCacheBytes();
+        this.blockCache = new LRUCache(this.blockCacheBytes);
         final BlockBasedTableConfig tableConfig = new BlockBasedTableConfig()
                 .setFormatVersion(5)
                 .setBlockSize(4L * 1024)
