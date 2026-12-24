@@ -80,7 +80,44 @@ class RocksStoreTest {
             assertTrue(store.capabilities().labels());
             assertTrue(store.capabilities().serverCombine());
             assertFalse(store.capabilities().scanIterators());
+            assertEquals(RocksDatabase.defaultBlockCacheBytes(), ((RocksStore) store).database().blockCacheBytes());
         }
+    }
+
+    @Test
+    void blockCacheMbSettingIsHonoredAndValidated() {
+        final Properties badZero = new Properties();
+        badZero.setProperty(RocksStoreProvider.PATH, dir.resolve("bad0").toString());
+        badZero.setProperty(RocksStoreProvider.BLOCK_CACHE_MB, "0");
+        assertThrows(IllegalArgumentException.class, () -> Stores.open("rocksdb", badZero));
+
+        final Properties badNeg = new Properties();
+        badNeg.setProperty(RocksStoreProvider.PATH, dir.resolve("badneg").toString());
+        badNeg.setProperty(RocksStoreProvider.BLOCK_CACHE_MB, "-8");
+        assertThrows(IllegalArgumentException.class, () -> Stores.open("rocksdb", badNeg));
+
+        final Properties badText = new Properties();
+        badText.setProperty(RocksStoreProvider.PATH, dir.resolve("badtxt").toString());
+        badText.setProperty(RocksStoreProvider.BLOCK_CACHE_MB, "huge");
+        assertThrows(IllegalArgumentException.class, () -> Stores.open("rocksdb", badText));
+
+        final Properties custom = new Properties();
+        custom.setProperty(RocksStoreProvider.PATH, dir.resolve("custom").toString());
+        custom.setProperty(RocksStoreProvider.BLOCK_CACHE_MB, "48");
+        try (Store store = Stores.open("rocksdb", custom)) {
+            assertEquals(48L * 1024L * 1024L, ((RocksStore) store).database().blockCacheBytes());
+        }
+    }
+
+    @Test
+    void autoBucketCountScalesWithInputSize() {
+        assertEquals(64, RocksBulkFileLoader.chooseBucketsForBytes(100L << 20, false));
+        assertEquals(64, RocksBulkFileLoader.chooseBucketsForBytes(2L << 30, false));
+        assertEquals(128, RocksBulkFileLoader.chooseBucketsForBytes(3L << 30, false));
+        assertEquals(128, RocksBulkFileLoader.chooseBucketsForBytes(1L << 30, true));
+        assertEquals(256, RocksBulkFileLoader.chooseBucketsForBytes(10L << 30, false));
+        assertEquals(512, RocksBulkFileLoader.chooseBucketsForBytes(30L << 30, false));
+        assertEquals(512, RocksBulkFileLoader.chooseBucketsForBytes(10L << 30, true));
     }
 
     @Test

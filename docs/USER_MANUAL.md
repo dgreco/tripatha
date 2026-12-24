@@ -479,6 +479,26 @@ tripatha:
 
 ## 8. Bulk Loading at Scale (`tripatha.loader` & `tripatha.spark`)
 
+- **Standalone offline SST bulk load (`./tripatha bulk-load`)**: Loads `.nt`, `.nq`, `.nt.gz`, or `.nq.gz` files directly into a local RocksDB store via parallel range-partitioned SST generation (`O56`, ~800k triples/s on NVMe, zero WAL/compaction write amplification), auto-scaling partition buckets up to `512` for 100M–500M+ triple datasets:
+
+  ```bash
+  ./tripatha -Xms4g -Xmx4g bulk-load \
+    --file /data/dataset.nt.gz \
+    --rocksdb-path /data/tripatha \
+    --entity-index \
+    --temp-dir /fast-nvme/tmp
+  ```
+
+  Then start the server against the same directory (raising the off-heap RocksDB block cache for large stores):
+
+  ```bash
+  ./tripatha -Xms4g -Xmx4g \
+    --tripatha.backend=rocksdb \
+    --tripatha.rocksdb.path=/data/tripatha \
+    --tripatha.rocksdb.block-cache-mb=4096 \
+    --tripatha.entity-index=true
+  ```
+
 - **HTTP streaming ingest (`POST /sparql/data`)**: Best up to tens of millions of triples into a live endpoint (supports gzip N-Triples/Turtle/N-Quads/TriG/RDF-XML/JSON-LD, ~50k-triple batches).
 - **Single-host offline bulk build (`tripatha.loader/run.sh build`)**: Sorts statements into native RocksDB SST files, Accumulo RFiles, or HBase HFiles and imports them directly without write amplification. See [tripatha.loader/README.md](../tripatha.loader/README.md).
 - **Distributed Spark 4.2 bulk build (`tripatha.spark`)**: Generates and imports Accumulo RFiles or HBase HFiles across a Spark cluster (tested to 1B triples on Accumulo and 100M labeled triples on HBase). See [tripatha.spark/README.md](../tripatha.spark/README.md).
@@ -525,6 +545,7 @@ Read schema: `(subject STRING, predicate STRING, object STRING, datatype STRING,
 ## 9. Tuning & Troubleshooting
 
 - **GraalVM Native Image heap:** Always set `-Xms` equal to `-Xmx` (e.g., `-Xms4g -Xmx4g`). Leaving `-Xms` low causes frequent Serial GC minor collections under heavy BI aggregations.
+- **RocksDB block cache (`--tripatha.rocksdb.block-cache-mb`):** Defaults to 32–256 MiB (auto-scaled from max heap). For 100M–500M triple single-node stores, raise this (e.g. `2048`–`8192` MiB off-heap native memory) to keep hot 4 KB blocks uncompressed without increasing Serial GC heap size.
 - **Entity index (`--tripatha.entity-index=true`):** Strongly recommended for star-shaped analytical and multi-attribute queries (`?s a :Product ; :p1 <c1> ; :p2 <c2>`).
 - **Inspecting slow queries:** Use `POST /sparql/explain` to check chosen join operators (`RyaEntityPrefetch`, `RyaBatchedJoin`, `SubjectMergeJoin`, `EagerPartialGroup`, `BatchedExistsFilter`) and statistics cardinality estimates without scanning storage, or open the **Trace** panel in YASGUI to stream exact storage ranges and cell counts live.
 - **Visibility debugging:** If a query unexpectedly returns zero rows, verify (1) the caller's API key `authorizations` includes all labels in the stored visibility expressions, and (2) on HBase/Accumulo, the underlying storage user was granted those labels (`tripatha.loader/run.sh labels`).

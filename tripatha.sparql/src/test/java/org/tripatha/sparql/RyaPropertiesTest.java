@@ -43,7 +43,8 @@ class RyaPropertiesTest {
         "join-merge-ratio,NaN", "join-merge-ratio,Infinity", "join-merge-ratio,-1", "entity-index-shards,0",
         "inference-refresh,0s", "inference-refresh,PT0.0001S", "inference-refresh,-1s",
         "sparql.query-timeout,50ms", "sparql.query-timeout,-1s", "sparql.query-timeout,2147483648s",
-        "sparql.max-query-timeout,1500ms", "sparql.max-query-timeout,-1s"
+        "sparql.max-query-timeout,1500ms", "sparql.max-query-timeout,-1s",
+        "rocksdb.block-cache-mb,0", "rocksdb.block-cache-mb,-16"
     })
     void invalidSettingsFailBeforeOpeningAStore(final String key, final String value) {
         final BindException error = assertThrows(BindException.class, () -> bind(Map.of(
@@ -79,6 +80,20 @@ class RyaPropertiesTest {
         assertNull(props.joinMergeSlices());
         assertEquals(Duration.ZERO, props.sparql().queryTimeout());
         assertEquals(Duration.ZERO, props.sparql().maxQueryTimeout());
+    }
+
+    @Test
+    void rocksdbBlockCacheMbBindsAndForwardsToStoreSettings() {
+        final RyaProperties defaults = bind(Map.of("tripatha.backend", "rocksdb", "tripatha.rocksdb.path", "example"));
+        assertNull(defaults.rocksdb().blockCacheMb());
+        assertNull(RyaStoreConfiguration.rocksdbSettings(defaults).getProperty("rocksdb.block-cache-mb"));
+
+        final RyaProperties tuned = bind(Map.of(
+                "tripatha.backend", "rocksdb",
+                "tripatha.rocksdb.path", "example",
+                "tripatha.rocksdb.block-cache-mb", "4096"));
+        assertEquals(4096, tuned.rocksdb().blockCacheMb());
+        assertEquals("4096", RyaStoreConfiguration.rocksdbSettings(tuned).getProperty("rocksdb.block-cache-mb"));
     }
 
     @Test

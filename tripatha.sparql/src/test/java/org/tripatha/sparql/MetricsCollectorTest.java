@@ -29,7 +29,7 @@ import org.junit.jupiter.api.Test;
 class MetricsCollectorTest {
     private static RyaProperties rocksProps() {
         return new RyaProperties("rocksdb", null, new RyaProperties.HBase(List.of(), Map.of(), "tripatha_labels", "coprocessor", null, null),
-                new RyaProperties.RocksDB("/tmp/tripatha-test"), "tripatha_", false, Duration.ofMinutes(5), true, 1000, true, false,
+                new RyaProperties.RocksDB("/tmp/tripatha-test", null), "tripatha_", false, Duration.ofMinutes(5), true, 1000, true, false,
                 null, null, null, null, true, null, true, false, List.of(), false, false, null, true, false,
                 RyaProperties.Tx.defaults(),
                 new RyaProperties.Sparql(List.of(), "", false, Duration.ofSeconds(120), Duration.ofMinutes(30), true,

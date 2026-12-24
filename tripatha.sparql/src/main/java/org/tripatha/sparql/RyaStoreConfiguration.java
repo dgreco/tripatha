@@ -115,9 +115,12 @@ public class RyaStoreConfiguration {
         return settings;
     }
 
-    private static Properties rocksdbSettings(final RyaProperties props) {
+    static Properties rocksdbSettings(final RyaProperties props) {
         final Properties settings = new Properties();
         settings.setProperty("rocksdb.path", props.rocksdb().path());
+        if (props.rocksdb().blockCacheMb() != null) {
+            settings.setProperty("rocksdb.block-cache-mb", Integer.toString(props.rocksdb().blockCacheMb()));
+        }
         return settings;
     }
 

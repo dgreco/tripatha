@@ -22,12 +22,18 @@ import org.tripatha.store.spi.Store;
 import org.tripatha.store.spi.StoreProvider;
 
 /**
- * Opens {@link RocksStore}s. The only setting is {@value #PATH}: the directory of the database,
- * created if it doesn't exist.
+ * Opens {@link RocksStore}s. Settings:
+ * <ul>
+ *   <li>{@value #PATH}: the directory of the database, created if it doesn't exist.</li>
+ *   <li>{@value #BLOCK_CACHE_MB}: optional shared off-heap LRU block cache size in MiB (positive
+ *       integer; unset or empty uses the default 32–256 MiB auto-sized cache).</li>
+ * </ul>
  */
 public final class RocksStoreProvider implements StoreProvider {
     /** The directory of the database. */
     public static final String PATH = "rocksdb.path";
+    /** Optional shared off-heap LRU block cache size in MiB. */
+    public static final String BLOCK_CACHE_MB = "rocksdb.block-cache-mb";
 
     @Override
     public String id() {
@@ -40,6 +46,20 @@ public final class RocksStoreProvider implements StoreProvider {
         if (path.isEmpty()) {
             throw new IllegalArgumentException("The RocksDB backend needs the directory of its database (" + PATH + ")");
         }
-        return RocksStore.open(Path.of(path));
+        long blockCacheBytes = 0L;
+        final String rawCache = settings.getProperty(BLOCK_CACHE_MB, "").trim();
+        if (!rawCache.isEmpty()) {
+            final long mb;
+            try {
+                mb = Long.parseLong(rawCache);
+            } catch (final NumberFormatException e) {
+                throw new IllegalArgumentException(BLOCK_CACHE_MB + " must be a positive integer (MiB): " + rawCache, e);
+            }
+            if (mb <= 0L || mb > Long.MAX_VALUE / (1024L * 1024L)) {
+                throw new IllegalArgumentException(BLOCK_CACHE_MB + " must be a positive integer (MiB): " + rawCache);
+            }
+            blockCacheBytes = mb * 1024L * 1024L;
+        }
+        return RocksStore.open(Path.of(path), blockCacheBytes);
     }
 }
