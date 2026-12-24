@@ -16,6 +16,7 @@
 package org.tripatha.sparql;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.net.URI;
@@ -61,11 +62,11 @@ class SparqlUiIT {
         assertEquals(200, page.statusCode());
         assertTrue(page.body().contains("<title>Tripatha SPARQL</title>"), page.body());
         assertTrue(page.body().contains("vendor/yasgui/yasgui.min.js"));
-        assertTrue(page.body().contains("id=\"tripatha-examples-field\" class=\"tripatha-field\" hidden"), page.body());
+        assertFalse(page.body().contains("tripatha-examples"), page.body());
 
         final HttpResponse<String> cfg = get("/ui/config", "application/json");
         assertEquals(200, cfg.statusCode());
-        assertTrue(cfg.body().contains("\"examples\":false"), cfg.body());
+        assertFalse(cfg.body().contains("examples"), cfg.body());
     }
 
     @Test

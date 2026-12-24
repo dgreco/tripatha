@@ -10,7 +10,6 @@
 # - rocksdb: the native executable, which starts in about a second; the data is kept in the
 #   tripatha-data volume (docker compose down -v deletes it). Compiling the executable takes a few
 #   minutes and several GB of memory.
-# The page's Examples menu loads sample data.
 services:
   tripatha:
     build:
