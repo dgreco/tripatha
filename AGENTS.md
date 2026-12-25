@@ -141,3 +141,4 @@ Tables (`RyaStoreDAO.add` is `synchronized`; `setFlush(false)` + `setWriterOptio
 ## Contribution conventions
 
 PRs describe the change and the tests that cover it.
+Never add `Co-Authored-By:` or AI attribution trailers (such as Claude / Anthropic) to commits or PRs.
