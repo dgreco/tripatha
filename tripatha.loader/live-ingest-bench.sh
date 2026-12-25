@@ -133,9 +133,10 @@ measure_engine() {
         pid=$! ;;
       fuseki)
         port=7214
+        mkdir -p "$dir/tdb2" "$dir/fuseki-base"
         url="http://127.0.0.1:$port/ds/data?default"
         qurl="http://127.0.0.1:$port/ds/sparql"
-        FUSEKI_BASE="$dir/fuseki-base" "$java_bin" -Xms4g -Xmx4g -jar "$FJAR" --port="$port" --loc="$dir/tdb2" --update /ds > "$tmp/$kind-$mode.log" 2>&1 &
+        FUSEKI_BASE="$dir/fuseki-base" "$java_bin" -Xms4g -Xmx4g -jar "$FJAR" --tdb2 --port="$port" --loc="$dir/tdb2" --update /ds > "$tmp/$kind-$mode.log" 2>&1 &
         pid=$! ;;
       tripatha)
         port=7211
@@ -215,7 +216,7 @@ EOF
         done
         "$VISQL" "127.0.0.1:$PORT_VIRTUOSO_SQL" dba dba exec="DB.DBA.USER_GRANT_ROLE ('SPARQL', 'SPARQL_UPDATE');" >/dev/null 2>&1 || true ;;
     esac
-    for _ in $(seq 1 120); do
+    for _ in $(seq 1 300); do
       if curl -sf "${qurl}?query=ASK%7B%7D" >/dev/null 2>&1; then break; fi
       sleep 0.1
     done
@@ -229,7 +230,11 @@ EOF
       done
     fi
     t1="$(python3 -c 'import time; print(time.perf_counter())')"
-    cnt="$(curl -sf -H 'Accept: text/tab-separated-values, */*;q=0.1' --data-urlencode 'query=SELECT (COUNT(*) AS ?c) WHERE { ?s ?p ?o }' "$qurl" | tail -n 1 | tr -d '"\r' | cut -d'^' -f1)"
+    if [ "$kind" = "virtuoso" ]; then
+      cnt="$(curl -sf -H 'Accept: text/tab-separated-values, */*;q=0.1' --data-urlencode 'default-graph-uri=http://tripatha.org/bench/default' --data-urlencode 'query=SELECT (COUNT(*) AS ?c) WHERE { ?s ?p ?o }' "$qurl" | tail -n 1 | tr -d '"\r' | cut -d'^' -f1)"
+    else
+      cnt="$(curl -sf -H 'Accept: text/tab-separated-values, */*;q=0.1' --data-urlencode 'query=SELECT (COUNT(*) AS ?c) WHERE { ?s ?p ?o }' "$qurl" | tail -n 1 | tr -d '"\r' | cut -d'^' -f1)"
+    fi
     if [ "$cnt" != "$actual" ]; then
       echo "ERROR: $label ($mode) count=$cnt, expected $actual" >&2
       exit 1
