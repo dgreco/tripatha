@@ -92,6 +92,12 @@ public final class AccumuloStore implements Store {
     static final String SPLIT_THRESHOLD = "table.split.threshold";
 
     private static final Logger log = LoggerFactory.getLogger(AccumuloStore.class);
+    /**
+     * Strictly monotonic millisecond timestamp for {@link #compareAndSet} so a rapid delete followed
+     * by a re-insert within the same wall-clock millisecond never collides on the same Accumulo
+     * timestamp (where {@code DELETE @ T} shadows {@code PUT @ T}).
+     */
+    private final java.util.concurrent.atomic.AtomicLong casTimestamp = new java.util.concurrent.atomic.AtomicLong();
 
     /** Name of the combiner attached to the counter table. */
     public static final String COMBINER_NAME = "ryaStatsSum";
@@ -498,12 +504,13 @@ public final class AccumuloStore implements Store {
         if (expectedValue != null) {
             condition.setValue(expectedValue);
         }
+        final long ts = casTimestamp.updateAndGet(prev -> Math.max(System.currentTimeMillis(), prev + 1L));
         final org.apache.accumulo.core.data.ConditionalMutation mutation =
                 new org.apache.accumulo.core.data.ConditionalMutation(row, condition);
         if (newValue != null) {
-            mutation.put(family, qualifier, newValue);
+            mutation.put(family, qualifier, ts, newValue);
         } else {
-            mutation.putDelete(family, qualifier);
+            mutation.putDelete(family, qualifier, ts);
         }
         final org.apache.accumulo.core.client.ConditionalWriter writer = conditionalWriter(table);
         final org.apache.accumulo.core.client.ConditionalWriter.Result result = writer.write(mutation);
