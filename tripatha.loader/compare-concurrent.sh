@@ -58,8 +58,15 @@ engines="tripatha,qlever,oxigraph,fuseki,virtuoso"
 clients="1,8,32"
 duration=12
 warmup=3
+queries_subdir="queries-explore"
+table_prefix="bsbm_"
+exclude_prefix="E09"
 while [ $# -gt 0 ]; do
   case "$1" in
+    --dir) DIR="$2"; shift ;;
+    --queries) queries_subdir="$2"; shift ;;
+    --table-prefix) table_prefix="$2"; shift ;;
+    --exclude-prefix) exclude_prefix="$2"; shift ;;
     --engines) engines="$2"; shift ;;
     --clients) clients="$2"; shift ;;
     --duration-sec) duration="$2"; shift ;;
@@ -68,6 +75,13 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+case "$DIR" in
+  /*) ;;
+  *) DIR="$PWD/$DIR" ;;
+esac
+QUERIES_DIR="$DIR/$queries_subdir"
+exclude_args=()
+if [ -n "$exclude_prefix" ]; then exclude_args=(--exclude-prefix "$exclude_prefix"); fi
 
 has() {
   case ",$engines," in
@@ -132,13 +146,13 @@ if has tripatha; then
   rm -rf "$CLONE"
   if [ "$(uname -s)" = Darwin ]; then cp -cR "$DIR/tripatha" "$CLONE"; else cp -R --reflink=auto "$DIR/tripatha" "$CLONE"; fi
   "$NATIVE" -Xmx6g -Xms6g --server.address=127.0.0.1 --server.port=7121 --logging.level.root=warn \
-    --tripatha.backend=rocksdb "--tripatha.rocksdb.path=$CLONE" --tripatha.table-prefix=bsbm_ \
+    --tripatha.backend=rocksdb "--tripatha.rocksdb.path=$CLONE" "--tripatha.table-prefix=$table_prefix" \
     --tripatha.entity-index=true --tripatha.sparql.query-timeout=30s > "$HERE/target/compare/logs/conc-tripatha.log" 2>&1 &
   pid=$!
   wait_ready tripatha "http://127.0.0.1:7121/sparql"
   "$JAVA_BIN" -cp "$BENCH_CP" org.tripatha.loader.bench.ConcurrentCompareBench \
-    --engine tripatha --endpoint "http://127.0.0.1:7121/sparql" --queries "$DIR/queries-explore" \
-    --exclude-prefix E09 --clients "$clients" --warmup-sec "$warmup" --duration-sec "$duration" \
+    --engine tripatha --endpoint "http://127.0.0.1:7121/sparql" --queries "$QUERIES_DIR" \
+    ${exclude_args[@]+"${exclude_args[@]}"} --clients "$clients" --warmup-sec "$warmup" --duration-sec "$duration" \
     --pid "$pid" --out "$OUT/tripatha.tsv"
   stop
   rm -rf "$CLONE"
@@ -152,8 +166,8 @@ if has qlever; then
   pid=$!
   wait_ready qlever "http://127.0.0.1:7122/"
   "$JAVA_BIN" -cp "$BENCH_CP" org.tripatha.loader.bench.ConcurrentCompareBench \
-    --engine qlever --endpoint "http://127.0.0.1:7122/" --queries "$DIR/queries-explore" \
-    --exclude-prefix E09 --clients "$clients" --warmup-sec "$warmup" --duration-sec "$duration" \
+    --engine qlever --endpoint "http://127.0.0.1:7122/" --queries "$QUERIES_DIR" \
+    ${exclude_args[@]+"${exclude_args[@]}"} --clients "$clients" --warmup-sec "$warmup" --duration-sec "$duration" \
     --pid "$pid" --out "$OUT/qlever.tsv"
   stop
   tsvs+=("$OUT/qlever.tsv")
@@ -166,8 +180,8 @@ if has oxigraph; then
   pid=$!
   wait_ready oxigraph "http://127.0.0.1:7123/query"
   "$JAVA_BIN" -cp "$BENCH_CP" org.tripatha.loader.bench.ConcurrentCompareBench \
-    --engine oxigraph --endpoint "http://127.0.0.1:7123/query" --queries "$DIR/queries-explore" \
-    --exclude-prefix E09 --clients "$clients" --warmup-sec "$warmup" --duration-sec "$duration" \
+    --engine oxigraph --endpoint "http://127.0.0.1:7123/query" --queries "$QUERIES_DIR" \
+    ${exclude_args[@]+"${exclude_args[@]}"} --clients "$clients" --warmup-sec "$warmup" --duration-sec "$duration" \
     --pid "$pid" --out "$OUT/oxigraph.tsv"
   stop
   tsvs+=("$OUT/oxigraph.tsv")
@@ -181,8 +195,8 @@ if has fuseki; then
   pid=$!
   wait_ready fuseki "http://127.0.0.1:7124/ds/query"
   "$JAVA_BIN" -cp "$BENCH_CP" org.tripatha.loader.bench.ConcurrentCompareBench \
-    --engine fuseki --endpoint "http://127.0.0.1:7124/ds/query" --queries "$DIR/queries-explore" \
-    --exclude-prefix E09 --clients "$clients" --warmup-sec "$warmup" --duration-sec "$duration" \
+    --engine fuseki --endpoint "http://127.0.0.1:7124/ds/query" --queries "$QUERIES_DIR" \
+    ${exclude_args[@]+"${exclude_args[@]}"} --clients "$clients" --warmup-sec "$warmup" --duration-sec "$duration" \
     --pid "$pid" --out "$OUT/fuseki.tsv"
   stop
   tsvs+=("$OUT/fuseki.tsv")
@@ -251,7 +265,7 @@ EOF
   wait_ready virtuoso "http://127.0.0.1:$PORT_VIRTUOSO/sparql?default-graph-uri=http%3A%2F%2Ftripatha.org%2Fbench%2Fdefault"
   "$JAVA_BIN" -cp "$BENCH_CP" org.tripatha.loader.bench.ConcurrentCompareBench \
     --engine virtuoso --endpoint "http://127.0.0.1:$PORT_VIRTUOSO/sparql?default-graph-uri=http%3A%2F%2Ftripatha.org%2Fbench%2Fdefault" \
-    --queries "$DIR/queries-explore" --exclude-prefix E09 --clients "$clients" \
+    --queries "$QUERIES_DIR" ${exclude_args[@]+"${exclude_args[@]}"} --clients "$clients" \
     --warmup-sec "$warmup" --duration-sec "$duration" --pid "$pid" --out "$OUT/virtuoso.tsv"
   stop virtuoso
   tsvs+=("$OUT/virtuoso.tsv")

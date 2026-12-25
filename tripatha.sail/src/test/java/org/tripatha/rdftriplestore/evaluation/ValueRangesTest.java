@@ -160,7 +160,8 @@ public class ValueRangesTest {
         final RyaValueRange r = only(window.ranges(Set.of(XSD.DATE.stringValue())));
         assertArrayEquals(utf8("2007-09-20"), r.getStartData());
         assertArrayEquals(utf8("2007-10-23"), r.getStopData());
-        assertNull(window.ranges(Set.of(XSD.DATE.stringValue(), XSD.STRING.stringValue())));
+        // Disjoint xsd:string cannot match an xsd:date comparison, so xsd:date still narrows.
+        assertEquals(1, window.ranges(Set.of(XSD.DATE.stringValue(), XSD.STRING.stringValue())).size());
         assertNull(window.ranges(Set.of(XSD.DATETIME.stringValue())));
 
         final ValueRanges.Bounds empty = bounds(CompareOp.GE, VF.createLiteral("2007-10-20", XSD.DATE));
@@ -191,9 +192,14 @@ public class ValueRangesTest {
         final ValueRanges.Bounds b = bounds(CompareOp.GT, VF.createLiteral("60", XSD.INTEGER));
         assertEquals(2, b.ranges(Set.of(XSD.INT.stringValue(), XSD.DOUBLE.stringValue())).size());
         assertNull(b.ranges(Set.of(XSD.INT.stringValue(), XSD.DECIMAL.stringValue())), "xsd:decimal is stored as text");
-        assertNull(b.ranges(Set.of(XSD.INT.stringValue(), XSD.STRING.stringValue())));
-        assertNull(b.ranges(Set.of(XSD.DATE.stringValue())), "xsd:date is stored as text");
-        assertNull(b.ranges(Set.of(XSD.DATETIME.stringValue())), "a number is not compared with a date-time");
+        assertEquals(1, b.ranges(Set.of(XSD.INT.stringValue(), XSD.STRING.stringValue())).size(),
+                "disjoint xsd:string is skipped while xsd:int narrows");
+        assertTrue(b.ranges(Set.of(XSD.STRING.stringValue())).isEmpty(),
+                "predicate holding only xsd:string cannot match a numeric comparison");
+        assertTrue(b.ranges(Set.of(XSD.DATE.stringValue())).isEmpty(),
+                "xsd:date cannot match a numeric comparison");
+        assertTrue(b.ranges(Set.of(XSD.DATETIME.stringValue())).isEmpty(),
+                "a number is not compared with a date-time");
         assertNull(b.ranges(Set.of("")), "an object without a datatype");
         assertNull(b.ranges(Set.of(XSD.BYTE.stringValue())), "bytes don't sort like their values: their range is all of them");
         assertNull(b.ranges(Set.of(XSD.INT.stringValue(), XSD.BYTE.stringValue())), "which costs a whole scan of the predicate");

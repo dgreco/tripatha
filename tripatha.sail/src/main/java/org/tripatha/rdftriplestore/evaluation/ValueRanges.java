@@ -35,6 +35,7 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.tripatha.api.domain.RyaValueRange;
@@ -301,6 +302,46 @@ final class ValueRanges {
         }
 
         /**
+         * Whether an object with {@code datatype} can never satisfy any {@code <, <=, >, >=, =}
+         * comparison against a constant of {@code family} in SPARQL 1.1 / RDF4J. Conservative:
+         * returns {@code false} for unknown/custom datatypes and for {@code xsd:date} vs
+         * {@code xsd:dateTime} so no matching value is ever skipped.
+         */
+        private static boolean isDisjoint(final IRI datatype, final Family family) {
+            if (XSD.STRING.equals(datatype)
+                    || RDF.LANGSTRING.equals(datatype)
+                    || RDF.DIRLANGSTRING.equals(datatype)
+                    || XSD.ANYURI.equals(datatype)
+                    || XSD.BOOLEAN.equals(datatype)
+                    || XSD.BASE64BINARY.equals(datatype)
+                    || XSD.HEXBINARY.equals(datatype)) {
+                return true;
+            }
+            final CoreDatatype.XSD xsd = CoreDatatype.from(datatype).asXSDDatatypeOrNull();
+            if (xsd == null) {
+                return false;
+            }
+            return switch (family) {
+                case NUMERIC -> xsd == CoreDatatype.XSD.DATETIME
+                        || xsd == CoreDatatype.XSD.DATE
+                        || xsd == CoreDatatype.XSD.TIME
+                        || xsd == CoreDatatype.XSD.GYEAR
+                        || xsd == CoreDatatype.XSD.GYEARMONTH
+                        || xsd == CoreDatatype.XSD.GMONTH
+                        || xsd == CoreDatatype.XSD.GMONTHDAY
+                        || xsd == CoreDatatype.XSD.GDAY
+                        || xsd == CoreDatatype.XSD.DURATION
+                        || xsd == CoreDatatype.XSD.DAYTIMEDURATION
+                        || xsd == CoreDatatype.XSD.YEARMONTHDURATION;
+                case DATETIME, DATE -> xsd.isNumericDatatype()
+                        || xsd == CoreDatatype.XSD.TIME
+                        || xsd == CoreDatatype.XSD.DURATION
+                        || xsd == CoreDatatype.XSD.DAYTIMEDURATION
+                        || xsd == CoreDatatype.XSD.YEARMONTHDURATION;
+            };
+        }
+
+        /**
          * The ranges for objects of these datatypes.
          *
          * @return one range per datatype that can hold a match (none when the bounds exclude
@@ -322,6 +363,9 @@ final class ValueRanges {
                 }
                 final Kind kind = Kind.of(iri);
                 if (kind == null || kind.family != family) {
+                    if (isDisjoint(iri, family)) {
+                        continue;
+                    }
                     return null;
                 }
                 final byte marker = RyaContext.getInstance().retrieveResolver(iri).getMarkerByte();
