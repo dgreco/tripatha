@@ -4,9 +4,11 @@ Three tools measure Tripatha's query performance on a laptop or a cluster.
 
 - **The HTTP benchmark** ([`bench-http.py`](#http-concurrency)) measures a running endpoint under concurrent traffic, with optional fixed request rates, result comparisons and tracing.
 - **The join benchmark** (`bench.sh`, `JoinBench`) runs a fixed suite of 29 queries over a generated store of 10M triples, in-process, on RocksDB, Accumulo or HBase. It was written to measure Tripatha's own optimizations ([ARCH.md section 20](../docs/ARCH.md#20-speed-and-scale-the-optimizations)), so it is not used to compare Tripatha with other engines.
-- **The engine comparison** (`compare.sh`, `CompareBench`) runs a standard benchmark, [WatDiv](https://dsg.uwaterloo.ca/watdiv/) (the Waterloo SPARQL Diversity Test Suite), against Tripatha's SPARQL endpoint, as its native executable with RocksDB inside, and against two other open-source engines loaded with the same data, one after the other, over HTTP (ARCH.md 20.1):
+- **The engine comparison** (`compare.sh`, `CompareBench`) runs a standard benchmark, [WatDiv](https://dsg.uwaterloo.ca/watdiv/) (the Waterloo SPARQL Diversity Test Suite), against Tripatha's SPARQL endpoint, as its native executable with RocksDB inside, and against four other open-source engines loaded with the same data, one after the other, over HTTP (ARCH.md 20.1):
   - [QLever](https://github.com/ad-freiburg/qlever) (Apache 2.0), a fast single-machine engine;
-  - [Oxigraph](https://github.com/oxigraph/oxigraph) (MIT or Apache 2.0), an embedded store that, like Tripatha here, stores its data in RocksDB.
+  - [Oxigraph](https://github.com/oxigraph/oxigraph) (MIT or Apache 2.0), an embedded store that, like Tripatha here, stores its data in RocksDB;
+  - [Apache Jena Fuseki](https://jena.apache.org/documentation/fuseki2/) (Apache 2.0), backed by TDB2;
+  - [OpenLink Virtuoso](https://vos.openlinksw.com/owiki/wiki/VOS) (GPLv2), a column-store RDF engine.
 
 WatDiv has its own data generator and 20 query templates of four shapes (linear, star, snowflake, complex), designed by others and tuned for by no engine here.
 
@@ -82,7 +84,7 @@ brew install qlever
 # A C compiler for native-image, and a C++ compiler and Boost for WatDiv, which is built from source.
 # The word list WatDiv reads, /usr/share/dict/words, comes with macOS.
 xcode-select --install          # if the command line tools aren't installed yet
-brew install boost
+brew install boost fuseki virtuoso
 ```
 
 Check with `qlever-server --version`. If Homebrew answers `Refusing to load formula qlever-dev/qlever/qlever from untrusted tap`, the trust step didn't take and nothing was installed: run `brew trust qlever-dev/qlever` (or `brew trust --formula qlever-dev/qlever/qlever`), then `brew install qlever` again.
@@ -139,7 +141,7 @@ Everything goes under `tripatha.loader/target/compare` (`COMPARE_DIR` names anot
 |---|---|---|
 | `--scale N` | `100` | WatDiv's scale factor: about 105,000 triples each |
 | `--per-template N` | `5` | queries generated from each of the 20 templates |
-| `--engines a,b` | `tripatha,qlever,oxigraph` | which engines; Tripatha is always one of them |
+| `--engines a,b` | `tripatha,qlever,oxigraph,fuseki,virtuoso` | which engines; Tripatha is always one of them |
 | `--only a,b` | all | run only these queries (`S1-01,C3-02`) |
 | `--warmup N`, `--runs N` | 3, 10 | runs per query and engine, before and while timing |
 | `--timeout S` | 120 | seconds per query run |
@@ -156,9 +158,12 @@ Everything goes under `tripatha.loader/target/compare` (`COMPARE_DIR` names anot
 | `QLEVER_SERVER_ARGS` | more options for `qlever-server`, for example `--enable-prefilter-on-index-scans false` |
 | `QLEVER_BIN` | the directory of `qlever-index` and `qlever-server`, if they aren't on the `PATH` |
 | `OXIGRAPH` | another Oxigraph binary than the pinned release |
+| `FUSEKI_JAR` | path to `fuseki-server.jar` if not in Homebrew's default location |
+| `VIRTUOSO_BIN` | directory containing `virtuoso-t` and `isql` if not on `PATH` or in Homebrew's default location |
+| `VIRTUOSO_MEMORY_GB` | Virtuoso's buffer-pool memory budget in GiB (`6`, or `4` in `live-ingest-bench.sh`) |
 | `BOOST_HOME` | Boost's prefix, for building WatDiv (on macOS, Homebrew's by default) |
 
-The servers listen on 127.0.0.1 only, on ports 7101 (Tripatha), 7102 (QLever) and 7103 (Oxigraph), and only one runs at a time.
+The servers listen on 127.0.0.1 only, on ports 7101 (Tripatha), 7102 (QLever), 7103 (Oxigraph), 7104 (Fuseki) and 7105 / SQL 17105 (Virtuoso), and only one runs at a time.
 
 ## Reading the comparison
 
