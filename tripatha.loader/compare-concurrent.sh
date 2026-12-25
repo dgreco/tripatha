@@ -15,10 +15,10 @@
 # limitations under the License.
 #
 # Multi-client HTTP concurrency + peak RSS comparison across Tripatha (RocksDB native), QLever,
-# Oxigraph, and Apache Jena Fuseki (TDB2) on the 10.1M-triple BSBM Explore mix (55 comparable
-# SELECT/CONSTRUCT queries) at 1, 8, and 32 concurrent clients.
+# Oxigraph, Apache Jena Fuseki (TDB2), and OpenLink Virtuoso on the 10.1M-triple BSBM Explore mix
+# (55 comparable SELECT/CONSTRUCT queries) at 1, 8, and 32 concurrent clients.
 #
-#   tripatha.loader/compare-concurrent.sh [--engines tripatha,qlever,oxigraph,fuseki] [--clients 1,8,32] [--duration-sec 12] [--warmup-sec 3]
+#   tripatha.loader/compare-concurrent.sh [--engines tripatha,qlever,oxigraph,fuseki,virtuoso] [--clients 1,8,32] [--duration-sec 12] [--warmup-sec 3]
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -34,9 +34,27 @@ if [ -z "$FJAR" ]; then
     if [ -f "$p" ]; then FJAR="$p"; break; fi
   done
 fi
+virtuoso_tool() {
+  local name="$1" p
+  if [ -n "${VIRTUOSO_BIN:-}" ] && [ -x "$VIRTUOSO_BIN/$name" ]; then
+    printf '%s' "$VIRTUOSO_BIN/$name"; return 0
+  fi
+  for p in "/opt/homebrew/opt/virtuoso/bin/$name" "/usr/local/opt/virtuoso/bin/$name"; do
+    if [ -x "$p" ]; then printf '%s' "$p"; return 0; fi
+  done
+  if [ "$name" = "isql" ]; then
+    for p in isql-vt isql-v isql; do
+      if command -v "$p" >/dev/null 2>&1; then command -v "$p"; return 0; fi
+    done
+  elif command -v "$name" >/dev/null 2>&1; then
+    command -v "$name"; return 0
+  fi
+  echo "OpenLink Virtuoso $name not found (brew install virtuoso or set VIRTUOSO_BIN)" >&2
+  return 1
+}
 BENCH_CP="$HERE/target/test-classes:$HERE/target/classes:$(cat "$HERE/target/bench.classpath")"
 
-engines="tripatha,qlever,oxigraph,fuseki"
+engines="tripatha,qlever,oxigraph,fuseki,virtuoso"
 clients="1,8,32"
 duration=12
 warmup=3
@@ -61,10 +79,23 @@ has() {
 OUT="$DIR/reports-concurrent/$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$OUT" "$HERE/target/compare/logs"
 CLONE="$HERE/target/compare/tripatha-conc-store"
+PORT_VIRTUOSO=7125
+PORT_VIRTUOSO_SQL=17125
+vbin=""
+visql=""
+if has virtuoso; then
+  vbin="$(virtuoso_tool virtuoso-t)"
+  visql="$(virtuoso_tool isql)"
+fi
 pid=""
+current_engine=""
 cleanup() {
   if [ -n "$pid" ]; then
-    kill "$pid" 2>/dev/null || true
+    if [ "$current_engine" = "virtuoso" ] && [ -n "$visql" ]; then
+      "$visql" "127.0.0.1:$PORT_VIRTUOSO_SQL" dba dba exec="shutdown();" >/dev/null 2>&1 || kill "$pid" 2>/dev/null || true
+    else
+      kill "$pid" 2>/dev/null || true
+    fi
     wait "$pid" 2>/dev/null || true
   fi
   rm -rf "$CLONE"
@@ -74,7 +105,7 @@ trap cleanup EXIT
 wait_ready() {
   local i
   for i in $(seq 1 120); do
-    if curl -sf -o /dev/null -X POST -H 'Content-Type: application/sparql-query' -H 'Accept: text/tab-separated-values' \
+    if curl -sf -o /dev/null -X POST -H 'Content-Type: application/sparql-query' -H 'Accept: text/tab-separated-values, */*;q=0.1' \
         --data-binary 'SELECT ?x WHERE { BIND(1 AS ?x) }' "$2"; then
       return 0
     fi
@@ -85,9 +116,14 @@ wait_ready() {
 }
 
 stop() {
-  kill "$pid" 2>/dev/null || true
+  if [ "${1:-$current_engine}" = "virtuoso" ] && [ -n "$visql" ]; then
+    "$visql" "127.0.0.1:$PORT_VIRTUOSO_SQL" dba dba exec="shutdown();" >/dev/null 2>&1 || kill "$pid" 2>/dev/null || true
+  else
+    kill "$pid" 2>/dev/null || true
+  fi
   wait "$pid" 2>/dev/null || true
   pid=""
+  current_engine=""
 }
 
 tsvs=()
@@ -150,6 +186,75 @@ if has fuseki; then
     --pid "$pid" --out "$OUT/fuseki.tsv"
   stop
   tsvs+=("$OUT/fuseki.tsv")
+fi
+
+if has virtuoso; then
+  vdir="$DIR/virtuoso"
+  if [ ! -f "$vdir/ready" ]; then
+    echo "Virtuoso BSBM store not found at $vdir; run tripatha.loader/compare-bsbm.sh --engines tripatha,virtuoso first." >&2
+    exit 1
+  fi
+  vmem="${VIRTUOSO_MEMORY_GB:-6}"
+  nbuf=$((vmem * 120000))
+  dbuf=$((vmem * 90000))
+  vgraph="http://tripatha.org/bench/default"
+  cat > "$vdir/virtuoso-conc.ini" <<EOF
+[Database]
+DatabaseFile = $vdir/virtuoso.db
+ErrorLogFile = $vdir/virtuoso.log
+LockFile = $vdir/virtuoso.lck
+TransactionFile = $vdir/virtuoso.trx
+xa_persistent_file = $vdir/virtuoso.pxa
+MaxCheckpointRemap = 20000
+Striping = 0
+TempStorage = TempDatabase
+
+[TempDatabase]
+DatabaseFile = $vdir/virtuoso-temp.db
+TransactionFile = $vdir/virtuoso-temp.trx
+MaxCheckpointRemap = 20000
+Striping = 0
+
+[Parameters]
+ServerPort = 127.0.0.1:$PORT_VIRTUOSO_SQL
+LiteMode = 0
+DisableUnixSocket = 1
+DisableTcpSocket = 0
+ServerThreads = 64
+CheckpointInterval = 60
+O_DIRECT = 0
+NumberOfBuffers = $nbuf
+MaxDirtyBuffers = $dbuf
+DirsAllowed = ., $vdir, $DIR
+
+[HTTPServer]
+ServerPort = 127.0.0.1:$PORT_VIRTUOSO
+ServerRoot = $vdir
+ServerThreads = 64
+MaxKeepAlives = 64
+Charset = UTF-8
+
+[URIQA]
+DynamicLocal = 0
+DefaultHost = 127.0.0.1:$PORT_VIRTUOSO
+
+[SPARQL]
+ResultSetMaxRows = 10000000
+MaxQueryExecutionTime = 30
+DefaultGraph = $vgraph
+EOF
+  vver="$("$vbin" "-?" 2>&1 | awk '/Version/ { print $2; exit }' || true)"
+  echo "=== OpenLink Virtuoso ${vver:-7} (${vmem}G buffer pool) ==="
+  current_engine="virtuoso"
+  "$vbin" +configfile "$vdir/virtuoso-conc.ini" +foreground > "$HERE/target/compare/logs/conc-virtuoso.log" 2>&1 &
+  pid=$!
+  wait_ready virtuoso "http://127.0.0.1:$PORT_VIRTUOSO/sparql?default-graph-uri=http%3A%2F%2Ftripatha.org%2Fbench%2Fdefault"
+  "$JAVA_BIN" -cp "$BENCH_CP" org.tripatha.loader.bench.ConcurrentCompareBench \
+    --engine virtuoso --endpoint "http://127.0.0.1:$PORT_VIRTUOSO/sparql?default-graph-uri=http%3A%2F%2Ftripatha.org%2Fbench%2Fdefault" \
+    --queries "$DIR/queries-explore" --exclude-prefix E09 --clients "$clients" \
+    --warmup-sec "$warmup" --duration-sec "$duration" --pid "$pid" --out "$OUT/virtuoso.tsv"
+  stop virtuoso
+  tsvs+=("$OUT/virtuoso.tsv")
 fi
 
 echo "Results saved in $OUT"
