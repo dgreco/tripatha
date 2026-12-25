@@ -92,4 +92,30 @@ class AdaptivePredicateCacheTest {
         assertNull(cache.lookupRaw(s1, P_COUNTRY, O_BIG));
         assertEquals(1, scans.get());
     }
+
+    @Test
+    void largeSemiJoinRequiresHalfCardinalityProbesBeforeScanning() {
+        final IRI pLikes = VF.createIRI("urn:likes");
+        final IRI oProd = VF.createIRI("urn:prod0");
+        final IRI s1 = VF.createIRI("urn:u1");
+        final AtomicInteger scans = new AtomicInteger();
+
+        final AdaptivePredicateCache.Stats stats = (p, o) -> 80_000L; // > SMALL_SEMIJOIN_CARD (20k), <= 250k
+        final AdaptivePredicateCache cache = new AdaptivePredicateCache(stats,
+                (p, o) -> {
+                    scans.incrementAndGet();
+                    return new CloseableIteratorIteration<>(List.of(VF.createStatement(s1, pLikes, oProd)).iterator());
+                },
+                VF, 8);
+
+        final LookupKey k = LookupKey.of(s1, pLikes, oProd);
+        // 15,000 probes (> 80k / 8 = 10k, but < 80k / 2 = 40k) must NOT trigger a full PO scan.
+        cache.observeKeys(java.util.Collections.nCopies(15_000, k));
+        assertEquals(0, scans.get(), "large PO semi-join must not trigger at low probe count");
+
+        // Reaching 40,000 probes triggers the single PO scan.
+        cache.observeKeys(java.util.Collections.nCopies(25_000, k));
+        assertEquals(1, scans.get(), "large PO semi-join triggers once probes reach poCard / 2");
+        assertEquals(Integer.valueOf(1), cache.lookupRaw(s1, pLikes, oProd));
+    }
 }
