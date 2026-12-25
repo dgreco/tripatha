@@ -354,10 +354,15 @@ public class ValueRangeIT extends RyaSailITBase {
 
     @Test
     public void aPredicateWithATypeThatDoesNotSortLikeItsValuesIsReadWhole() {
-        for (final String predicate : List.of("urn:mix", "urn:str")) {
-            final Read read = read(repository(true, true, false), "SELECT ?s WHERE { ?s <" + predicate + "> ?o FILTER(?o > 60) }");
-            assertFalse(read.narrowed, predicate + ": " + read.plan);
-        }
+        final Read mix = read(repository(true, true, false), "SELECT ?s WHERE { ?s <urn:mix> ?o FILTER(?o > 60) }");
+        assertFalse(mix.narrowed, "urn:mix: " + mix.plan);
+        // urn:str mixes xsd:integer with disjoint xsd:string, which can never match a numeric
+        // comparison, so the xsd:integer range still narrows with exact row parity.
+        final String strQuery = "SELECT ?s WHERE { ?s <urn:str> ?o FILTER(?o > 60) }";
+        final Read strNarrowed = read(repository(true, true, false), strQuery);
+        final Read strFull = read(repository(true, false, false), strQuery);
+        assertTrue(strNarrowed.narrowed, "urn:str: " + strNarrowed.plan);
+        assertEquals(strFull.rows, strNarrowed.rows);
         final Read dates = read(repository(true, true, false),
                 "SELECT ?s WHERE { ?s <urn:t> ?o FILTER(?o > \"2020-01-01T00:00:00Z\"^^<" + XSD + "dateTime>) }");
         assertTrue(dates.narrowed, dates.plan);

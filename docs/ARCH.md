@@ -2890,6 +2890,8 @@ Also part of the base ([section 11](#11-statistics-and-join-ordering)):
 
 A selective condition now drives its star: `class-value` reads the results above 60 (about 925 cells) and looks up their property and type, 1,849 lookups instead of 56,178, 26 times faster on Accumulo. Range queries are 5 to 36 times faster on Accumulo.
 
+**Disjoint-datatype pruning (2026-12-25):** `ValueRanges.Bounds.ranges` now skips datatypes provably non-comparable with the filter's family (e.g. `xsd:string`, `rdf:langString`, `xsd:boolean`, `xsd:anyURI`, and cross-family temporal/numeric XSD types, while staying conservative on unknown types, `xsd:decimal`, `""` fallback markers, and `xsd:date` vs `xsd:dateTime`). Mixed string+numeric predicates now narrow their numeric ranges instead of falling back to a full scan, and predicates whose objects hold only disjoint types produce an empty `ValueRangePattern` (driving the join first with zero storage scans). Measured on WatDiv SF1000 (`109.1M` statements, `A09-range-sort` filtering `gr:price` strings with numeric bounds): **`159.6 → 0.9 ms` (177× faster)**, verified by `ValueRangesTest` and `ValueRangeIT`.
+
 **Cost:** one more `eval` cell per single-statement insert, and nearly nothing in bulk (about 45 predicates times one or two datatypes per call on the loader's data); one marker read per predicate and query.
 
 #### 20.3.6 A counted estimate for a value range (O25)
@@ -3494,6 +3496,8 @@ The second pair ran alongside integration tests. Both pairs show a wall-time gai
 **Measured** (WatDiv): the complex queries about 21 % faster, C3 38 % (1,001–1,109 → 645 ms); the small queries unchanged.
 
 **Cost:** memory peaks at 1.7 GB instead of about 0.4 GB. So `compare.sh` passes `-Xms` equal to `-Xmx` (`TRIPATHA_MIN_HEAP`), and the README tells servers to do the same. The Docker image keeps no fixed minimum, so small containers still start.
+
+**High concurrency at 100M+ triples (2026-12-25, WatDiv SF1000, `109.1M` statements, 95 comparable queries, `-Xmx6g -Xms6g`):** under heavy multi-client load, native-image's stop-the-world Serial GC caps scaling (`1c 13.6 → 8c 22.7 → 32c 24.9 req/s`, `p50 592 ms`, `p95 4,368 ms`, `0` errors). Running the same `tripatha.standalone` JAR on the JVM with G1GC (`-XX:+UseG1GC`) more than doubled 32-client throughput to **`51.0 req/s`** (`+105%`, `8c 37.3 req/s`), cutting `p50` `3.2×` (`184.5 ms`) and `p95` `2.1×` (`2,124 ms`, ahead of QLever `2,259 ms`, Fuseki `10,702 ms`, and Oxigraph `16,742 ms`). Use the native executable for instant startup / low-memory / low-concurrency deployments, and the JVM with G1GC for high-concurrency (`≥8` clients) single-instance serving.
 
 Details: [section 17.4](#174-running-it).
 

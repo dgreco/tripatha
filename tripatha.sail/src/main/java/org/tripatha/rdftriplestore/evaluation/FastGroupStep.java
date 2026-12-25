@@ -19,11 +19,13 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.Set;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
 
@@ -125,19 +127,29 @@ final class FastGroupStep implements QueryEvaluationStep {
 
     private static AggSpec parseElem(final GroupElem elem, final QueryEvaluationContext context) {
         final AggregateOperator op = elem.getOperator();
-        if (op == null || op.isDistinct()) {
+        if (op == null) {
             return null;
         }
         final String outName = elem.getName();
         final BiConsumer<Value, MutableBindingSet> outSet = context != null ? context.setBinding(outName) : null;
         if (op instanceof Count count) {
             final ValueExpr arg = count.getArg();
+            if (count.isDistinct()) {
+                if (arg instanceof Var v && !v.hasValue()) {
+                    return new AggSpec(Kind.COUNT_DISTINCT_VAR, outSet, v.getName(),
+                            context != null ? context.getValue(v.getName()) : null, CastMode.NONE);
+                }
+                return null;
+            }
             if (arg == null) {
                 return new AggSpec(Kind.COUNT_ALL, outSet, null, null, CastMode.NONE);
             }
             if (arg instanceof Var v && !v.hasValue()) {
                 return new AggSpec(Kind.COUNT_VAR, outSet, v.getName(), context != null ? context.getValue(v.getName()) : null, CastMode.NONE);
             }
+            return null;
+        }
+        if (op.isDistinct()) {
             return null;
         }
         if (op instanceof Avg avg) {
@@ -525,7 +537,7 @@ final class FastGroupStep implements QueryEvaluationStep {
         return Double.parseDouble(s);
     }
 
-    enum Kind { COUNT_ALL, COUNT_VAR, SUM, AVG, MIN, MAX }
+    enum Kind { COUNT_ALL, COUNT_VAR, COUNT_DISTINCT_VAR, SUM, AVG, MIN, MAX }
 
     enum CastMode { NONE, FLOAT, DOUBLE }
 
@@ -549,10 +561,13 @@ final class FastGroupStep implements QueryEvaluationStep {
         private float floatSum;
         private double doubleSum;
         private Value extreme;
+        private Set<Value> distinct;
 
         Acc(final AggSpec spec) {
             this.spec = spec;
-            if (spec.cast == CastMode.FLOAT) {
+            if (spec.kind == Kind.COUNT_DISTINCT_VAR) {
+                this.distinct = new HashSet<>();
+            } else if (spec.cast == CastMode.FLOAT) {
                 this.mode = 3;
             } else if (spec.cast == CastMode.DOUBLE) {
                 this.mode = 4;
@@ -570,6 +585,12 @@ final class FastGroupStep implements QueryEvaluationStep {
             }
             if (spec.kind == Kind.COUNT_VAR) {
                 count++;
+                return;
+            }
+            if (spec.kind == Kind.COUNT_DISTINCT_VAR) {
+                if (distinct.add(v)) {
+                    count++;
+                }
                 return;
             }
             if (spec.kind == Kind.MIN) {
@@ -636,6 +657,16 @@ final class FastGroupStep implements QueryEvaluationStep {
         void merge(final Acc other, final ValueComparator vc) {
             if (spec.kind == Kind.COUNT_ALL || spec.kind == Kind.COUNT_VAR) {
                 count += other.count;
+                return;
+            }
+            if (spec.kind == Kind.COUNT_DISTINCT_VAR) {
+                if (other.distinct != null) {
+                    for (final Value v : other.distinct) {
+                        if (distinct.add(v)) {
+                            count++;
+                        }
+                    }
+                }
                 return;
             }
             if (spec.kind == Kind.MIN) {
@@ -776,7 +807,7 @@ final class FastGroupStep implements QueryEvaluationStep {
         }
 
         Value finish(final ValueFactory vf) {
-            if (spec.kind == Kind.COUNT_ALL || spec.kind == Kind.COUNT_VAR) {
+            if (spec.kind == Kind.COUNT_ALL || spec.kind == Kind.COUNT_VAR || spec.kind == Kind.COUNT_DISTINCT_VAR) {
                 return vf.createLiteral(BigInteger.valueOf(count));
             }
             if (spec.kind == Kind.MIN || spec.kind == Kind.MAX) {
