@@ -15,11 +15,11 @@
 # limitations under the License.
 #
 # Apples-to-apples live HTTP POST (application/n-triples) ingestion benchmark comparing Tripatha
-# (RocksDB standalone), Oxigraph, and Apache Jena Fuseki (TDB2) on the same slice of WatDiv SF100.
-# (QLever is omitted because qlever-index is offline-only.)
+# (RocksDB standalone), Oxigraph, Apache Jena Fuseki (TDB2), and OpenLink Virtuoso on the same
+# slice of WatDiv SF100. (QLever is omitted because qlever-index is offline-only.)
 #
 #   tripatha.loader/live-ingest-bench.sh [--triples 1000000] [--batch 100000]
-#                                        [--engines tripatha,oxigraph,fuseki] [--entity-index true|false]
+#                                        [--engines tripatha,oxigraph,fuseki,virtuoso] [--entity-index true|false]
 set -eu
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -27,7 +27,7 @@ ROOT="$(cd "$HERE/.." && pwd)"
 
 triples=1000000
 batch=100000
-engines=tripatha,oxigraph,fuseki
+engines=tripatha,oxigraph,fuseki,virtuoso
 entity_index=true
 scale=100
 while [ $# -gt 0 ]; do
@@ -64,11 +64,43 @@ FJAR="${FUSEKI_JAR:-/opt/homebrew/opt/fuseki/libexec/fuseki-server.jar}"
 TRIPATHA_BIN="${TRIPATHA_NATIVE:-$ROOT/tripatha.standalone/target/tripatha}"
 TRIPATHA_JAR="$(ls -t "$ROOT"/tripatha.standalone/target/tripatha-*-SNAPSHOT.jar "$ROOT"/tripatha.standalone/target/tripatha-[0-9]*.jar 2>/dev/null | grep -v original | head -n 1 || true)"
 
+virtuoso_tool() {
+  local name="$1" p
+  if [ -n "${VIRTUOSO_BIN:-}" ] && [ -x "$VIRTUOSO_BIN/$name" ]; then
+    printf '%s' "$VIRTUOSO_BIN/$name"; return 0
+  fi
+  for p in "/opt/homebrew/opt/virtuoso/bin/$name" "/usr/local/opt/virtuoso/bin/$name"; do
+    if [ -x "$p" ]; then printf '%s' "$p"; return 0; fi
+  done
+  if [ "$name" = "isql" ]; then
+    for p in isql-vt isql-v isql; do
+      if command -v "$p" >/dev/null 2>&1; then command -v "$p"; return 0; fi
+    done
+  elif command -v "$name" >/dev/null 2>&1; then
+    command -v "$name"; return 0
+  fi
+  echo "OpenLink Virtuoso $name not found (brew install virtuoso or set VIRTUOSO_BIN)" >&2
+  return 1
+}
+
+VBIN=""
+VISQL=""
+if has virtuoso; then
+  VBIN="$(virtuoso_tool virtuoso-t)"
+  VISQL="$(virtuoso_tool isql)"
+fi
+
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/tripatha-live-ingest.XXXXXX")"
 pid=""
+current_kind=""
+PORT_VIRTUOSO_SQL=17215
 cleanup() {
   if [ -n "$pid" ]; then
-    kill "$pid" 2>/dev/null || true
+    if [ "$current_kind" = "virtuoso" ] && [ -n "$VISQL" ]; then
+      "$VISQL" "127.0.0.1:$PORT_VIRTUOSO_SQL" dba dba exec="shutdown();" >/dev/null 2>&1 || kill "$pid" 2>/dev/null || true
+    else
+      kill "$pid" 2>/dev/null || true
+    fi
     wait "$pid" 2>/dev/null || true
   fi
   rm -rf "$tmp"
@@ -121,6 +153,67 @@ measure_engine() {
             > "$tmp/$kind-$mode.log" 2>&1 &
         fi
         pid=$! ;;
+      virtuoso)
+        port=7215
+        local vgraph="http://tripatha.org/bench/default"
+        local vmem="${VIRTUOSO_MEMORY_GB:-4}"
+        local nbuf=$((vmem * 120000))
+        local dbuf=$((vmem * 90000))
+        url="http://127.0.0.1:$port/sparql-graph-crud?graph-uri=http%3A%2F%2Ftripatha.org%2Fbench%2Fdefault"
+        qurl="http://127.0.0.1:$port/sparql"
+        cat > "$dir/virtuoso.ini" <<EOF
+[Database]
+DatabaseFile = $dir/virtuoso.db
+ErrorLogFile = $dir/virtuoso.log
+LockFile = $dir/virtuoso.lck
+TransactionFile = $dir/virtuoso.trx
+xa_persistent_file = $dir/virtuoso.pxa
+MaxCheckpointRemap = 20000
+Striping = 0
+TempStorage = TempDatabase
+
+[TempDatabase]
+DatabaseFile = $dir/virtuoso-temp.db
+TransactionFile = $dir/virtuoso-temp.trx
+MaxCheckpointRemap = 20000
+Striping = 0
+
+[Parameters]
+ServerPort = 127.0.0.1:$PORT_VIRTUOSO_SQL
+LiteMode = 0
+DisableUnixSocket = 1
+DisableTcpSocket = 0
+ServerThreads = 32
+CheckpointInterval = 60
+O_DIRECT = 0
+NumberOfBuffers = $nbuf
+MaxDirtyBuffers = $dbuf
+DirsAllowed = ., $dir
+
+[HTTPServer]
+ServerPort = 127.0.0.1:$port
+ServerRoot = $dir
+ServerThreads = 32
+MaxKeepAlives = 10
+Charset = UTF-8
+
+[URIQA]
+DynamicLocal = 0
+DefaultHost = 127.0.0.1:$port
+
+[SPARQL]
+ResultSetMaxRows = 10000000
+MaxQueryExecutionTime = 300
+DefaultGraph = $vgraph
+EOF
+        current_kind="virtuoso"
+        "$VBIN" +configfile "$dir/virtuoso.ini" +foreground > "$tmp/$kind-$mode.log" 2>&1 &
+        pid=$!
+        for _ in $(seq 1 120); do
+          if "$VISQL" "127.0.0.1:$PORT_VIRTUOSO_SQL" dba dba exec="status();" >/dev/null 2>&1; then break; fi
+          sleep 0.25
+        done
+        "$VISQL" "127.0.0.1:$PORT_VIRTUOSO_SQL" dba dba exec="DB.DBA.USER_GRANT_ROLE ('SPARQL', 'SPARQL_UPDATE');" >/dev/null 2>&1 || true ;;
     esac
     for _ in $(seq 1 120); do
       if curl -sf "${qurl}?query=ASK%7B%7D" >/dev/null 2>&1; then break; fi
@@ -136,7 +229,7 @@ measure_engine() {
       done
     fi
     t1="$(python3 -c 'import time; print(time.perf_counter())')"
-    cnt="$(curl -sf -H 'Accept: text/tab-separated-values' --data-urlencode 'query=SELECT (COUNT(*) AS ?c) WHERE { ?s ?p ?o }' "$qurl" | tail -n 1 | tr -d '"\r' | cut -d'^' -f1)"
+    cnt="$(curl -sf -H 'Accept: text/tab-separated-values, */*;q=0.1' --data-urlencode 'query=SELECT (COUNT(*) AS ?c) WHERE { ?s ?p ?o }' "$qurl" | tail -n 1 | tr -d '"\r' | cut -d'^' -f1)"
     if [ "$cnt" != "$actual" ]; then
       echo "ERROR: $label ($mode) count=$cnt, expected $actual" >&2
       exit 1
@@ -148,9 +241,14 @@ measure_engine() {
     else
       t_bat="$dt"; r_bat="$rate"
     fi
-    kill "$pid" 2>/dev/null || true
+    if [ "$kind" = "virtuoso" ] && [ -n "$VISQL" ]; then
+      "$VISQL" "127.0.0.1:$PORT_VIRTUOSO_SQL" dba dba exec="shutdown();" >/dev/null 2>&1 || kill "$pid" 2>/dev/null || true
+    else
+      kill "$pid" 2>/dev/null || true
+    fi
     wait "$pid" 2>/dev/null || true
     pid=""
+    current_kind=""
   done
   printf "| %-28s | %12s | %14s | %12s | %14s |\n" "$label" "$t_one" "$r_one" "$t_bat" "$r_bat"
 }
@@ -163,4 +261,7 @@ if has oxigraph; then
 fi
 if has fuseki; then
   measure_engine "Apache Jena Fuseki (TDB2)" fuseki
+fi
+if has virtuoso; then
+  measure_engine "OpenLink Virtuoso" virtuoso
 fi

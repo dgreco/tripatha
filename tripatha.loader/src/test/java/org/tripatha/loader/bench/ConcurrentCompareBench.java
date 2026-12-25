@@ -39,8 +39,9 @@ import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Multi-client HTTP concurrency benchmark against a single running SPARQL endpoint (Tripatha,
- * QLever, or Oxigraph). Runs closed-loop workers at each concurrency level (e.g. 1, 8, 32) over a
- * directory of {@code .rq} files and reports QPS, p50/p95/p99 latency, errors, and peak RSS.
+ * QLever, Oxigraph, Fuseki, or Virtuoso). Runs closed-loop workers at each concurrency level
+ * (e.g. 1, 8, 32) over a directory of {@code .rq} files and reports QPS, p50/p95/p99 latency,
+ * errors, and peak RSS.
  */
 public final class ConcurrentCompareBench {
     private record Query(String name, String sparql, boolean graph) {
@@ -153,7 +154,9 @@ public final class ConcurrentCompareBench {
                             final HttpRequest req = HttpRequest.newBuilder(ep)
                                     .timeout(Duration.ofSeconds(toSec))
                                     .header("Content-Type", "application/sparql-query; charset=utf-8")
-                                    .header("Accept", q.graph() ? "application/n-triples" : "text/tab-separated-values")
+                                    .header("Accept", q.graph()
+                                            ? "application/n-triples, */*;q=0.1"
+                                            : "text/tab-separated-values, */*;q=0.1")
                                     .POST(HttpRequest.BodyPublishers.ofString(q.sparql(), StandardCharsets.UTF_8))
                                     .build();
                             final HttpResponse<InputStream> resp = http.send(req, HttpResponse.BodyHandlers.ofInputStream());
