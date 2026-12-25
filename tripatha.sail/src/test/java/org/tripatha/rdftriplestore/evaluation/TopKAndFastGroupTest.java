@@ -211,6 +211,35 @@ class TopKAndFastGroupTest {
         assertEquals(expected, actual, "Mismatch for query:\n" + sparql);
     }
 
+    @Test
+    void fastGroupCountDistinctAndHavingParity() {
+        final Model m = new LinkedHashModel();
+        final IRI grp = VF.createIRI("urn:grp");
+        final IRI item = VF.createIRI("urn:item");
+        for (int i = 0; i < 6; i++) {
+            final IRI s = VF.createIRI("urn:s" + i);
+            final IRI g = VF.createIRI("urn:g" + (i % 2));
+            m.add(s, grp, g);
+            // Duplicate items inside the same group so COUNT(?x) != COUNT(DISTINCT ?x)
+            m.add(s, item, VF.createIRI("urn:item" + (i % 3)));
+            if (i % 2 == 0) {
+                m.add(s, item, VF.createIRI("urn:item0"));
+            }
+        }
+        // Unbound ?x in a group via OPTIONAL
+        m.add(VF.createIRI("urn:s99"), grp, VF.createIRI("urn:g2"));
+
+        assertParity(m, """
+                SELECT ?g (COUNT(?s) AS ?rows) (COUNT(DISTINCT ?x) AS ?distinctItems) WHERE {
+                  ?s <urn:grp> ?g .
+                  OPTIONAL { ?s <urn:item> ?x }
+                }
+                GROUP BY ?g
+                HAVING (COUNT(?s) > 1)
+                ORDER BY DESC(?rows) ?g
+                """);
+    }
+
     private static List<BindingSet> collect(final CloseableIteration<BindingSet> it) {
         final List<BindingSet> out = new ArrayList<>();
         try (it) {
