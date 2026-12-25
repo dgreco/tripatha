@@ -302,10 +302,16 @@ final class RocksDatabase {
 
     /**
      * Options for writing an SST file ingested directly into the bottommost level: ZSTD level 1
-     * with a 16 KB per-SST trained dictionary and 16 KB blocks (O57). Caller must close.
+     * with a 16 KB per-SST trained dictionary and 4 KB blocks (O57), without attaching the DB's
+     * shared LRU block cache so parallel {@code SstFileWriter}s never pollute the cache with
+     * {@code CompressionDictionaryBuildingBuffer} entries. Caller must close.
      */
     org.rocksdb.Options sstOptions() {
         final org.rocksdb.Options opts = new org.rocksdb.Options(dbOptions, familyOptions);
+        opts.setTableFormatConfig(new BlockBasedTableConfig()
+                .setFormatVersion(5)
+                .setBlockSize(4L * 1024)
+                .setNoBlockCache(true));
         opts.setCompressionType(CompressionType.ZSTD_COMPRESSION);
         try (CompressionOptions co = new CompressionOptions()
                 .setLevel(1)
