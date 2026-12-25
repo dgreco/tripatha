@@ -46,9 +46,11 @@ import org.tripatha.store.trace.StoreTrace;
  * staying well within GraalVM Native Image Serial GC young-gen budgets.
  */
 public final class AdaptivePredicateCache {
-    /** Maximum {@code PO} cardinality eligible for a small-PO semi-join hash set (O55b). */
+    /** Small {@code PO} cardinality threshold using {@code poCard / lookupCost} trigger (O55b). */
+    static final long SMALL_SEMIJOIN_CARD = 20_000L;
+    /** Maximum {@code PO} cardinality eligible for a semi-join hash set (requires {@code poCard / 2} probes above {@value #SMALL_SEMIJOIN_CARD}). */
     static final long MAX_SEMIJOIN_CARD = 250_000L;
-    /** Hard scan cap if drifted stats underestimate a small-PO semi-join. */
+    /** Hard scan cap if drifted stats underestimate a semi-join. */
     static final long MAX_SEMIJOIN_SCAN = 350_000L;
     /** Sentinel returned by {@link #lookupRaw} when a pattern is covered but has zero matches. */
     public static final Object NO_MATCH = new Object();
@@ -190,7 +192,9 @@ public final class AdaptivePredicateCache {
             return;
         }
         final int probes = semiJoinProbes.computeIfAbsent(pk, k -> new AtomicInteger()).addAndGet(deltaProbes);
-        final long threshold = Math.max(256L, poCard / lookupCost);
+        final long threshold = poCard <= SMALL_SEMIJOIN_CARD
+                ? Math.max(256L, poCard / lookupCost)
+                : Math.max(256L, poCard / 2L);
         if (probes < threshold) {
             return;
         }
