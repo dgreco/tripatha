@@ -47,9 +47,9 @@ import org.tripatha.store.trace.StoreTrace;
  */
 public final class AdaptivePredicateCache {
     /** Maximum {@code PO} cardinality eligible for a small-PO semi-join hash set (O55b). */
-    static final long MAX_SEMIJOIN_CARD = 20_000L;
+    static final long MAX_SEMIJOIN_CARD = 250_000L;
     /** Hard scan cap if drifted stats underestimate a small-PO semi-join. */
-    static final long MAX_SEMIJOIN_SCAN = 40_000L;
+    static final long MAX_SEMIJOIN_SCAN = 350_000L;
     /** Sentinel returned by {@link #lookupRaw} when a pattern is covered but has zero matches. */
     public static final Object NO_MATCH = new Object();
 

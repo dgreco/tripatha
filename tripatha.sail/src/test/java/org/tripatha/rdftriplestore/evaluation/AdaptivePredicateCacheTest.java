@@ -54,7 +54,7 @@ class AdaptivePredicateCacheTest {
                 return 4_000L; // threshold = max(256, 4000 / 8) = 500
             }
             if (P_COUNTRY.equals(predicate) && O_BIG.equals(object)) {
-                return 28_500L; // exceeds MAX_SEMIJOIN_CARD (20,000) -> never scanned
+                return 300_000L; // exceeds MAX_SEMIJOIN_CARD (250,000) -> never scanned
             }
             return -1L;
         };
