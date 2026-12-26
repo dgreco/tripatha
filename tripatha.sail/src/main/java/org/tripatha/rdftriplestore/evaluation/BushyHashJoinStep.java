@@ -53,15 +53,28 @@ final class BushyHashJoinStep implements QueryEvaluationStep {
         return t;
     });
 
+    /** Maximum distinct build-side keys for {@code O58b} reverse-probe into the left branch. */
+    private static final int REVERSE_PROBE_MAX_KEYS = 100_000;
+
     private final QueryEvaluationStep left;
     private final QueryEvaluationStep right;
+    private final QueryEvaluationStep leftReverse;
+    private final ThreadLocal<List<BindingSet>> reverseKeys;
     private final String joinVar;
     private final QueryEvaluationContext context;
 
     BushyHashJoinStep(final QueryEvaluationStep left, final QueryEvaluationStep right,
             final String joinVar, final QueryEvaluationContext context) {
+        this(left, right, null, null, joinVar, context);
+    }
+
+    BushyHashJoinStep(final QueryEvaluationStep left, final QueryEvaluationStep right,
+            final QueryEvaluationStep leftReverse, final ThreadLocal<List<BindingSet>> reverseKeys,
+            final String joinVar, final QueryEvaluationContext context) {
         this.left = left;
         this.right = right;
+        this.leftReverse = leftReverse;
+        this.reverseKeys = reverseKeys;
         this.joinVar = joinVar;
         this.context = context;
     }
@@ -130,6 +143,33 @@ final class BushyHashJoinStep implements QueryEvaluationStep {
 
         @SuppressWarnings("unchecked")
         private void startAndAwaitBuild() {
+            if (leftReverse != null && reverseKeys != null) {
+                // O58b: build the selective right side directly first. When its distinct key set is
+                // bounded (<= REVERSE_PROBE_MAX_KEYS), reverse-probe the left branch using only
+                // those keys so the left branch's hub scan is bypassed completely.
+                final Map<Value, Object> map = buildRightInline();
+                buildMap = map;
+                if (closed || map.isEmpty()) {
+                    return;
+                }
+                if (map.size() <= REVERSE_PROBE_MAX_KEYS) {
+                    final List<BindingSet> keyRows = new ArrayList<>(map.size());
+                    for (final Value k : map.keySet()) {
+                        final MutableBindingSet bs = context.createBindingSet(initialBindings);
+                        bs.setBinding(joinVar, k);
+                        keyRows.add(bs);
+                    }
+                    reverseKeys.set(keyRows);
+                    try {
+                        leftIter = leftReverse.evaluate(initialBindings);
+                    } finally {
+                        reverseKeys.remove();
+                    }
+                    return;
+                }
+                leftIter = left.evaluate(initialBindings);
+                return;
+            }
             final Trace trace = StoreTrace.current();
             final String why = trace == null ? "" : trace.reason();
             final String reason = (why.isEmpty() ? "" : why + " › ") + "bushy hash join (O58): build side on ?" + joinVar;
@@ -138,41 +178,7 @@ final class BushyHashJoinStep implements QueryEvaluationStep {
                     if (closed) {
                         return Map.of();
                     }
-                    final CloseableIteration<BindingSet> it = right.evaluate(initialBindings);
-                    rightIter.set(it);
-                    if (closed) {
-                        it.close();
-                        return Map.of();
-                    }
-                    final Map<Value, Object> map = new HashMap<>(256);
-                    long seen = 0L;
-                    try {
-                        while (!closed && it.hasNext()) {
-                            if ((++seen & 0x3FFL) == 0L && Thread.currentThread().isInterrupted()) {
-                                throw new QueryInterruptedException("Query interrupted during bushy hash build");
-                            }
-                            final BindingSet r = it.next();
-                            final Value k = r.getValue(joinVar);
-                            if (k == null) {
-                                continue;
-                            }
-                            final Object prev = map.putIfAbsent(k, r);
-                            if (prev != null) {
-                                if (prev instanceof List<?> list) {
-                                    ((List<BindingSet>) list).add(r);
-                                } else {
-                                    final List<BindingSet> multi = new ArrayList<>(4);
-                                    multi.add((BindingSet) prev);
-                                    multi.add(r);
-                                    map.put(k, multi);
-                                }
-                            }
-                        }
-                    } finally {
-                        rightIter.compareAndSet(it, null);
-                        it.close();
-                    }
-                    return map;
+                    return buildRightInline();
                 }
             });
             buildTask.set(task);
@@ -182,11 +188,8 @@ final class BushyHashJoinStep implements QueryEvaluationStep {
                 return;
             }
             BUILD_THREADS.execute(task);
-            // Open and prime the left (probe) branch concurrently while the right (build) branch runs!
             leftIter = left.evaluate(initialBindings);
             if (!closed) {
-                // Calling hasNext() primes the first EntityPrefetch/BatchedJoin window of the left branch
-                // in parallel with the right branch's build scans.
                 final boolean leftHasRows = leftIter.hasNext();
                 if (!leftHasRows) {
                     cancelBuild();
@@ -195,6 +198,45 @@ final class BushyHashJoinStep implements QueryEvaluationStep {
                 }
             }
             buildMap = awaitBuild(task);
+        }
+
+        @SuppressWarnings("unchecked")
+        private Map<Value, Object> buildRightInline() {
+            final CloseableIteration<BindingSet> it = right.evaluate(initialBindings);
+            rightIter.set(it);
+            if (closed) {
+                it.close();
+                return Map.of();
+            }
+            final Map<Value, Object> map = new HashMap<>(256);
+            long seen = 0L;
+            try {
+                while (!closed && it.hasNext()) {
+                    if ((++seen & 0x3FFL) == 0L && Thread.currentThread().isInterrupted()) {
+                        throw new QueryInterruptedException("Query interrupted during bushy hash build");
+                    }
+                    final BindingSet r = it.next();
+                    final Value k = r.getValue(joinVar);
+                    if (k == null) {
+                        continue;
+                    }
+                    final Object prev = map.putIfAbsent(k, r);
+                    if (prev != null) {
+                        if (prev instanceof List<?> list) {
+                            ((List<BindingSet>) list).add(r);
+                        } else {
+                            final List<BindingSet> multi = new ArrayList<>(4);
+                            multi.add((BindingSet) prev);
+                            multi.add(r);
+                            map.put(k, multi);
+                        }
+                    }
+                }
+            } finally {
+                rightIter.compareAndSet(it, null);
+                it.close();
+            }
+            return map;
         }
 
         private Map<Value, Object> awaitBuild(final FutureTask<Map<Value, Object>> task) {
