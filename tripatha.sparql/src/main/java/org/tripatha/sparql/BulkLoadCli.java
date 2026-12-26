@@ -25,6 +25,7 @@ import java.io.PipedOutputStream;
 import java.io.PrintStream;
 import java.io.StringReader;
 import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Locale;
@@ -33,15 +34,22 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.zip.GZIPInputStream;
 
+import org.eclipse.rdf4j.model.BNode;
+import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Statement;
+import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.rio.RDFFormat;
+import org.eclipse.rdf4j.rio.RDFHandlerException;
 import org.eclipse.rdf4j.rio.RDFParseException;
 import org.eclipse.rdf4j.rio.RDFParser;
-import org.eclipse.rdf4j.rio.RDFWriter;
 import org.eclipse.rdf4j.rio.Rio;
 import org.eclipse.rdf4j.rio.helpers.AbstractRDFHandler;
 import org.eclipse.rdf4j.rio.helpers.BasicParserSettings;
+import org.eclipse.rdf4j.rio.helpers.NTriplesUtil;
 import org.tripatha.api.domain.RyaIRI;
 import org.tripatha.api.domain.RyaStatement;
 import org.tripatha.api.resolver.RdfToRyaConversions;
@@ -144,8 +152,7 @@ final class BulkLoadCli {
                 final RDFParser parser = Rio.createParser(format);
                 parser.getParserConfig().set(BasicParserSettings.VERIFY_URI_SYNTAX, false);
                 parser.getParserConfig().set(BasicParserSettings.VERIFY_LANGUAGE_TAGS, false);
-                final RDFWriter writer = Rio.createWriter(wireFormat, out);
-                parser.setRDFHandler(writer);
+                parser.setRDFHandler(new FastNQuadsHandler(out, format.supportsContexts()));
                 parser.parse(in, opts.file.toUri().toString());
             } catch (final Throwable t) {
                 parseError.set(t);
@@ -197,6 +204,173 @@ final class BulkLoadCli {
             return RDFFormat.RDFXML;
         }
         return RDFFormat.NTRIPLES;
+    }
+
+    /**
+     * Low-allocation N-Triples / N-Quads encoder writing directly into a byte buffer, avoiding
+     * RDF4J {@code NTriplesWriter}'s per-statement {@code Writer}/{@code CharsetEncoder} overhead
+     * when piping Turtle / TriG / RDF-XML into {@link FastBulkFileLoader#bulkLoadStream}.
+     */
+    private static final class FastNQuadsHandler extends AbstractRDFHandler {
+        private final OutputStream out;
+        private final boolean writeContexts;
+        private final byte[] buf = new byte[1 << 18];
+        private int pos;
+
+        FastNQuadsHandler(final OutputStream out, final boolean writeContexts) {
+            this.out = out;
+            this.writeContexts = writeContexts;
+        }
+
+        @Override
+        public void handleStatement(final Statement st) throws RDFHandlerException {
+            try {
+                writeResource(st.getSubject());
+                writeByte(' ');
+                writeIri(st.getPredicate());
+                writeByte(' ');
+                writeValue(st.getObject());
+                if (writeContexts && st.getContext() != null) {
+                    writeByte(' ');
+                    writeResource(st.getContext());
+                }
+                writeByte(' ');
+                writeByte('.');
+                writeByte('\n');
+            } catch (final IOException e) {
+                throw new RDFHandlerException(e);
+            }
+        }
+
+        @Override
+        public void endRDF() throws RDFHandlerException {
+            try {
+                flush();
+            } catch (final IOException e) {
+                throw new RDFHandlerException(e);
+            }
+        }
+
+        private void writeResource(final Resource r) throws IOException {
+            if (r instanceof IRI iri) {
+                writeIri(iri);
+            } else if (r instanceof BNode b) {
+                writeAscii("_:");
+                writeUtf8(b.getID());
+            } else {
+                writeUtf8(NTriplesUtil.toNTriplesString(r));
+            }
+        }
+
+        private void writeIri(final IRI iri) throws IOException {
+            writeByte('<');
+            writeUtf8(iri.stringValue());
+            writeByte('>');
+        }
+
+        private void writeValue(final Value v) throws IOException {
+            if (v instanceof IRI iri) {
+                writeIri(iri);
+            } else if (v instanceof Literal lit) {
+                writeByte('"');
+                writeEscapedLiteral(lit.getLabel());
+                writeByte('"');
+                final var lang = lit.getLanguage();
+                if (lang.isPresent()) {
+                    writeByte('@');
+                    writeUtf8(lang.get());
+                } else {
+                    final IRI dt = lit.getDatatype();
+                    if (dt != null && !XSD.STRING.equals(dt)) {
+                        writeByte('^');
+                        writeByte('^');
+                        writeIri(dt);
+                    }
+                }
+            } else if (v instanceof BNode b) {
+                writeAscii("_:");
+                writeUtf8(b.getID());
+            } else {
+                writeUtf8(NTriplesUtil.toNTriplesString(v));
+            }
+        }
+
+        private void writeEscapedLiteral(final String s) throws IOException {
+            final int n = s.length();
+            for (int i = 0; i < n; i++) {
+                final char c = s.charAt(i);
+                if (c < 0x80) {
+                    switch (c) {
+                        case '\\' -> { writeByte('\\'); writeByte('\\'); }
+                        case '"' -> { writeByte('\\'); writeByte('"'); }
+                        case '\n' -> { writeByte('\\'); writeByte('n'); }
+                        case '\r' -> { writeByte('\\'); writeByte('r'); }
+                        case '\t' -> { writeByte('\\'); writeByte('t'); }
+                        default -> writeByte(c);
+                    }
+                } else {
+                    writeUtf8(s.substring(i, i + 1));
+                }
+            }
+        }
+
+        private void writeAscii(final String s) throws IOException {
+            final int n = s.length();
+            if (pos + n > buf.length) {
+                flush();
+            }
+            for (int i = 0; i < n; i++) {
+                buf[pos++] = (byte) s.charAt(i);
+            }
+        }
+
+        private void writeUtf8(final String s) throws IOException {
+            final int n = s.length();
+            boolean ascii = true;
+            for (int i = 0; i < n; i++) {
+                if (s.charAt(i) >= 0x80) {
+                    ascii = false;
+                    break;
+                }
+            }
+            if (ascii) {
+                if (pos + n > buf.length) {
+                    flush();
+                    if (n > buf.length) {
+                        out.write(s.getBytes(StandardCharsets.UTF_8));
+                        return;
+                    }
+                }
+                for (int i = 0; i < n; i++) {
+                    buf[pos++] = (byte) s.charAt(i);
+                }
+            } else {
+                final byte[] bytes = s.getBytes(StandardCharsets.UTF_8);
+                if (pos + bytes.length > buf.length) {
+                    flush();
+                    if (bytes.length > buf.length) {
+                        out.write(bytes);
+                        return;
+                    }
+                }
+                System.arraycopy(bytes, 0, buf, pos, bytes.length);
+                pos += bytes.length;
+            }
+        }
+
+        private void writeByte(final int b) throws IOException {
+            if (pos == buf.length) {
+                flush();
+            }
+            buf[pos++] = (byte) b;
+        }
+
+        private void flush() throws IOException {
+            if (pos > 0) {
+                out.write(buf, 0, pos);
+                pos = 0;
+            }
+        }
     }
 
     private static Function<String, RyaStatement> rioLineFallback(final RDFFormat format) {
