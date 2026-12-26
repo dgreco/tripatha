@@ -2488,6 +2488,7 @@ Each optimization has a short tag, such as `O26`, by which the code, the commit 
 | 20.3.22 | Adaptive PO/SPO hash anti-join/semi-join (`BatchedExistsFilterStep`), Yan & Larson eager partial `GROUP BY`, and direct chain join | O54 | [12.4](#124-evaluation-of-the-plan), [13.5](#135-entity-prefetch-a-chain-of-joins-at-once) |
 | 20.3.23 | Cost-based text cardinality (`TextCounts`) and calibrated small-PO / predicate-only adaptive caches (`AdaptivePredicateCache`) | O55 | [11.2](#112-how-a-patterns-cardinality-is-estimated), [12.3](#123-the-optimizer-pipeline), [16.4](#164-how-a-search-query-runs) |
 | 20.3.24 | Parallel bushy hash join + build-side reverse-probe (`BushyHashJoinOptimizer`, `BushyHashJoinStep`) | O58, O58b | [12.3](#123-the-optimizer-pipeline) |
+| 20.3.25 | Adaptive two-stage selective inner-filter prefetch (`EntityPrefetchStep`) | O59 | [13.5](#135-entity-prefetch-a-chain-of-joins-at-once) |
 | **20.4** | **Stars: merged, then intersected in the servers** | | |
 | 20.4.1 | Merge joins | O22 | [13.6](#136-merge-joins-a-stars-constant-patterns-intersected) |
 | 20.4.2 | Slices, and subjects only | O24 | [13.6](#136-merge-joins-a-stars-constant-patterns-intersected) |
@@ -3305,6 +3306,25 @@ With `query.join.mergeratio=35` (Accumulo's default `lookupCost`) on 10M RocksDB
 - **WatDiv SF1000 (`109.1M`, `4.00 GB`, loaded in `197 s`):** overall 100/100 geo-mean **`8.0 ms`** vs QLever `12.3 ms` (**`1.55×` faster** — Linear `3.7 vs 4.6 ms`, Star `2.5 vs 6.7 ms`, Snowflake `7.0 vs 16.0 ms`); **`C2` dropped `818–890 ms → 612–653 ms` (O58) → `362.7–392.9 ms` (O58b, `2.3×` faster than baseline)**, `C3` (`4.29M` rows) in **`3.13 s`** (`1.37M rows/s`).
 
 **Verified:** `BushyHashJoinOptimizerTest` (including reverse-probe unit test), all `128/128` `tripatha.sail` unit tests, all `258/258` `tripatha.sail` RocksDB ITs, and 100/100 WatDiv SF100 & SF1000 exact parity.
+
+#### 20.3.25 Adaptive two-stage selective inner-filter prefetch (O59)
+
+**The problem.** In selective star queries (`WatDiv S3`, `C1`, `C2`'s inner `User → Purchase` star, `BSBM B01`), `EntityPrefetchStep` batches all patterns of an `EntityChain` in one round-trip for every driver row in the window. When a leading inner-join filter — a `CountedPattern` (`?s <p> ?unused`, e.g., `C1`'s `text` and `contentRating`, ~9% survival) or a ground-object check (`?s <p> <o>`, e.g., `S3`'s `rdf:type ProductCategory11`, 0% survival; `B01`'s `country = JP`, ~9% survival) — eliminates most rows, fetching sibling `StatementPattern`s (`hasReview`, `caption`, `hasGenre`, `rdf:type ?productType`) in the same batch wastes 80–100% of those `SPO` lookups and cell decodings before `AdaptivePredicateCache` even triggers.
+
+**How it works (`EntityPrefetchStep`, `BatchedJoinStep.LookupExtractor`, `StoreTripleSource.Batch`):**
+- Computes `stagePrefix`: the leading prefix of inner-join extractors in the `EntityChain` that are cheap selective filters (`CountedPattern` or ground-object `StatementPattern` without context vars) followed by at least one non-filter pattern.
+- For windows of `>= 16` rows while `stagingEnabled` is true:
+  1. **Stage 1:** Fetches only `extractors[0 .. stagePrefix - 1]` (updating `AdaptivePredicateCache` probe counts and materializing `O55b`/`O55c` tables before sibling keys are ever built).
+  2. Filters the window's rows against Stage 1's results (`StoreTripleSource.matchesStageBatch`, checking `AdaptivePredicateCache`, `stageBatch`, and `O48b` query caches).
+  3. **Adaptive self-disabling:** If `>= 75%` of rows survive Stage 1, sets `stagingEnabled = false` so high-survival chains pay zero extra round-trip on subsequent windows.
+  4. **Stage 2:** Fetches `extractors[stagePrefix .. n - 1]` only for surviving rows (skipping Stage 2 completely when 0 rows survive, as in `S3`), and merges both into a single `StoreTripleSource.Batch` (`Batch.merge`, zero-copy when one side's map is empty).
+- Because `JoinIterator` evaluates `extractors[0 .. stagePrefix - 1]` first, eliminated rows short-circuit on the cached Stage-1 miss and never trigger unbatched fallback lookups for skipped Stage-2 patterns.
+
+**Measured (native PGO `-Xmx6g -Xms6g`, 12-core macOS NVMe, 100/100 exact parity with QLever):**
+- **WatDiv SF100 (`10.9M`):** overall 100/100 geo-mean dropped **`1.8 → 1.6 ms`** vs QLever `8.7 ms` (**`5.48×` faster** — new all-time record!); **Star `0.7 vs 5.5 ms`** (`S3` cut **`3.2 → 1.8–2.9 ms`**, up to **`3.04×` faster than QLever**), **Complex `33.0 vs 54.1 ms` (`1.64×` faster)** — `C1` **`12.1–12.3 ms`** (`1.64×` vs QLever), **`C2` `11.1–11.4 ms`** (**`3.14×` faster than QLever**, down from `15.6 ms`!).
+- **BSBM BI (`10.1M`, 37 comparable queries vs QLever):** **`38.8 vs 36.5 ms`** (`B01` cut `162.4 → 139.4 ms`, `B04` `29.8 vs 754.7 ms` = `25.3×` faster, `B02` `8.6 vs 87.2 ms` = `10.2×` faster, `40/40` solved while QLever OOMs on `B04-03`).
+
+**Verified:** `EntityPrefetchIT.twoStageSelectiveFilterPrefetchSkipsDeadSiblingLookups`, all `128/128` `tripatha.sail` unit tests, all `259/259` `tripatha.sail` RocksDB ITs, and 100/100 WatDiv SF100 + BSBM BI parity.
 
 ### 20.4 Stars: merged, then intersected in the servers
 
