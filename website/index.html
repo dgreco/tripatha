@@ -387,12 +387,12 @@ footer a:hover { color: var(--fg); }
           <p class="winner" id="d-winner"></p>
         </div>
       </div>
-      <p class="score-note" style="margin-top: 22px; max-width: 78ch">Measured on 2026-12-25 on <span style="font-family: var(--mono)">v1.2.19</span> (Oracle GraalVM 25 PGO native binary, native bulk-load in 15 s), one engine at a time on one machine (12 cores, 26 GB, macOS, NVMe): the median of 10 timed runs (after 3 warm-up runs) to the last byte of a TSV result over HTTP, with a warm cache. All five engines held the same 10,901,897 unique statements, and every query (100/100) returned the exact same rows on all five. <a href="https://github.com/dgreco/tripatha#benchmarks">The full report, and how to run it yourself</a>.</p>
+      <p class="score-note" style="margin-top: 22px; max-width: 78ch">Measured on 2026-12-25 on <span style="font-family: var(--mono)">v1.2.19</span> (Oracle GraalVM 25 PGO native binary, native bulk-load in 15 s), one engine at a time on one machine (12 cores, 26 GB, macOS, NVMe): the median of 10 timed runs (after 3 warm-up runs) to the last byte of a TSV result over HTTP, with a warm cache. All five engines held the same 10,901,897 unique statements, and every query (100/100) returned the exact same rows on all five. On <span style="font-family: var(--mono)">v1.2.23</span> (<code>O55c</code>+<code>O55d</code>), Tripatha reaches <strong>1.8 ms</strong> vs QLever <code>8.6 ms</code> (<strong>4.91× faster</strong>) and beats QLever on every shape including Complex (<code>46.1 vs 53.6 ms</code>). <a href="https://github.com/dgreco/tripatha#benchmarks">The full report, and how to run it yourself</a>.</p>
 
       <div class="section-head" style="margin-top: 48px">
         <p class="eyebrow">WatDiv · scale factor 1000 · 109,135,460 statements (10× scale · all 5 engines)</p>
         <h3 style="font-size: var(--step-2); font-weight: 600; letter-spacing: -0.02em; margin-top: 4px">Ahead of Fuseki, QLever and Oxigraph at 109M triples — and 100/100 exact.</h3>
-        <p>At 10× scale on the same 26 GB laptop, Tripatha's standalone native executable bulk-loads 109.9M triples directly into RocksDB SSTs in <strong>282 s</strong> (<code>4.00 GB</code> on disk including entity index and stats — <strong>3× smaller</strong> than Oxigraph's <code>12.19 GB</code> and Fuseki's <code>12.21 GB</code>, and <strong>5.1× faster</strong> to load than Fuseki's <code>1,443 s</code>).</p>
+        <p>At 10× scale on the same 26 GB laptop, Tripatha <span style="font-family: var(--mono)">v1.2.23</span> bulk-loads 109.8M triples directly into RocksDB SSTs in <strong>195 s</strong> (<code>563k stmts/s</code>, <code>4.00 GB</code> on disk including entity index and stats — <strong>faster to load than Virtuoso's <code>222 s</code></strong>, <strong>3× smaller</strong> than Oxigraph's <code>12.19 GB</code> and Fuseki's <code>12.21 GB</code>, and <strong>7.4× faster</strong> to load than Fuseki's <code>1,443 s</code>; across all 100 queries including <code>C3</code>, Tripatha leads QLever <code>8.7 vs 11.9 ms</code>, <strong>1.37× faster</strong>).</p>
       </div>
 
       <div class="race" id="race-100m">
@@ -429,7 +429,7 @@ footer a:hover { color: var(--fg); }
         </article>
       </div>
       <div class="legend" aria-hidden="true">
-        <span><i style="background: var(--ember)"></i>Tripatha (native PGO, -Xmx6g · 282 s · 4.00 GB)</span>
+        <span><i style="background: var(--ember)"></i>Tripatha (native PGO, -Xmx6g · 195 s on v1.2.23 · 4.00 GB)</span>
         <span><i style="background: var(--rose)"></i>Virtuoso 7.2.17 (6G · 222 s · 2.77 GB)</span>
         <span><i style="background: var(--teal)"></i>Fuseki 6.4.0 (TDB2, -Xmx6g · 1,443 s · 12.21 GB)</span>
         <span><i style="background: var(--indigo)"></i>Oxigraph 0.5.14 (345 s · 12.19 GB)</span>
