@@ -22,7 +22,7 @@ under the License.
 
     <groupId>org.tripatha</groupId>
     <artifactId>tripatha</artifactId>
-    <version>1.2.25</version>
+    <version>1.2.26-SNAPSHOT</version>
     <packaging>pom</packaging>
 
     <name>Tripatha</name>
