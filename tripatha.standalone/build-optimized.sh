@@ -16,7 +16,7 @@
 #
 # Builds the endpoint's native executable with profile-guided optimization, at target/tripatha:
 #
-#   tripatha.standalone/build-optimized.sh [--triples 1M] [--skip-modules]
+#   tripatha.standalone/build-optimized.sh [--triples 1M] [--gc serial|g1] [--skip-modules]
 #
 # It needs Oracle GraalVM for JDK 25 (JAVA_HOME): GraalVM Community, which CI and the Docker image
 # use, has no profile-guided optimization, and its -O3 is its -O2. Oracle GraalVM is free to use
@@ -41,17 +41,36 @@ LOADER="$ROOT/tripatha.loader"
 PORT=7109
 
 triples=1M
+gc=serial
 modules=true
 while [ $# -gt 0 ]; do
   case "$1" in
     --triples) triples="$2"; shift ;;
     --triples=*) triples="${1#--triples=}" ;;
+    --gc) gc="$2"; shift ;;
+    --gc=*) gc="${1#--gc=}" ;;
     --skip-modules) modules=false ;;
     --help|-h) sed -n '17,35p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option $1 (see --help)" >&2; exit 2 ;;
   esac
   shift
 done
+
+gc_opt=""
+gc_note=""
+case "$gc" in
+  serial) ;;
+  g1)
+    if [ "$(uname -s)" != "Linux" ]; then
+      echo "--gc g1 is only supported by GraalVM Native Image on Linux (current OS: $(uname -s))." >&2
+      echo "For high-concurrency (32+ clients) workloads on macOS, use the JVM G1GC launcher instead:" >&2
+      echo "  tripatha.standalone/run-g1gc.sh --tripatha.rocksdb.path=/path/to/store" >&2
+      exit 2
+    fi
+    gc_opt=" --gc=G1"
+    gc_note=", G1GC" ;;
+  *) echo "unknown --gc value '$gc' (expected serial or g1)" >&2; exit 2 ;;
+esac
 
 if [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/native-image" ]; then
   native_image="$JAVA_HOME/bin/native-image"
@@ -134,8 +153,8 @@ trap - EXIT
 [ -s "$work/default.iprof" ] || { echo "the instrumented executable wrote no profile: see $work/train-server.log" >&2; exit 1; }
 
 # 3. The optimized executable.
-native_build optimized "--pgo=$work/default.iprof" "user-provided"
+native_build optimized "--pgo=$work/default.iprof$gc_opt" "user-provided"
 if command -v sha256sum >/dev/null 2>&1; then sum="$(sha256sum "$exe" | cut -d' ' -f1)"; else sum="$(shasum -a 256 "$exe" | cut -d' ' -f1)"; fi
-printf '%s %s\n' "$sum" "profile-guided (build-optimized.sh, trained on the join benchmark at $triples triples), $graalvm" \
+printf '%s %s\n' "$sum" "profile-guided (build-optimized.sh, trained on the join benchmark at $triples triples$gc_note), $graalvm" \
   > "$HERE/target/tripatha.build"
-echo "Built $exe: profile-guided, trained on the join benchmark at $triples triples." >&2
+echo "Built $exe: profile-guided, trained on the join benchmark at $triples triples$gc_note." >&2
