@@ -1924,6 +1924,37 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
             return raw;
         }
 
+        /** Prefetched predicate cardinality for streaming hash-join decisions (O63), or {@code -1}. */
+        public long predicateCount(final IRI predicate) {
+            return adaptiveCache == null ? -1L : adaptiveCache.predicateCount(predicate);
+        }
+
+        /** Backend random-lookup cost factor for streaming hash-join decisions (O63). */
+        public int lookupCost() {
+            return adaptiveCache != null ? adaptiveCache.lookupCost() : 8;
+        }
+
+        /**
+         * Opens a streaming {@code po} scan for {@code predicate} that filters raw UTF-8 subject
+         * bytes through {@code matcher} before decoding objects (O63), or {@code null} if the
+         * store configuration does not support raw {@code po} scans.
+         */
+        public CloseableIteration<org.tripatha.store.query.RyaStoreQueryEngine.MatchedObject> scanPredicateForSubjects(
+                final IRI predicate,
+                final org.tripatha.store.query.RyaStoreQueryEngine.RawSubjectMatcher matcher) {
+            if (Boolean.TRUE.equals(conf.isPrefixRowsWithHash())
+                    || conf.getRegexSubject() != null
+                    || conf.getRegexPredicate() != null
+                    || conf.getRegexObject() != null) {
+                return null;
+            }
+            if (conf instanceof org.tripatha.store.StoreRdfConfiguration sc
+                    && ryaDAO.getQueryEngine() instanceof org.tripatha.store.query.RyaStoreQueryEngine qe) {
+                return qe.scanPredicateForSubjects(RdfToRyaConversions.convertIRI(predicate), matcher, sc);
+            }
+            return null;
+        }
+
         /**
          * Returns the backing list of statements if {@code (subject, predicate, object)} (all graphs)
          * is already held in a prefetched batch or the query-scoped cache, else {@code null} (O53a).

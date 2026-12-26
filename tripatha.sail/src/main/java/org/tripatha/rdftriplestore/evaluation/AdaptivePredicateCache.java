@@ -306,6 +306,16 @@ public final class AdaptivePredicateCache {
         return anyActive;
     }
 
+    /** Prefetched predicate cardinality from planner stats, or {@code -1} if unavailable. */
+    public long predicateCount(final IRI predicate) {
+        return stats == null || predicate == null ? -1L : stats.predicateCount(predicate);
+    }
+
+    /** Backend random-lookup cost factor used to trade off point seeks against sequential scans. */
+    public int lookupCost() {
+        return lookupCost;
+    }
+
     /** True when {@code key} is covered by an active semi-join set or predicate map. */
     public boolean isCovered(final LookupKey key) {
         if (!anyActive || !key.contexts().isEmpty()

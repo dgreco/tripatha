@@ -1,0 +1,58 @@
+groups:
+  - name: tripatha
+    rules:
+      - alert: TripathaEndpointDown
+        expr: up{job="tripatha"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Tripatha SPARQL endpoint is down"
+          description: "Prometheus cannot scrape {{ $labels.instance }} /metrics for more than 1 minute."
+
+      - alert: TripathaHighQueryErrorRate
+        expr: |
+          sum(rate(tripatha_queries_total{status=~"error|timeout"}[5m]))
+          / clamp_min(sum(rate(tripatha_queries_total[5m])), 0.001) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Tripatha SPARQL error/timeout rate > 5%"
+          description: "More than 5% of SPARQL queries over the last 5 minutes failed or timed out."
+
+      - alert: TripathaQueryRejections
+        expr: increase(tripatha_queries_rejected_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Tripatha rejecting queries (HTTP 503)"
+          description: "Concurrency guardrail rejected {{ $value }} queries in the last 5 minutes."
+
+      - alert: TripathaSlowQueries
+        expr: rate(tripatha_slow_queries_total[5m]) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Elevated Tripatha slow query rate"
+          description: "Queries exceeding slow-query-threshold are occurring at {{ $value | printf \"%.2f\" }}/s."
+
+      - alert: TripathaHighHeapUsage
+        expr: tripatha_jvm_memory_used_bytes / clamp_min(tripatha_jvm_memory_max_bytes, 1) > 0.85
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Tripatha heap usage above 85%"
+          description: "Heap utilization on {{ $labels.instance }} has exceeded 85% for 5 minutes."
+
+      - alert: TripathaBackupFailure
+        expr: increase(tripatha_backups_total{status="error"}[15m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Tripatha online backup failed"
+          description: "One or more online checkpoint backups failed on {{ $labels.instance }}."
