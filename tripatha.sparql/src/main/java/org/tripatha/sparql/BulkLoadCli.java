@@ -15,7 +15,13 @@
  */
 package org.tripatha.sparql;
 
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.PipedInputStream;
+import java.io.PipedOutputStream;
 import java.io.PrintStream;
 import java.io.StringReader;
 import java.io.UncheckedIOException;
@@ -23,15 +29,19 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Locale;
 import java.util.Properties;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.zip.GZIPInputStream;
 
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.rio.RDFFormat;
 import org.eclipse.rdf4j.rio.RDFParseException;
 import org.eclipse.rdf4j.rio.RDFParser;
+import org.eclipse.rdf4j.rio.RDFWriter;
 import org.eclipse.rdf4j.rio.Rio;
 import org.eclipse.rdf4j.rio.helpers.AbstractRDFHandler;
+import org.eclipse.rdf4j.rio.helpers.BasicParserSettings;
 import org.tripatha.api.domain.RyaIRI;
 import org.tripatha.api.domain.RyaStatement;
 import org.tripatha.api.resolver.RdfToRyaConversions;
@@ -93,9 +103,14 @@ final class BulkLoadCli {
                 err.println("Error: the rocksdb store does not support FastBulkFileLoader");
                 return 1;
             }
-            final FastBulkFileLoader.Result stats = loader.bulkLoadFile(
-                    conf, opts.file, defaultGraph, opts.forceGraph, opts.visibility,
-                    opts.threads, opts.tempDir, opts.buckets, rioLineFallback(format));
+            final FastBulkFileLoader.Result stats;
+            if (RDFFormat.NTRIPLES.equals(format) || RDFFormat.NQUADS.equals(format)) {
+                stats = loader.bulkLoadFile(
+                        conf, opts.file, defaultGraph, opts.forceGraph, opts.visibility,
+                        opts.threads, opts.tempDir, opts.buckets, rioLineFallback(format));
+            } else {
+                stats = bulkLoadViaRioPipe(loader, conf, opts, format, defaultGraph);
+            }
             out.printf(Locale.ROOT,
                     "Loaded %,d statements in %.2f s (%,.0f statements/s; parse/partition=%.2fs, sort/sst=%.2fs, ingest=%.2fs).%n",
                     stats.statements(), stats.totalSeconds(), stats.statementsPerSecond(),
@@ -107,18 +122,79 @@ final class BulkLoadCli {
         }
     }
 
+    /**
+     * Streams Turtle, TriG, or RDF/XML (plain or {@code .gz}) through RDF4J Rio into an in-memory
+     * N-Quads pipe consumed concurrently by {@link FastBulkFileLoader#bulkLoadStream}.
+     */
+    private static FastBulkFileLoader.Result bulkLoadViaRioPipe(final FastBulkFileLoader loader,
+            final StoreRdfConfiguration conf, final Options opts, final RDFFormat format,
+            final RyaIRI defaultGraph) throws Exception {
+        final boolean gzipped = opts.file.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".gz");
+        final long rawSize = Files.size(opts.file);
+        // Turtle/TriG expands ~2x into N-Quads (or ~15x when gzipped).
+        final long estBytes = gzipped ? rawSize * 15L : rawSize * 2L;
+        final PipedInputStream pipeIn = new PipedInputStream(4 << 20);
+        final PipedOutputStream pipeOut = new PipedOutputStream(pipeIn);
+        final AtomicReference<Throwable> parseError = new AtomicReference<>();
+        final RDFFormat wireFormat = format.supportsContexts() ? RDFFormat.NQUADS : RDFFormat.NTRIPLES;
+        final Thread producer = new Thread(() -> {
+            try (InputStream raw = new BufferedInputStream(Files.newInputStream(opts.file), 1 << 20);
+                    InputStream in = gzipped ? new GZIPInputStream(raw, 1 << 18) : raw;
+                    OutputStream out = new BufferedOutputStream(pipeOut, 1 << 18)) {
+                final RDFParser parser = Rio.createParser(format);
+                parser.getParserConfig().set(BasicParserSettings.VERIFY_URI_SYNTAX, false);
+                parser.getParserConfig().set(BasicParserSettings.VERIFY_LANGUAGE_TAGS, false);
+                final RDFWriter writer = Rio.createWriter(wireFormat, out);
+                parser.setRDFHandler(writer);
+                parser.parse(in, opts.file.toUri().toString());
+            } catch (final Throwable t) {
+                parseError.set(t);
+            }
+        }, "bulk-rio-stream");
+        producer.setDaemon(true);
+        producer.start();
+        try (pipeIn) {
+            final FastBulkFileLoader.Result res = loader.bulkLoadStream(
+                    conf, pipeIn, estBytes, defaultGraph, opts.forceGraph, opts.visibility,
+                    opts.threads, opts.tempDir, opts.buckets, rioLineFallback(wireFormat));
+            producer.join();
+            if (parseError.get() != null) {
+                throw new IllegalStateException("Failed to parse " + format.getName() + ": "
+                        + parseError.get().getMessage(), parseError.get());
+            }
+            return res;
+        } finally {
+            producer.interrupt();
+        }
+    }
+
     static RDFFormat detectFormat(final Path file, final String explicit) {
         if (explicit != null && !explicit.isBlank()) {
             return switch (explicit.trim().toLowerCase(Locale.ROOT)) {
                 case "nt", "ntriples", "n-triples" -> RDFFormat.NTRIPLES;
                 case "nq", "nquads", "n-quads" -> RDFFormat.NQUADS;
+                case "ttl", "turtle" -> RDFFormat.TURTLE;
+                case "trig" -> RDFFormat.TRIG;
+                case "rdf", "rdfxml", "rdf/xml", "owl", "xml" -> RDFFormat.RDFXML;
                 default -> throw new IllegalArgumentException(
-                        "Unsupported --format '" + explicit + "' (use ntriples or nquads)");
+                        "Unsupported --format '" + explicit + "' (use ntriples, nquads, turtle, trig, or rdfxml)");
             };
         }
-        final String name = file.getFileName().toString().toLowerCase(Locale.ROOT);
-        if (name.endsWith(".nq") || name.endsWith(".nq.gz")) {
+        String name = file.getFileName().toString().toLowerCase(Locale.ROOT);
+        if (name.endsWith(".gz")) {
+            name = name.substring(0, name.length() - 3);
+        }
+        if (name.endsWith(".nq")) {
             return RDFFormat.NQUADS;
+        }
+        if (name.endsWith(".ttl")) {
+            return RDFFormat.TURTLE;
+        }
+        if (name.endsWith(".trig")) {
+            return RDFFormat.TRIG;
+        }
+        if (name.endsWith(".rdf") || name.endsWith(".owl") || name.endsWith(".xml")) {
+            return RDFFormat.RDFXML;
         }
         return RDFFormat.NTRIPLES;
     }

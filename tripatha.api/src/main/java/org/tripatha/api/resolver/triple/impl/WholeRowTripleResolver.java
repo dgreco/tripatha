@@ -163,7 +163,7 @@ public class WholeRowTripleResolver implements TripleRowResolver {
      * Decodes common object types (IRIs, plain strings, and non-language custom datatypes) directly
      * from {@code row} without allocating an intermediate {@code byte[]} copy (ARCH.md 20.3.20, O52a).
      */
-    private static RyaType deserializeObject(final byte[] row, final int dataStart, final int dataEnd,
+    public static RyaType deserializeObject(final byte[] row, final int dataStart, final int dataEnd,
             final int typeIndex) throws RyaTypeResolverException {
         final int len = row.length;
         if (typeIndex == len - 2) {

@@ -627,25 +627,54 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
         return super.prepare(node, context);
     }
 
-    /** Primitive {@code GROUP BY} fast path, with eager partial aggregation over single-key join splits (O50b, O54b). */
+    /** Primitive {@code GROUP BY} fast path, streaming PO group-count (O60), and eager partial aggregation (O50b, O54b). */
     @Override
     protected QueryEvaluationStep prepare(final Group node, final QueryEvaluationContext context)
             throws QueryEvaluationException {
         if (!isTrackResultSize() && !isTrackTime() && FastGroupStep.supports(node)) {
-            if (tripleSource instanceof StoreTripleSource<?>) {
+            if (tripleSource instanceof StoreTripleSource<?> source) {
                 final EagerPartialGroupStep eager = EagerPartialGroupStep.tryCreate(
                         node, this, tripleSource.getValueFactory(), context);
                 if (eager != null) {
                     return eager;
                 }
-            }
-            final QueryEvaluationStep input = precompile(node.getArg(), context);
-            final FastGroupStep fast = FastGroupStep.tryCreate(node, input, tripleSource.getValueFactory(), context);
-            if (fast != null) {
-                return fast;
+                final QueryEvaluationStep input = precompile(node.getArg(), context);
+                final FastGroupStep fast = FastGroupStep.tryCreate(node, input, tripleSource.getValueFactory(), context);
+                if (fast != null) {
+                    if (dataset == null) {
+                        final SortedPoGroupCountStep poGroup = SortedPoGroupCountStep.tryCreate(
+                                node, source, tripleSource.getValueFactory(), context, fast);
+                        if (poGroup != null) {
+                            return poGroup;
+                        }
+                    }
+                    return fast;
+                }
+            } else {
+                final QueryEvaluationStep input = precompile(node.getArg(), context);
+                final FastGroupStep fast = FastGroupStep.tryCreate(node, input, tripleSource.getValueFactory(), context);
+                if (fast != null) {
+                    return fast;
+                }
             }
         }
         return super.prepare(node, context);
+    }
+
+    /** Level-synchronous batched BFS for single-predicate transitive property paths (O61). */
+    @Override
+    protected QueryEvaluationStep prepare(final org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath node,
+            final QueryEvaluationContext context) throws QueryEvaluationException {
+        final QueryEvaluationStep fallback = super.prepare(node, context);
+        if (!isTrackResultSize() && !isTrackTime() && dataset == null
+                && tripleSource instanceof StoreTripleSource<?> source) {
+            final BatchedArbitraryLengthPathStep batched = BatchedArbitraryLengthPathStep.tryCreate(
+                    node, source, context, fallback);
+            if (batched != null) {
+                return batched;
+            }
+        }
+        return fallback;
     }
 
     /** Constant-shape GeoSPARQL relations reuse one prepared JTS geometry per query (O43), Unicode code-point string built-ins, and fused float/double string casts (O50b). */
