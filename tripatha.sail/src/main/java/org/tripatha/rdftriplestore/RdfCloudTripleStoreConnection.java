@@ -1843,11 +1843,17 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
         /** Streams {@code (object, count)} pairs for {@code ?s <p> ?o} directly from {@code po} (O60). */
         public CloseableIteration<org.tripatha.store.query.RyaStoreQueryEngine.ObjectCount> groupCountByObject(
                 final IRI predicate, final boolean distinctSubjects) {
+            return groupCountByObject(predicate, distinctSubjects, null, null);
+        }
+
+        /** Sliced variant of {@link #groupCountByObject(IRI, boolean)} (O60b). */
+        public CloseableIteration<org.tripatha.store.query.RyaStoreQueryEngine.ObjectCount> groupCountByObject(
+                final IRI predicate, final boolean distinctSubjects, final byte[] fromRow, final byte[] toRow) {
             if (!(ryaDAO.getQueryEngine() instanceof org.tripatha.store.query.RyaStoreQueryEngine qe)
                     || !(conf instanceof org.tripatha.store.StoreRdfConfiguration sc)) {
                 return null;
             }
-            return qe.groupCountByObject(RdfToRyaConversions.convertIRI(predicate), distinctSubjects, sc);
+            return qe.groupCountByObject(RdfToRyaConversions.convertIRI(predicate), distinctSubjects, fromRow, toRow, sc);
         }
 
         /** Fast volatile check for whether any adaptive semi-join or predicate table is active (O55b/c/d). */
@@ -1942,6 +1948,14 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
         public CloseableIteration<org.tripatha.store.query.RyaStoreQueryEngine.MatchedObject> scanPredicateForSubjects(
                 final IRI predicate,
                 final org.tripatha.store.query.RyaStoreQueryEngine.RawSubjectMatcher matcher) {
+            return scanPredicateForSubjects(predicate, matcher, null, null);
+        }
+
+        /** Sliced variant of {@link #scanPredicateForSubjects(IRI, RyaStoreQueryEngine.RawSubjectMatcher)} (O63b). */
+        public CloseableIteration<org.tripatha.store.query.RyaStoreQueryEngine.MatchedObject> scanPredicateForSubjects(
+                final IRI predicate,
+                final org.tripatha.store.query.RyaStoreQueryEngine.RawSubjectMatcher matcher,
+                final byte[] fromRow, final byte[] toRow) {
             if (Boolean.TRUE.equals(conf.isPrefixRowsWithHash())
                     || conf.getRegexSubject() != null
                     || conf.getRegexPredicate() != null
@@ -1950,7 +1964,7 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
             }
             if (conf instanceof org.tripatha.store.StoreRdfConfiguration sc
                     && ryaDAO.getQueryEngine() instanceof org.tripatha.store.query.RyaStoreQueryEngine qe) {
-                return qe.scanPredicateForSubjects(RdfToRyaConversions.convertIRI(predicate), matcher, sc);
+                return qe.scanPredicateForSubjects(RdfToRyaConversions.convertIRI(predicate), matcher, fromRow, toRow, sc);
             }
             return null;
         }

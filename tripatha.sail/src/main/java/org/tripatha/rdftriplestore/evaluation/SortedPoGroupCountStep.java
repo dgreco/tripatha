@@ -16,6 +16,13 @@
 package org.tripatha.rdftriplestore.evaluation;
 
 import java.math.BigInteger;
+import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.function.BiConsumer;
 import java.util.function.Predicate;
 
@@ -134,6 +141,11 @@ final class SortedPoGroupCountStep implements QueryEvaluationStep {
         if (subjectBound.test(bindings) || objectBound.test(bindings)) {
             return fallback.evaluate(bindings);
         }
+        final int wanted = Math.max(1, source.mergeSlices());
+        final List<byte[]> bounds = wanted > 1 ? source.predicateBoundaries(predicate, wanted) : List.of();
+        if (!bounds.isEmpty()) {
+            return evaluateSliced(bindings, bounds);
+        }
         final CloseableIteration<ObjectCount> raw = source.groupCountByObject(predicate, distinctSubjects);
         if (raw == null) {
             return fallback.evaluate(bindings);
@@ -155,6 +167,99 @@ final class SortedPoGroupCountStep implements QueryEvaluationStep {
             @Override
             protected void handleClose() {
                 raw.close();
+            }
+        };
+    }
+
+    /**
+     * Parallel {@code po}-sliced group-count (O60b): opens all slice scans on the query thread,
+     * counts each slice on {@link SubjectMergeStep#SLICE_THREADS}, and sums per-object counts
+     * (exact for both {@code COUNT} and {@code COUNT(DISTINCT ?s)} since {@code po} rows are
+     * whole {@code (p, o, s)} keys and never split across row boundaries).
+     */
+    private CloseableIteration<BindingSet> evaluateSliced(final BindingSet bindings, final List<byte[]> bounds) {
+        final int count = bounds.size() + 1;
+        final List<CloseableIteration<ObjectCount>> scans = new ArrayList<>(count);
+        boolean ok = false;
+        try {
+            for (int i = 0; i < count; i++) {
+                final byte[] from = i == 0 ? null : bounds.get(i - 1);
+                final byte[] to = i == count - 1 ? null : bounds.get(i);
+                final CloseableIteration<ObjectCount> slice = source.groupCountByObject(predicate, distinctSubjects, from, to);
+                if (slice == null) {
+                    return fallback.evaluate(bindings);
+                }
+                scans.add(slice);
+            }
+            ok = true;
+        } finally {
+            if (!ok) {
+                for (final CloseableIteration<ObjectCount> s : scans) {
+                    try {
+                        s.close();
+                    } catch (final RuntimeException ignored) {
+                    }
+                }
+            }
+        }
+        final List<CompletableFuture<Map<Value, Long>>> futures = new ArrayList<>(count);
+        for (final CloseableIteration<ObjectCount> scan : scans) {
+            futures.add(CompletableFuture.supplyAsync(() -> {
+                final Map<Value, Long> local = new LinkedHashMap<>();
+                try (scan) {
+                    while (scan.hasNext()) {
+                        final ObjectCount oc = scan.next();
+                        final Value obj = RyaToRdfConversions.convertValue(oc.object());
+                        local.merge(obj, oc.count(), Long::sum);
+                    }
+                }
+                return local;
+            }, SubjectMergeStep.SLICE_THREADS));
+        }
+        return new LookAheadIteration<>() {
+            private Iterator<Map.Entry<Value, Long>> merged;
+
+            @Override
+            protected BindingSet getNextElement() {
+                if (merged == null) {
+                    final Map<Value, Long> total = new LinkedHashMap<>();
+                    for (final CompletableFuture<Map<Value, Long>> f : futures) {
+                        final Map<Value, Long> part;
+                        try {
+                            part = f.join();
+                        } catch (final CompletionException e) {
+                            if (e.getCause() instanceof RuntimeException re) {
+                                throw re;
+                            }
+                            throw new RuntimeException(e.getCause());
+                        }
+                        for (final Map.Entry<Value, Long> e : part.entrySet()) {
+                            total.merge(e.getKey(), e.getValue(), Long::sum);
+                        }
+                    }
+                    merged = total.entrySet().iterator();
+                }
+                if (!merged.hasNext()) {
+                    return null;
+                }
+                final Map.Entry<Value, Long> entry = merged.next();
+                final MutableBindingSet bs = context.createBindingSet(bindings);
+                setGroup.accept(entry.getKey(), bs);
+                setCount.accept(vf.createLiteral(BigInteger.valueOf(entry.getValue())), bs);
+                return bs;
+            }
+
+            @Override
+            protected void handleClose() {
+                for (final CloseableIteration<ObjectCount> s : scans) {
+                    try {
+                        s.close();
+                    } catch (final RuntimeException ignored) {
+                    }
+                }
+                for (final CompletableFuture<Map<Value, Long>> f : futures) {
+                    f.cancel(true);
+                }
             }
         };
     }

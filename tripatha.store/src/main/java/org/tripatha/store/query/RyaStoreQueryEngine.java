@@ -222,6 +222,15 @@ public class RyaStoreQueryEngine implements RyaQueryEngine<StoreRdfConfiguration
      */
     public CloseableIteration<MatchedObject> scanPredicateForSubjects(final RyaIRI predicate,
             final RawSubjectMatcher matcher, StoreRdfConfiguration conf) {
+        return scanPredicateForSubjects(predicate, matcher, null, null, conf);
+    }
+
+    /**
+     * Streams one {@code po} slice {@code [fromRow, toRow)} for {@code predicate}, probing
+     * {@code matcher} on raw UTF-8 subject bytes before decoding objects (ARCH.md 20.3.29, O63/O63b).
+     */
+    public CloseableIteration<MatchedObject> scanPredicateForSubjects(final RyaIRI predicate,
+            final RawSubjectMatcher matcher, final byte[] fromRow, final byte[] toRow, StoreRdfConfiguration conf) {
         Preconditions.checkNotNull(predicate);
         Preconditions.checkNotNull(matcher);
         if (conf == null) {
@@ -232,13 +241,14 @@ public class RyaStoreQueryEngine implements RyaQueryEngine<StoreRdfConfiguration
         try {
             final byte[] prefix = Bytes.concat(predicate.getData().getBytes(java.nio.charset.StandardCharsets.UTF_8),
                     RdfCloudTripleStoreConstants.DELIM_BYTES);
-            final byte[] stop = Bytes.concat(prefix, RdfCloudTripleStoreConstants.LAST_BYTES);
+            final byte[] start = fromRow == null ? prefix : fromRow;
+            final byte[] stop = toRow == null ? Bytes.concat(prefix, RdfCloudTripleStoreConstants.LAST_BYTES) : toRow;
             final ScanSpec spec = spec(null, null, null, null, conf, conf.getBatchSize());
             final RyaStatement pattern = new RyaStatement(null, predicate, null);
             final CellScanner cells;
             try (StoreTrace.Reason why = StoreTrace.reason(() -> "streaming PO hash-join (O63) "
-                    + TraceText.pattern(pattern))) {
-                cells = store.scan(table(TABLE_LAYOUT.PO, conf), KeyRange.rows(prefix, true, stop, false), spec);
+                    + TraceText.pattern(pattern) + (fromRow == null && toRow == null ? "" : ", one slice"))) {
+                cells = store.scan(table(TABLE_LAYOUT.PO, conf), KeyRange.rows(start, true, stop, false), spec);
             }
             return new PoMatchedObjectIterator(cells, prefix.length, matcher);
         } catch (final RyaDAOException e) {
@@ -255,6 +265,14 @@ public class RyaStoreQueryEngine implements RyaQueryEngine<StoreRdfConfiguration
      */
     public CloseableIteration<ObjectCount> groupCountByObject(final RyaIRI predicate, final boolean distinctSubjects,
             StoreRdfConfiguration conf) {
+        return groupCountByObject(predicate, distinctSubjects, null, null, conf);
+    }
+
+    /**
+     * Streams one {@code po} slice {@code [fromRow, toRow)} for {@code GROUP BY ?o} counting (O60/O60b).
+     */
+    public CloseableIteration<ObjectCount> groupCountByObject(final RyaIRI predicate, final boolean distinctSubjects,
+            final byte[] fromRow, final byte[] toRow, StoreRdfConfiguration conf) {
         Preconditions.checkNotNull(predicate);
         if (conf == null) {
             conf = configuration;
@@ -264,13 +282,15 @@ public class RyaStoreQueryEngine implements RyaQueryEngine<StoreRdfConfiguration
         try {
             final byte[] prefix = Bytes.concat(predicate.getData().getBytes(java.nio.charset.StandardCharsets.UTF_8),
                     RdfCloudTripleStoreConstants.DELIM_BYTES);
-            final byte[] stop = Bytes.concat(prefix, RdfCloudTripleStoreConstants.LAST_BYTES);
+            final byte[] start = fromRow == null ? prefix : fromRow;
+            final byte[] stop = toRow == null ? Bytes.concat(prefix, RdfCloudTripleStoreConstants.LAST_BYTES) : toRow;
             final ScanSpec spec = spec(null, null, null, null, conf, conf.getBatchSize());
             final RyaStatement pattern = new RyaStatement(null, predicate, null);
             final CellScanner cells;
             try (StoreTrace.Reason why = StoreTrace.reason(() -> "streaming PO group-count " + TraceText.pattern(pattern)
-                    + (distinctSubjects ? " (DISTINCT)" : ""))) {
-                cells = store.scan(table(TABLE_LAYOUT.PO, conf), KeyRange.rows(prefix, true, stop, false), spec);
+                    + (distinctSubjects ? " (DISTINCT)" : "")
+                    + (fromRow == null && toRow == null ? "" : ", one slice"))) {
+                cells = store.scan(table(TABLE_LAYOUT.PO, conf), KeyRange.rows(start, true, stop, false), spec);
             }
             return new PoObjectCountIterator(cells, prefix.length, distinctSubjects);
         } catch (final RyaDAOException e) {

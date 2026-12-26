@@ -19,6 +19,8 @@
 # e.g. TRIPATHA_ACCUMULO_ZOOKEEPERS, or on the command line, e.g. --tripatha.table-prefix=mytripatha_.
 server:
   port: 8080
+  http2:
+    enabled: true
   compression:
     enabled: true
     min-response-size: 2KB

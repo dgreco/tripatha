@@ -49,12 +49,14 @@
             <input id="tripatha-trace-on" type="checkbox">
             <span>Trace</span>
         </label>
+        <button id="tripatha-format-btn" class="tripatha-btn" type="button" title="Format SPARQL query (Ctrl/Cmd+Shift+F)">Format</button>
         <button id="tripatha-load-open" class="tripatha-btn" type="button" title="Stream an RDF file (plain or .gz) into the store">Load RDF</button>
         <button id="tripatha-shacl-open" class="tripatha-btn" type="button" title="Validate stored data against a SHACL shapes graph">Validate SHACL</button>
         <button id="tripatha-explain-open" class="tripatha-btn" type="button" title="Show the optimized Tripatha query plan without running scans">Explain</button>
         <button id="tripatha-backup-open" class="tripatha-btn" type="button" title="Inspect and trigger online RocksDB checkpoint backups">Backups</button>
         <span id="tripatha-cache-badge" class="tripatha-cache-badge" title="SPARQL query result cache status (X-Tripatha-Cache)" hidden></span>
         <a class="tripatha-link" href="docs" title="Interactive OpenAPI 3.1 API documentation">API Docs</a>
+        <a class="tripatha-link" href="metrics" title="Prometheus metrics exposition">/metrics</a>
         <a class="tripatha-link" href="sparql?query=ASK%7B%7D" title="The SPARQL Protocol endpoint">/sparql</a>
     </div>
 </header>
@@ -94,6 +96,7 @@
             <div id="tripatha-upload-status" class="tripatha-upload-status" role="status" aria-live="polite"></div>
         </div>
         <div class="tripatha-dialog-actions">
+            <button id="tripatha-sample-load" class="tripatha-btn-secondary" type="button" title="Load a built-in sample knowledge graph with cities, companies, and GeoSPARQL coordinates">Load Sample Dataset</button>
             <button id="tripatha-upload-cancel" class="tripatha-btn-secondary" type="button">Close</button>
             <button id="tripatha-upload-submit" class="tripatha-btn" type="submit">Upload</button>
         </div>
@@ -194,6 +197,7 @@
 <script src="ui/tripatha-map.js"></script>
 <script src="ui/tripatha-graph.js"></script>
 <script src="ui/tripatha-trace.js"></script>
+<script src="ui/tripatha-format.js"></script>
 <script src="ui/tripatha-ui.js"></script>
 </body>
 </html>

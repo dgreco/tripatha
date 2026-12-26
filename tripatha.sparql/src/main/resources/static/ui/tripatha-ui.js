@@ -595,4 +595,126 @@
             }
         });
     }
+
+    // ---- SPARQL Formatter (button + Ctrl/Cmd+Shift+F) ----
+
+    const formatBtn = document.getElementById("tripatha-format-btn");
+    function formatActiveTab() {
+        const tab = yasgui.getTab();
+        if (!tab || !tab.yasqe || !window.TripathaFormat) return;
+        const raw = tab.yasqe.getValue();
+        const formatted = window.TripathaFormat.formatSparql(raw);
+        if (formatted !== raw) {
+            tab.yasqe.setValue(formatted);
+        }
+    }
+    if (formatBtn) {
+        formatBtn.addEventListener("click", formatActiveTab);
+    }
+    document.addEventListener("keydown", (ev) => {
+        if ((ev.metaKey || ev.ctrlKey) && ev.shiftKey && (ev.key === "F" || ev.key === "f")) {
+            ev.preventDefault();
+            formatActiveTab();
+        }
+    });
+
+    // ---- Built-in Sample Dataset Loader ----
+
+    const sampleBtn = document.getElementById("tripatha-sample-load");
+    const SAMPLE_TTL = [
+        "@prefix ex: <http://example.org/kg/> .",
+        "@prefix schema: <https://schema.org/> .",
+        "@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .",
+        "@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .",
+        "@prefix geo: <http://www.opengis.net/ont/geosparql#> .",
+        "",
+        'ex:Sector a rdfs:Class ; rdfs:label "Sector" .',
+        'ex:Sector_Software rdfs:subClassOf ex:Sector ; rdfs:label "Software" .',
+        'ex:Sector_AI rdfs:subClassOf ex:Sector_Software ; rdfs:label "AI" .',
+        'ex:Sector_Databases rdfs:subClassOf ex:Sector_Software ; rdfs:label "Databases" .',
+        'ex:Sector_Energy rdfs:subClassOf ex:Sector ; rdfs:label "Energy" .',
+        'ex:Sector_Solar rdfs:subClassOf ex:Sector_Energy ; rdfs:label "Solar" .',
+        "",
+        'ex:City_Rome a schema:City ; rdfs:label "Rome" ; schema:addressCountry "Italy" ; geo:asWKT "POINT(12.4964 41.9028)"^^geo:wktLiteral .',
+        'ex:City_London a schema:City ; rdfs:label "London" ; schema:addressCountry "UK" ; geo:asWKT "POINT(-0.1276 51.5072)"^^geo:wktLiteral .',
+        'ex:City_Paris a schema:City ; rdfs:label "Paris" ; schema:addressCountry "France" ; geo:asWKT "POINT(2.3522 48.8566)"^^geo:wktLiteral .',
+        'ex:City_Berlin a schema:City ; rdfs:label "Berlin" ; schema:addressCountry "Germany" ; geo:asWKT "POINT(13.4050 52.5200)"^^geo:wktLiteral .',
+        'ex:City_SanFrancisco a schema:City ; rdfs:label "San Francisco" ; schema:addressCountry "USA" ; geo:asWKT "POINT(-122.4194 37.7749)"^^geo:wktLiteral .',
+        'ex:City_Tokyo a schema:City ; rdfs:label "Tokyo" ; schema:addressCountry "Japan" ; geo:asWKT "POINT(139.6917 35.6895)"^^geo:wktLiteral .',
+        "",
+        'ex:Company_1 a schema:Organization ; rdfs:label "Tripatha Labs" ; ex:sector ex:Sector_Databases ; schema:location ex:City_Rome ; ex:revenueMillions "120"^^xsd:integer .',
+        'ex:Company_2 a schema:Organization ; rdfs:label "NeuralGraph AI" ; ex:sector ex:Sector_AI ; schema:location ex:City_London ; ex:revenueMillions "340"^^xsd:integer .',
+        'ex:Company_3 a schema:Organization ; rdfs:label "Helios Solar" ; ex:sector ex:Sector_Solar ; schema:location ex:City_Berlin ; ex:revenueMillions "510"^^xsd:integer .',
+        'ex:Company_4 a schema:Organization ; rdfs:label "Lumiere Systems" ; ex:sector ex:Sector_AI ; schema:location ex:City_Paris ; ex:revenueMillions "210"^^xsd:integer .',
+        'ex:Company_5 a schema:Organization ; rdfs:label "BayScale DB" ; ex:sector ex:Sector_Databases ; schema:location ex:City_SanFrancisco ; ex:revenueMillions "890"^^xsd:integer .',
+        'ex:Company_6 a schema:Organization ; rdfs:label "Kibo Robotics" ; ex:sector ex:Sector_AI ; schema:location ex:City_Tokyo ; ex:revenueMillions "430"^^xsd:integer .'
+    ].join("\n") + "\n";
+
+    const SAMPLE_QUERY = [
+        "PREFIX schema: <https://schema.org/>",
+        "PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>",
+        "PREFIX geo: <http://www.opengis.net/ont/geosparql#>",
+        "PREFIX ex: <http://example.org/kg/>",
+        "",
+        "SELECT ?city ?label ?wkt (COUNT(?c) AS ?companies) (SUM(?rev) AS ?totalRevenueM) WHERE {",
+        "  ?city a schema:City ;",
+        "    rdfs:label ?label ;",
+        "    geo:asWKT ?wkt .",
+        "  ?c schema:location ?city ;",
+        "    ex:revenueMillions ?rev .",
+        "}",
+        "GROUP BY ?city ?label ?wkt",
+        "ORDER BY DESC(?totalRevenueM)",
+        ""
+    ].join("\n");
+
+    if (sampleBtn) {
+        sampleBtn.addEventListener("click", async () => {
+            const status = document.getElementById("tripatha-upload-status");
+            const dialog = document.getElementById("tripatha-upload-dialog");
+            sampleBtn.disabled = true;
+            if (status) {
+                status.className = "tripatha-upload-status";
+                status.textContent = "Loading sample dataset…";
+            }
+            const headers = { "Content-Type": "text/turtle", "Accept": "application/json" };
+            const apiKey = currentApiKey();
+            if (apiKey) headers["X-API-Key"] = apiKey;
+            try {
+                const resp = await window.fetch(new URL("sparql/data", window.location.href).href, {
+                    method: "POST",
+                    headers: headers,
+                    body: SAMPLE_TTL
+                });
+                const text = await resp.text();
+                if (!resp.ok) {
+                    if (status) {
+                        status.className = "tripatha-upload-status tripatha-upload-error";
+                        status.textContent = "HTTP " + resp.status + ": " + text.trim();
+                    }
+                    return;
+                }
+                const data = JSON.parse(text);
+                if (status) {
+                    status.className = "tripatha-upload-status tripatha-upload-ok";
+                    status.textContent = "Loaded " + Number(data.statements || 0) + " sample triples in "
+                        + Number(data.elapsedMs || 0) + " ms.";
+                }
+                const tab = yasgui.getTab();
+                if (tab && tab.yasqe) {
+                    tab.yasqe.setValue(SAMPLE_QUERY);
+                }
+                if (dialog && dialog.open) {
+                    setTimeout(() => dialog.close(), 700);
+                }
+            } catch (err) {
+                if (status) {
+                    status.className = "tripatha-upload-status tripatha-upload-error";
+                    status.textContent = "Sample load failed: " + (err && err.message ? err.message : String(err));
+                }
+            } finally {
+                sampleBtn.disabled = false;
+            }
+        });
+    }
 })();
