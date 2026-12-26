@@ -639,7 +639,7 @@ All tables are named `<prefix><suffix>`. The default prefix is `tripatha_`.
 | `ns` | a prefix, or `tripatha` | `namespace`, `version`, `datatypes` or `index` | empty, or the index id | none | namespace IRI, `1.1.0`, `1`, or index state | namespaces, storage version, whether the datatype markers are complete, index state |
 | `text` | word `00` predicate `00` subject `00` object hash | graph IRI | qualifier | statement's label | empty | full-text index (optional, [section 15](#15-text-and-geo-search)) |
 | `textcount` | word `00` predicate | `n` | empty | statement's label | a count, summed server side | the text index's posting counts, which plan an `AND` ([section 15.4](#154-text-queries-and-their-candidates)) |
-| `geo` | geohash cell `00` predicate `00` subject `00` object hash | graph IRI | qualifier | statement's label | empty | geospatial index (optional) |
+| `geo` | S2 Hilbert cell `00` predicate `00` subject `00` object hash | graph IRI | qualifier | statement's label | empty | geospatial index (optional) |
 | `entity` | shard: `murmur3(subject) mod shards`, zero-padded decimal | the term: predicate `01` object (as `po` encodes it) | subject `01` graph `01` qualifier | statement's label | empty | entity index (optional, [section 13.7](#137-the-entity-index-stars-shard-by-shard)) |
 
 `RyaStoreDAO.init()` creates the first six tables if they are missing and attaches the summing combiner to `eval`. `IndexManager` creates `text` and `geo` when their index is enabled.
@@ -1824,7 +1824,7 @@ timestamp  the statement's timestamp
 value      empty
 ```
 
-- **`term-or-cell`** is a word (text index) or a geohash cell (geo index).
+- **`term-or-cell`** is a word (text index) or a Google S2 Hilbert cell token (geo index).
 - **`objectHash`** is the first 8 bytes of SHA-256 over the object's Tripatha encoding (value and type), as 16 hex digits. The literal itself is never copied into the index.
 - **Why the subject is in the row:** no row grows without bound, so tablets can still split under a very common word.
 
@@ -1878,13 +1878,12 @@ alice AND (bob OR caro*) AND NOT "old draft"
 
 ### 15.5 Geo cells
 
-A **geohash** names a rectangle of the Earth with a base-32 string. Each extra character divides a cell into 32 smaller ones, so **a cell's name is a prefix of the names of every cell inside it**. `sr2y` contains `sr2yk`, which contains `sr2yk3bs1772`.
+Tripatha's geo index (`geo/2;s2`) uses **Google S2 spherical Hilbert-curve cells** encoded as prefix-closed ASCII tokens (`[0-5][0-3]*`): character 0 is the S2 cube face (`0..5`), and each extra character (`0..3`) is the Hilbert-curve child position at level `1..L`. Lexicographical byte order equals S2 Hilbert order, so **a cell's token is a prefix of every finer cell inside it** and adjacent cells along the Hilbert curve are contiguous on disk with no antimeridian or polar distortion.
 
-`GeoCells` covers a shape with cells:
-- **A point** gets one cell of 12 characters (`MAX_LEVEL`): a few centimetres.
-- **A line or polygon** gets up to 32 cells (`K_STORE`), as fine as that budget allows. The cover always contains the shape, and the cells are grown by 10⁻⁹ degrees (`EPS`) before comparing, so shapes that only touch at a cell edge still share a cell.
-
-For example, the small polygon `POLYGON((12.48 41.88, 12.50 41.88, 12.50 41.90, 12.48 41.90, 12.48 41.88))` is stored under 23 cells, from `sr2y7bp` to `sr2yk7`.
+`GeoCells` covers a shape with S2 cells (`S2RegionCoverer`):
+- **A point** gets one cell at S2 level 20 (`MAX_LEVEL = 20`, 21 characters): ~0.88 cm edge length.
+- **A circle** (`geof:distance`) uses an exact spherical `S2Cap`.
+- **A line, rectangle, or polygon** gets up to 32 cells (`K_STORE`), padded by 10⁻⁹ degrees (`EPS`) before covering and pruning disjoint cells against JTS, so shapes that touch along a cell edge still share a cell.
 
 At query time, `GeoRegion` turns a filter into scans:
 

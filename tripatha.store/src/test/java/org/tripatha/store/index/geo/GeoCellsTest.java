@@ -26,7 +26,6 @@ import java.util.Random;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.geosparql.SpatialAlgebra;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.geosparql.SpatialSupport;
 import org.junit.jupiter.api.Test;
-import org.locationtech.spatial4j.io.GeohashUtils;
 import org.locationtech.spatial4j.shape.Point;
 import org.locationtech.spatial4j.shape.Shape;
 import org.locationtech.spatial4j.shape.SpatialRelation;
@@ -60,7 +59,8 @@ class GeoCellsTest {
     @Test
     void pointIsOneFineCell() {
         final List<String> cells = GeoCells.store(wkt("POINT(12.4924 41.8902)"));
-        assertEquals(List.of(GeohashUtils.encodeLatLon(41.8902, 12.4924, GeoCells.MAX_LEVEL)), cells);
+        assertEquals(List.of(GeoCells.encodePoint(41.8902, 12.4924)), cells);
+        assertEquals(1 + GeoCells.MAX_LEVEL, cells.get(0).length());
     }
 
     @Test
@@ -71,14 +71,14 @@ class GeoCellsTest {
         assertEquals(cells, GeoCells.store(wkt("POLYGON((12.4 41.8, 12.6 41.8, 12.6 42.0, 12.4 42.0, 12.4 41.8))")));
         for (final String c : cells) {
             assertNotEquals(SpatialRelation.DISJOINT,
-                    rome.relate(GeohashUtils.decodeBoundary(c, GeoSupport.context())), c);
+                    rome.relate(GeoCells.grownBoundary(c, GeoSupport.context())), c);
         }
         // Every point inside the polygon falls in some cell.
         final Random random = new Random(1);
         for (int i = 0; i < 2000; i++) {
             final double x = 12.4 + random.nextDouble() * 0.2;
             final double y = 41.8 + random.nextDouble() * 0.2;
-            final String p = GeohashUtils.encodeLatLon(y, x, GeoCells.MAX_LEVEL);
+            final String p = GeoCells.encodePoint(y, x);
             assertTrue(cells.stream().anyMatch(p::startsWith), p);
         }
     }
@@ -87,8 +87,8 @@ class GeoCellsTest {
     void datelineAndPolesAreCovered() {
         final Shape acrossDateline = wkt("POLYGON((170 10, -170 10, -170 20, 170 20, 170 10))");
         final List<String> cells = GeoCells.store(acrossDateline);
-        final String east = GeohashUtils.encodeLatLon(15, 175, GeoCells.MAX_LEVEL);
-        final String west = GeohashUtils.encodeLatLon(15, -175, GeoCells.MAX_LEVEL);
+        final String east = GeoCells.encodePoint(15, 175);
+        final String west = GeoCells.encodePoint(15, -175);
         assertTrue(cells.stream().anyMatch(east::startsWith), cells.toString());
         assertTrue(cells.stream().anyMatch(west::startsWith), cells.toString());
 
@@ -97,7 +97,7 @@ class GeoCellsTest {
         final Shape nearPole = wkt("POLYGON((0 80, 60 80, 60 90, 0 90, 0 80))");
         final List<String> polar = GeoCells.store(nearPole);
         for (final double[] p : new double[][] {{89.9, 33}, {90, 30}, {80, 0}}) {
-            final String cell = GeohashUtils.encodeLatLon(p[0], p[1], GeoCells.MAX_LEVEL);
+            final String cell = GeoCells.encodePoint(p[0], p[1]);
             assertTrue(polar.stream().anyMatch(cell::startsWith), cell + " in " + polar);
         }
     }

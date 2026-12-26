@@ -23,7 +23,7 @@ import org.tripatha.store.index.geo.GeoSupport;
 import org.tripatha.api.domain.RyaIRI;
 import org.tripatha.api.domain.RyaStatement;
 
-/** Files each {@code geo:wktLiteral} under the geohash cells covering its geometry. */
+/** Files each {@code geo:wktLiteral} under the Google S2 Hilbert cells covering its geometry. */
 public final class GeoIndex implements SecondaryIndex {
 
     @Override
