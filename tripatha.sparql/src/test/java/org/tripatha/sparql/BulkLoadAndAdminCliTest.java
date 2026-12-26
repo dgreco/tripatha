@@ -101,5 +101,20 @@ class BulkLoadAndAdminCliTest {
                 repo.shutDown();
             }
         }
+
+        // Dump the backup store to a gzipped N-Quads file and verify all 5 statements are exported
+        final Path dumpGz = tmp.resolve("export.nq.gz");
+        outBuf.reset();
+        errBuf.reset();
+        assertEquals(0, StoreAdminCli.runDump(new String[] {
+                "--rocksdb-path", backupDir.toString(),
+                "--table-prefix", "cli_",
+                "--out", dumpGz.toString()
+        }, new PrintStream(outBuf), new PrintStream(errBuf)), errBuf.toString());
+        assertTrue(Files.isRegularFile(dumpGz));
+        try (var gz = new java.util.zip.GZIPInputStream(Files.newInputStream(dumpGz));
+                var reader = new java.io.BufferedReader(new java.io.InputStreamReader(gz, StandardCharsets.UTF_8))) {
+            assertEquals(5L, reader.lines().filter(l -> !l.isBlank()).count());
+        }
     }
 }

@@ -15,13 +15,27 @@
  */
 package org.tripatha.sparql;
 
+import java.io.BufferedOutputStream;
+import java.io.OutputStream;
 import java.io.PrintStream;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Properties;
+import java.util.zip.GZIPOutputStream;
 
+import org.eclipse.rdf4j.common.iteration.CloseableIteration;
+import org.eclipse.rdf4j.model.Statement;
+import org.eclipse.rdf4j.rio.RDFFormat;
+import org.eclipse.rdf4j.rio.RDFWriter;
+import org.eclipse.rdf4j.rio.Rio;
+import org.tripatha.api.domain.RyaIRI;
+import org.tripatha.api.domain.RyaStatement;
+import org.tripatha.api.resolver.RyaToRdfConversions;
+import org.tripatha.store.StoreRdfConfiguration;
+import org.tripatha.store.query.RyaStoreQueryEngine;
 import org.tripatha.store.spi.Store;
 import org.tripatha.store.spi.Stores;
 import org.tripatha.store.spi.TableAdmin;
@@ -133,6 +147,99 @@ final class StoreAdminCli {
             return 0;
         } catch (final Exception e) {
             err.println("Error: compact failed: " + e.getMessage());
+            return 1;
+        }
+    }
+
+    static int runDump(final String[] args, final PrintStream out, final PrintStream err) {
+        Path rocksdbPath = null;
+        String prefix = "tripatha_";
+        String outTarget = "-";
+        String graphIri = null;
+        String auths = "";
+        for (int i = 0; i < args.length; i++) {
+            final String arg = args[i];
+            if ("-h".equals(arg) || "--help".equals(arg)) {
+                out.println("Usage: tripatha dump --rocksdb-path DIR [--table-prefix tripatha_] [--out FILE.nq|FILE.nq.gz|-] [--graph IRI] [--auths a,b]");
+                return 0;
+            }
+            if (("--rocksdb-path".equals(arg) || "--path".equals(arg)) && i + 1 < args.length) {
+                rocksdbPath = Path.of(args[++i]);
+            } else if (arg.startsWith("--rocksdb-path=")) {
+                rocksdbPath = Path.of(arg.substring("--rocksdb-path=".length()));
+            } else if (arg.startsWith("--path=")) {
+                rocksdbPath = Path.of(arg.substring("--path=".length()));
+            } else if ("--table-prefix".equals(arg) && i + 1 < args.length) {
+                prefix = args[++i];
+            } else if (arg.startsWith("--table-prefix=")) {
+                prefix = arg.substring("--table-prefix=".length());
+            } else if (("--out".equals(arg) || "--output".equals(arg)) && i + 1 < args.length) {
+                outTarget = args[++i];
+            } else if (arg.startsWith("--out=")) {
+                outTarget = arg.substring("--out=".length());
+            } else if (arg.startsWith("--output=")) {
+                outTarget = arg.substring("--output=".length());
+            } else if ("--graph".equals(arg) && i + 1 < args.length) {
+                graphIri = args[++i];
+            } else if (arg.startsWith("--graph=")) {
+                graphIri = arg.substring("--graph=".length());
+            } else if ("--auths".equals(arg) && i + 1 < args.length) {
+                auths = args[++i];
+            } else if (arg.startsWith("--auths=")) {
+                auths = arg.substring("--auths=".length());
+            } else {
+                err.println("Error: unknown option: " + arg);
+                return 2;
+            }
+        }
+        if (rocksdbPath == null) {
+            err.println("Error: --rocksdb-path is required");
+            err.println("Usage: tripatha dump --rocksdb-path DIR [--table-prefix tripatha_] [--out FILE.nq|FILE.nq.gz|-] [--graph IRI] [--auths a,b]");
+            return 2;
+        }
+        final Properties settings = new Properties();
+        settings.setProperty("rocksdb.path", rocksdbPath.toString());
+        final StoreRdfConfiguration conf = new StoreRdfConfiguration();
+        conf.setTablePrefix(prefix);
+        conf.setAuths(auths);
+        final boolean toStdout = "-".equals(outTarget);
+        final boolean gzip = !toStdout && outTarget.toLowerCase(Locale.ROOT).endsWith(".gz");
+        final PrintStream log = toStdout ? err : out;
+        final long t0 = System.nanoTime();
+        long count = 0L;
+        try (Store store = Stores.open("rocksdb", settings);
+                RyaStoreQueryEngine engine = new RyaStoreQueryEngine(store, conf)) {
+            final OutputStream rawOut = toStdout
+                    ? new BufferedOutputStream(out, 1 << 16)
+                    : new BufferedOutputStream(Files.newOutputStream(Path.of(outTarget)), 1 << 16);
+            final OutputStream sink = gzip ? new GZIPOutputStream(rawOut, 1 << 16) : rawOut;
+            try {
+                final var writer = BlankNodeOutput.wrap(Rio.createWriter(RDFFormat.NQUADS, sink));
+                writer.startRDF();
+                final RyaStatement pattern = new RyaStatement(null, null, null,
+                        graphIri == null ? null : new RyaIRI(graphIri));
+                try (CloseableIteration<RyaStatement> it = engine.query(pattern, conf)) {
+                    while (it.hasNext()) {
+                        final Statement st = RyaToRdfConversions.convertStatement(it.next());
+                        writer.handleStatement(st);
+                        count++;
+                    }
+                }
+                writer.endRDF();
+                sink.flush();
+            } finally {
+                if (gzip) {
+                    sink.close();
+                } else if (!toStdout) {
+                    rawOut.close();
+                }
+            }
+            final double secs = Math.max(0.001, (System.nanoTime() - t0) / 1e9);
+            log.printf(Locale.ROOT, "Exported %,d statement(s) to %s in %.2f s (%,.0f stmts/s).%n",
+                    count, toStdout ? "stdout" : Path.of(outTarget).toAbsolutePath(), secs, count / secs);
+            return 0;
+        } catch (final Exception e) {
+            err.println("Error: dump failed: " + e.getMessage());
             return 1;
         }
     }

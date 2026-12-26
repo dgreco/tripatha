@@ -25,7 +25,7 @@ import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.boot.context.properties.ConfigurationPropertiesScan;
 
-/** Starts the Tripatha SPARQL endpoint, or dispatches offline CLI subcommands ({@code bulk-load}, {@code backup}, {@code compact}). */
+/** Starts the Tripatha SPARQL endpoint, or dispatches offline CLI subcommands ({@code bulk-load}, {@code backup}, {@code compact}, {@code dump}). */
 @SpringBootApplication
 @ConfigurationPropertiesScan
 public class RyaSparqlApplication {
@@ -37,6 +37,8 @@ public class RyaSparqlApplication {
                 case "backup" -> System.exit(StoreAdminCli.runBackup(
                         Arrays.copyOfRange(args, 1, args.length), System.out, System.err));
                 case "compact" -> System.exit(StoreAdminCli.runCompact(
+                        Arrays.copyOfRange(args, 1, args.length), System.out, System.err));
+                case "dump" -> System.exit(StoreAdminCli.runDump(
                         Arrays.copyOfRange(args, 1, args.length), System.out, System.err));
                 default -> { }
             }
