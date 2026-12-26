@@ -433,7 +433,17 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
                 && queryConf.getLimit() == null
                 && queryConf.getJoinBatchSize() > 1
                 && statistics instanceof RdfCloudTripleStoreEvaluationStatistics<?> countedStats
-                ? countedStats::cachedPredicateObjectCount : null;
+                ? new AdaptivePredicateCache.Stats() {
+                    @Override
+                    public long predicateObjectCount(final IRI predicate, final Value object) {
+                        return countedStats.cachedPredicateObjectCount(predicate, object);
+                    }
+
+                    @Override
+                    public long predicateCount(final IRI predicate) {
+                        return countedStats.cachedPredicateCount(predicate);
+                    }
+                } : null;
         final boolean bufferedReads = txBuffer != null && !txBuffer.isEmpty();
         if (consistentReadDepth == 0) {
             observeScopesForQuery(tupleExpr, dataset, bindings, queryConf);
@@ -1490,8 +1500,13 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
          */
         public Batch fetch(final Collection<LookupKey> keys, final Collection<LookupKey> counted, final Supplier<String> reason) {
             final long prefetchLimit = conf.getJoinPrefetchLimit();
-            if (adaptiveCache != null && !keys.isEmpty()) {
-                adaptiveCache.observeKeys(keys);
+            if (adaptiveCache != null) {
+                if (!keys.isEmpty()) {
+                    adaptiveCache.observeKeys(keys);
+                }
+                if (!counted.isEmpty()) {
+                    adaptiveCache.observeCountedKeys(counted);
+                }
             }
             final boolean hasAdaptive = adaptiveCache != null && adaptiveCache.hasTables();
             // Consult the adaptive semi-join/predicate cache (O55b/O55c) and the bounded query-scoped
@@ -1569,17 +1584,29 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
             Map<LookupKey, Long> cachedCnts = null;
             Collection<LookupKey> reqCounted = List.of();
             if (!counted.isEmpty()) {
-                if (countCacheDisabled || (cachedCountKeys.get() == 0 && cachedStatementKeys.get() == 0)) {
+                if (!hasAdaptive && (countCacheDisabled || (cachedCountKeys.get() == 0 && cachedStatementKeys.get() == 0))) {
                     reqCounted = counted;
                 } else {
                     List<LookupKey> missCounted = null;
                     int cHits = 0;
+                    final boolean checkQueryCountCache = !countCacheDisabled
+                            && (cachedCountKeys.get() > 0 || cachedStatementKeys.get() > 0);
                     for (final LookupKey key : counted) {
-                        Long cnt = queryCounts.get(key);
-                        if (cnt == null && !stmtCacheDisabled) {
-                            final List<Statement> stmts = queryStatements.get(key);
-                            if (stmts != null) {
-                                cnt = (long) stmts.size();
+                        Long cnt = null;
+                        if (hasAdaptive && key.contexts().isEmpty()
+                                && key.subject() != null && key.predicate() != null && key.object() == null) {
+                            final long aCnt = adaptiveCache.lookupCount(key.subject(), key.predicate());
+                            if (aCnt >= 0L) {
+                                cnt = Long.valueOf(aCnt);
+                            }
+                        }
+                        if (cnt == null && checkQueryCountCache) {
+                            cnt = queryCounts.get(key);
+                            if (cnt == null && !stmtCacheDisabled) {
+                                final List<Statement> stmts = queryStatements.get(key);
+                                if (stmts != null) {
+                                    cnt = (long) stmts.size();
+                                }
                             }
                         }
                         if (cnt != null) {
@@ -1727,6 +1754,14 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
          * @return the count, or -1 when the store can't count this lookup (the caller then looks it up)
          */
         public long count(final LookupKey key) {
+            if (adaptiveCache != null && adaptiveCache.hasTables() && key.contexts().isEmpty()
+                    && key.subject() != null && key.predicate() != null && key.object() == null) {
+                final long aCnt = adaptiveCache.lookupCount(key.subject(), key.predicate());
+                if (aCnt >= 0L) {
+                    cacheHits++;
+                    return aCnt;
+                }
+            }
             for (final Batch batch : prefetched) {
                 final Long counted = batch.counts().get(key);
                 if (counted != null) {
@@ -1798,7 +1833,24 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
             cacheHits++;
         }
 
-        /** Zero-allocation raw lookup into {@link AdaptivePredicateCache}, or {@code null} on miss (O55b). */
+        /** Fast volatile check for whether any adaptive semi-join or predicate table is active (O55b/c/d). */
+        public boolean hasAdaptiveTables() {
+            return adaptiveCache != null && adaptiveCache.hasTables();
+        }
+
+        /** Zero-allocation count lookup into {@link AdaptivePredicateCache}, or {@code -1} on miss (O55c). */
+        public long lookupAdaptiveCount(final Resource subject, final IRI predicate) {
+            if (adaptiveCache == null || !adaptiveCache.hasTables()) {
+                return -1L;
+            }
+            final long cnt = adaptiveCache.lookupCount(subject, predicate);
+            if (cnt >= 0L) {
+                cacheHits++;
+            }
+            return cnt;
+        }
+
+        /** Zero-allocation raw lookup into {@link AdaptivePredicateCache}, or {@code null} on miss (O55b/c). */
         public Object lookupAdaptiveRaw(final Resource subject, final IRI predicate, final Value object) {
             if (adaptiveCache == null || !adaptiveCache.hasTables()) {
                 return null;
