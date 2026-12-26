@@ -63,7 +63,7 @@ class SecondaryIndexTest {
     void geoIndexCoversValidWktOnly() {
         final GeoIndex geo = new GeoIndex();
         assertEquals(1, geo.terms(st("urn:p", new RyaType(GEO.WKT_LITERAL, "POINT(1 2)"))).size());
-        assertEquals(GeoCells.MAX_LEVEL, geo.terms(st("urn:p", new RyaType(GEO.WKT_LITERAL, "POINT(1 2)"))).iterator().next().length());
+        assertEquals(1 + GeoCells.MAX_LEVEL, geo.terms(st("urn:p", new RyaType(GEO.WKT_LITERAL, "POINT(1 2)"))).iterator().next().length());
         assertTrue(geo.terms(st("urn:p", new RyaType(GEO.WKT_LITERAL, "POLYGON((0 0, 1 0, 1 1, 0 0))"))).size() > 1);
         assertTrue(geo.terms(st("urn:p", new RyaType(GEO.WKT_LITERAL, "NOT WKT"))).isEmpty());
         assertTrue(geo.terms(st("urn:p", new RyaType("POINT(1 2)"))).isEmpty());
