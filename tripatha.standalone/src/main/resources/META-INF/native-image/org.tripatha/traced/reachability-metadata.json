@@ -4104,6 +4104,30 @@
       "type": "org.rocksdb.SstFileMetaData"
     },
     {
+      "jniAccessible": true,
+      "allDeclaredConstructors": true,
+      "allDeclaredMethods": true,
+      "type": "org.rocksdb.RocksDBException"
+    },
+    {
+      "jniAccessible": true,
+      "allDeclaredConstructors": true,
+      "allDeclaredMethods": true,
+      "type": "org.rocksdb.Status"
+    },
+    {
+      "jniAccessible": true,
+      "allDeclaredConstructors": true,
+      "allDeclaredMethods": true,
+      "type": "org.rocksdb.Status$Code"
+    },
+    {
+      "jniAccessible": true,
+      "allDeclaredConstructors": true,
+      "allDeclaredMethods": true,
+      "type": "org.rocksdb.Status$SubCode"
+    },
+    {
       "type": "org.tripatha.api.RdfCloudTripleStoreConfiguration"
     },
     {

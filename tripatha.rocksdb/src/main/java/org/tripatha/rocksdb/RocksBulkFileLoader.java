@@ -116,7 +116,7 @@ public final class RocksBulkFileLoader {
     private static final int WORKER_BUCKET_BUF_BYTES = 32 << 10;
     private static final int COUNTER_FLUSH_THRESHOLD = 400_000;
     private static final long SKEW_SPLIT_THRESHOLD_BYTES = 128L << 20;
-    private static final long SKEW_TARGET_SUBBUCKET_BYTES = 48L << 20;
+    private static final long SKEW_TARGET_SUBBUCKET_BYTES = 96L << 20;
     private static final long MAX_IN_MEMORY_BUCKET_BYTES = 192L << 20;
 
     private static final VarHandle INT_BE = MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.BIG_ENDIAN);
@@ -328,26 +328,18 @@ public final class RocksBulkFileLoader {
 
                 final AtomicLong ingestNanos = new AtomicLong();
                 try (ExecutorService pool = Executors.newFixedThreadPool(workers)) {
-                    // Skew-split oversized spo/po/osp/entity buckets in ONE single parallel batch (only > 128 MB).
-                    final List<Path> spoBins = Collections.synchronizedList(new ArrayList<>());
-                    final List<Path> poBins = Collections.synchronizedList(new ArrayList<>());
-                    final List<Path> ospBins = Collections.synchronizedList(new ArrayList<>());
-                    final List<Path> entityBins = Collections.synchronizedList(new ArrayList<>());
-                    final List<Callable<Void>> preSplits = new ArrayList<>();
-                    collectSkewSplitTasks(preSplits, spoBuckets.paths, spoBins, tempDir, "spo", false, true,
+                    // Skew-split oversized spo/po/osp/entity buckets in parallel passes (up to 64 ways/pass)
+                    // until every bucket fits in memory (<= MAX_IN_MEMORY_BUCKET_BYTES).
+                    final List<Path> spoBins = parallelSkewSplit(pool, spoBuckets.paths, tempDir, "spo", false, true,
                             SKEW_SPLIT_THRESHOLD_BYTES, uncompressedSizes);
-                    collectSkewSplitTasks(preSplits, poBuckets.paths, poBins, tempDir, "po", false, false,
+                    final List<Path> poBins = parallelSkewSplit(pool, poBuckets.paths, tempDir, "po", false, false,
                             SKEW_SPLIT_THRESHOLD_BYTES, uncompressedSizes);
-                    collectSkewSplitTasks(preSplits, ospBuckets.paths, ospBins, tempDir, "osp", false, false,
+                    final List<Path> ospBins = parallelSkewSplit(pool, ospBuckets.paths, tempDir, "osp", false, false,
                             SKEW_SPLIT_THRESHOLD_BYTES, uncompressedSizes);
-                    if (entityOn) {
-                        // Entity shards are evenly murmur3-hashed; only split if a shard exceeds in-memory limit.
-                        collectSkewSplitTasks(preSplits, entityBuckets.paths, entityBins, tempDir, "entity", false, false,
-                                MAX_IN_MEMORY_BUCKET_BYTES, uncompressedSizes);
-                    }
-                    if (!preSplits.isEmpty()) {
-                        awaitAll(pool.invokeAll(preSplits));
-                    }
+                    final List<Path> entityBins = entityOn
+                            ? parallelSkewSplit(pool, entityBuckets.paths, tempDir, "entity", false, false,
+                                    MAX_IN_MEMORY_BUCKET_BYTES, uncompressedSizes)
+                            : new ArrayList<>();
 
                     // Sort largest buckets first within each table so no single big bucket creates a tail straggler.
                     sortLargestFirst(spoBins, uncompressedSizes);
@@ -1543,6 +1535,48 @@ public final class RocksBulkFileLoader {
 
     // ------------------------------------------------------------------ Adaptive skew splitting
 
+    private static List<Path> parallelSkewSplit(final ExecutorService pool, final Path[] rawBuckets,
+            final Path tempDir, final String prefix, final boolean isCounter, final boolean subjectAligned,
+            final long firstPassThreshold, final Map<Path, Long> uncompressedSizes) throws Exception {
+        List<Path> current = Arrays.asList(rawBuckets);
+        for (int pass = 0; pass < MAX_SKEW_SPLIT_DEPTH; pass++) {
+            final long threshold = pass == 0 ? firstPassThreshold : MAX_IN_MEMORY_BUCKET_BYTES;
+            final List<Path> next = Collections.synchronizedList(new ArrayList<>(current.size()));
+            final List<Callable<Void>> tasks = new ArrayList<>();
+            final int passNum = pass;
+            for (int i = 0; i < current.size(); i++) {
+                final int idx = i;
+                final Path bin = current.get(i);
+                final long size = uncompressedSize(bin, uncompressedSizes);
+                if (size == 0L) {
+                    Files.deleteIfExists(bin);
+                    uncompressedSizes.remove(bin);
+                } else if (size <= threshold) {
+                    next.add(bin);
+                } else {
+                    tasks.add(() -> {
+                        final int ways = (int) Math.min(MAX_SKEW_SPLIT_WAYS,
+                                Math.max(2L, (size + SKEW_TARGET_SUBBUCKET_BYTES - 1) / SKEW_TARGET_SUBBUCKET_BYTES));
+                        final List<Path> sub = splitSingleBucket(bin, size, tempDir,
+                                prefix + "-p" + passNum + "-" + idx + "-sub",
+                                ways, isCounter, subjectAligned, uncompressedSizes);
+                        next.addAll(sub);
+                        return null;
+                    });
+                }
+            }
+            if (tasks.isEmpty()) {
+                return next;
+            }
+            awaitAll(pool.invokeAll(tasks));
+            if (next.size() <= current.size()) {
+                return next;
+            }
+            current = next;
+        }
+        return current;
+    }
+
     private static void collectSkewSplitTasks(final List<Callable<Void>> tasks, final Path[] rawBuckets,
             final List<Path> outBins, final Path tempDir, final String prefix, final boolean isCounter,
             final boolean subjectAligned, final long thresholdBytes,
@@ -1558,15 +1592,51 @@ public final class RocksBulkFileLoader {
                 outBins.add(bin);
             } else {
                 tasks.add(() -> {
-                    final int ways = (int) Math.min(32L,
-                            Math.max(2L, (size + SKEW_TARGET_SUBBUCKET_BYTES - 1) / SKEW_TARGET_SUBBUCKET_BYTES));
-                    final List<Path> sub = splitSingleBucket(bin, size, tempDir, prefix + "-" + idx + "-sub",
-                            ways, isCounter, subjectAligned, uncompressedSizes);
+                    final List<Path> sub = splitBucketRecursive(bin, size, tempDir, prefix + "-" + idx + "-sub",
+                            isCounter, subjectAligned, uncompressedSizes, 0);
                     outBins.addAll(sub);
                     return null;
                 });
             }
         }
+    }
+
+    private static final int MAX_SKEW_SPLIT_WAYS = 64;
+    private static final int MAX_SKEW_SPLIT_DEPTH = 3;
+
+    /**
+     * Recursively range-splits an oversized bucket up to {@value #MAX_SKEW_SPLIT_WAYS} ways per
+     * pass until every resulting sub-bucket fits in memory ({@code <= MAX_IN_MEMORY_BUCKET_BYTES}),
+     * or until {@value #MAX_SKEW_SPLIT_DEPTH} passes / unsplittable keys are reached.
+     *
+     * <p>At 1B+ triples a single skewed initial bucket (e.g. a dominant {@code po} predicate) can
+     * exceed 50 GB uncompressed; a single 32-way split still leaves multi-GB sub-buckets that
+     * spill to external merge-sort runs and thrash the OS page cache. Recursing 64-way splits each
+     * child in-place (deleting the parent immediately) so peak scratch disk stays bounded and
+     * every sub-bucket sorts in RAM via MSD radix sort.
+     */
+    private static List<Path> splitBucketRecursive(final Path bin, final long size, final Path tempDir,
+            final String subPrefix, final boolean isCounter, final boolean subjectAligned,
+            final Map<Path, Long> uncompressedSizes, final int depth) throws IOException {
+        final int ways = (int) Math.min(MAX_SKEW_SPLIT_WAYS,
+                Math.max(2L, (size + SKEW_TARGET_SUBBUCKET_BYTES - 1) / SKEW_TARGET_SUBBUCKET_BYTES));
+        final List<Path> sub = splitSingleBucket(bin, size, tempDir, subPrefix, ways, isCounter, subjectAligned,
+                uncompressedSizes);
+        if (sub.size() <= 1 || depth + 1 >= MAX_SKEW_SPLIT_DEPTH) {
+            return sub;
+        }
+        final List<Path> out = new ArrayList<>(sub.size());
+        for (int i = 0; i < sub.size(); i++) {
+            final Path child = sub.get(i);
+            final long childSize = uncompressedSize(child, uncompressedSizes);
+            if (childSize > MAX_IN_MEMORY_BUCKET_BYTES && childSize < size) {
+                out.addAll(splitBucketRecursive(child, childSize, tempDir, subPrefix + "-" + i,
+                        isCounter, subjectAligned, uncompressedSizes, depth + 1));
+            } else {
+                out.add(child);
+            }
+        }
+        return out;
     }
 
     /** Fast LZ4-frame-decompressing reader for bucket skew-splitting and external merge runs. */
@@ -2614,6 +2684,8 @@ public final class RocksBulkFileLoader {
         return sst;
     }
 
+    private static final Object INGEST_LOCK = new Object();
+
     private static void ingestTable(final RocksDatabase database, final String table, final List<Path> ssts)
             throws RocksDBException {
         final List<String> paths = new ArrayList<>(ssts.size());
@@ -2625,10 +2697,14 @@ public final class RocksBulkFileLoader {
         if (paths.isEmpty()) {
             return;
         }
-        try (IngestExternalFileOptions opts = new IngestExternalFileOptions()
-                .setMoveFiles(true)
-                .setAllowGlobalSeqNo(true)) {
-            database.db().ingestExternalFile(database.family(table), paths, opts);
+        // Serialize ingestExternalFile across column families: at 1B+ scale, concurrent multi-CF
+        // ingestions with thousands of SSTs can race inside RocksDB's MANIFEST VersionEdit commit.
+        synchronized (INGEST_LOCK) {
+            try (IngestExternalFileOptions opts = new IngestExternalFileOptions()
+                    .setMoveFiles(true)
+                    .setAllowGlobalSeqNo(true)) {
+                database.db().ingestExternalFile(database.family(table), paths, opts);
+            }
         }
     }
 
