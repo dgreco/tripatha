@@ -199,6 +199,22 @@ public final class RocksBulkFileLoader {
             final RyaIRI defaultGraph, final boolean forceGraph, final String visibility, final int threads,
             final Path tempDirParent, final int requestedBuckets,
             final Function<String, RyaStatement> fallback) throws Exception {
+        final int buckets = requestedBuckets > 0 ? requestedBuckets : chooseBuckets(file);
+        try (InputStream raw = new BufferedInputStream(Files.newInputStream(file), 1 << 20);
+                InputStream in = file.getFileName().toString().endsWith(".gz")
+                        ? new GZIPInputStream(raw, 1 << 18) : raw) {
+            return loadStream(store, conf, in, 0L, defaultGraph, forceGraph, visibility, threads,
+                    tempDirParent, buckets, fallback);
+        }
+    }
+
+    /**
+     * Bulk-loads an uncompressed N-Triples or N-Quads stream into {@code store}.
+     */
+    public static LoadStats loadStream(final RocksStore store, final StoreRdfConfiguration conf,
+            final InputStream in, final long estimatedBytes, final RyaIRI defaultGraph, final boolean forceGraph,
+            final String visibility, final int threads, final Path tempDirParent, final int requestedBuckets,
+            final Function<String, RyaStatement> fallback) throws Exception {
         if (conf.isTextIndex() || conf.isGeoIndex()) {
             throw new UnsupportedOperationException(
                     "RocksBulkFileLoader currently supports spo, po, osp, entity, eval, and graphs; "
@@ -213,7 +229,7 @@ public final class RocksBulkFileLoader {
         final byte[] defaultGraphBytes = defaultGraph == null
                 ? EMPTY : defaultGraph.getData().getBytes(StandardCharsets.UTF_8);
         final int workers = threads > 0 ? threads : Math.max(2, Math.min(12, Runtime.getRuntime().availableProcessors()));
-        final int buckets = requestedBuckets > 0 ? requestedBuckets : chooseBuckets(file);
+        final int buckets = requestedBuckets > 0 ? requestedBuckets : chooseBucketsForBytes(Math.max(0L, estimatedBytes), false);
         final long commitTs = System.currentTimeMillis();
 
         // Ensure all tables + metadata + READY index definitions exist before ingesting SSTs.
@@ -239,9 +255,7 @@ public final class RocksBulkFileLoader {
             // ---- Step 1: Read first 2 MB chunk & sample split keys ----
             final long totalStatements;
 
-            try (InputStream raw = new BufferedInputStream(Files.newInputStream(file), 1 << 20);
-                    InputStream in = file.getFileName().toString().endsWith(".gz")
-                            ? new GZIPInputStream(raw, 1 << 18) : raw) {
+            {
                 final byte[] firstChunk = readSingleChunk(in, SAMPLE_CHUNK_BYTES);
                 if (firstChunk == null || firstChunk.length == 0) {
                     return new LoadStats(0L, 0.0, 0.0, 0.0, (System.nanoTime() - tStart) / 1e9);

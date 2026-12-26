@@ -25,13 +25,21 @@ import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.boot.context.properties.ConfigurationPropertiesScan;
 
-/** Starts the Tripatha SPARQL endpoint, or dispatches offline CLI subcommands ({@code bulk-load}). */
+/** Starts the Tripatha SPARQL endpoint, or dispatches offline CLI subcommands ({@code bulk-load}, {@code backup}, {@code compact}). */
 @SpringBootApplication
 @ConfigurationPropertiesScan
 public class RyaSparqlApplication {
     public static void main(final String[] args) {
-        if (args.length > 0 && "bulk-load".equals(args[0])) {
-            System.exit(BulkLoadCli.run(Arrays.copyOfRange(args, 1, args.length), System.out, System.err));
+        if (args.length > 0) {
+            switch (args[0]) {
+                case "bulk-load" -> System.exit(BulkLoadCli.run(
+                        Arrays.copyOfRange(args, 1, args.length), System.out, System.err));
+                case "backup" -> System.exit(StoreAdminCli.runBackup(
+                        Arrays.copyOfRange(args, 1, args.length), System.out, System.err));
+                case "compact" -> System.exit(StoreAdminCli.runCompact(
+                        Arrays.copyOfRange(args, 1, args.length), System.out, System.err));
+                default -> { }
+            }
         }
         SpringApplication.run(RyaSparqlApplication.class, args);
     }
