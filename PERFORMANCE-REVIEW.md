@@ -1,5 +1,20 @@
 # Tripatha performance review
 
+## Phase 8.40 `v1.3.0` Official 5-Engine Baseline (`O60b`, `O63`, `O63b`, `O64`, `O65`, RocksDB 11.14.0, Spring Boot 4.2.1, Google S2)
+
+**26 December 2026 · Branch `release/1.3` (`v1.3.0`, 12-core Apple Silicon macOS, 26 GB RAM, NVMe, Oracle GraalVM 25 PGO)**
+
+Full fresh 5-engine sweeps (`tripatha,qlever,oxigraph,fuseki,virtuoso`) on the `v1.3.0` PGO native binary (`-Xms6g -Xmx6g`):
+
+- **WatDiv SF100 (`10,901,897` unique statements, 100/100 exact parity across all 5 engines):**
+  - **All 100 queries:** **Tripatha `1.7 ms`** (`0.39 GB`) vs Virtuoso `0.8 ms` (`0.49×`, `0.50 GB`), Fuseki `2.6 ms` (`1.53×`, `1.28 GB`), Oxigraph `3.3 ms` (`1.91×`, `1.22 GB`), QLever `9.0 ms` (`5.23×`, `0.29 GB`).
+  - **By shape:** Linear **`1.1 ms`**, Star **`0.8 ms`**, Snowflake **`1.3 ms`**, Complex **`35.0 ms`** (`1.53×` vs QLever `53.4 ms`, `3.23×` vs Fuseki `113.2 ms`, `11.5×` vs Oxigraph `401.7 ms`; `C2` **`12.2–13.2 ms`** = **`2.80×`** faster than QLever `35.3 ms` and **`6.3×`** faster than Fuseki `79.0 ms`).
+- **BSBM 10M (`10,102,032` statements, `-pc 28500`, all 5 engines):**
+  - **Explore (55 comparable, 3+10 runs):** **Tripatha `1.2 ms`** (`1.18 GB`) vs Virtuoso `0.8 ms` (`0.69×`), Oxigraph `1.4 ms` (`1.25×`), Fuseki `2.7 ms` (`2.33×`), QLever `12.1 ms` (`10.45×`); **#1 of all 5 on `E06` (`15.4 ms`)** vs Fuseki `25.5`, QLever `26.3`, Virtuoso `28.3`, Oxigraph `125.1 ms`.
+  - **BI (26 comparable, 30 s cap, 1+3 runs):** **Tripatha solves 40/40 (`52.8 ms` geo-mean)** — the **only engine of all 5** to solve all 40 (`B04-03` in **`2.88 s`** while QLever, Oxigraph, Fuseki, and Virtuoso all timed out at 30 s). Across 26 comparable queries: **Tripatha `51.9 ms`** vs Virtuoso `7.5 ms*`, QLever `27.7 ms`, Fuseki `272.0 ms` (**`5.25×` faster**), Oxigraph `846.0 ms` (**`16.32×` faster**). (*Virtuoso timed out on 5/5 `B04` and returned 0 rows on 5/5 `B05`.)
+
+---
+
 ## Phase 8.39 Single-Instance 1 Billion Triples, 100M BSBM, YAGO 4.5, Endurance Soaks & `O58`–`O62` (`v1.2.22`–`v1.2.27`)
 
 **26 December 2026 · Branch `release/1.2` (`v1.2.22`–`v1.2.27`, 12-core Apple Silicon macOS, 26 GB RAM, NVMe, Oracle GraalVM 25 PGO)**

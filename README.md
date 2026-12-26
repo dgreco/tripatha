@@ -165,18 +165,22 @@ Tripatha is built to run on distributed stores, Accumulo and HBase clusters, wit
 - **Every statement three times** (`spo`, `po`, `osp`), plus cardinality counters and an entity index, all kept up to date on every write: it takes updates online.
 - **RDF4J's evaluation,** binding set by binding set.
 
-**The results,** measured on 2026-12-26 (`v1.2.24`–`v1.2.27` PGO native binary) with `compare.sh` and `compare-bsbm.sh`:
+**The results,** measured on 2026-12-26 (`v1.3.0` Oracle GraalVM 25 PGO native binary, RocksDB 11.14.0, `O58`–`O65`) with `compare.sh` and `compare-bsbm.sh`:
 - **The setup:** one machine (12 cores, 26 GB, macOS, NVMe), each engine alone.
 - **WatDiv SF100 (`10,901,897` unique statements, 100/100 exact parity across all 5 engines):**
 
-| Queries | Count | Tripatha (`v1.2.24` / `v1.2.27`) | Virtuoso 7.2.17 | Fuseki 6.4.0 | Oxigraph 0.5.14 | QLever 0.7.0 |
+| Queries | Count | Tripatha (`v1.3.0`) | Virtuoso 7.2.17 | Fuseki 6.4.0 | Oxigraph 0.5.14 | QLever 0.7.0 |
 |---|---:|---:|---:|---:|---:|---:|
-| **All** | 100 | **1.8 ms** *(**1.6 ms** on `v1.2.27`)* | 0.8 | 2.6 | 3.3 | 8.8 *(8.6)* |
-| Linear (L) | 25 | **1.0** | 0.6 | 1.7 | 1.2 | 3.4 |
-| Star (S) | 35 | **0.9** *(**0.7–0.8** on `v1.2.27`)* | 0.4 | 1.1 | 1.5 | 5.6 |
-| Snowflake (F) | 25 | **1.4** *(**1.2** on `v1.2.27`)* | 0.6 | 1.2 | 1.6 | 14.5 |
-| Complex (C) | 15 | **37.7** *(**33.0–33.2** on `v1.2.27`)* | 15.0 | 121.8 | 406.2 | 54.1 *(52.8)* |
-| Disk size | | **0.39 GB** | 0.50 GB | 1.38 GB | 1.22 GB | 0.28 GB |
+| **All** | 100 | **1.7 ms** | 0.8 (`0.49×`) | 2.6 (`1.53×`) | 3.3 (`1.91×`) | 9.0 (`5.23×`) |
+| Linear (L) | 25 | **1.1** | 0.6 | 1.8 | 1.2 | 3.7 |
+| Star (S) | 35 | **0.8** | 0.4 | 1.2 | 1.4 | 5.5 |
+| Snowflake (F) | 25 | **1.3** | 0.6 | 1.3 | 1.6 | 15.1 |
+| Complex (C) | 15 | **35.0** | 15.5 | 113.2 | 401.7 | 53.4 |
+| Disk size | | **0.39 GB** | 0.50 GB | 1.28 GB | 1.22 GB | 0.29 GB |
+
+- **BSBM 10M (`10,102,032` statements, `-pc 28500`, `v1.3.0`, all 5 engines):**
+  - **Explore (55 comparable, 3+10 runs):** **Tripatha `1.2 ms`** vs Virtuoso `0.8 ms` (`0.69×`), Oxigraph `1.4 ms` (`1.25×`), Fuseki `2.7 ms` (`2.33×`), QLever `12.1 ms` (`10.45×`); **#1 of all 5 on `E06` (`15.4 ms`)**.
+  - **BI (26 comparable, 30 s cap, 1+3 runs):** **Tripatha solves 40/40 (`52.8 ms` geo-mean)** — the **only engine of all 5** solving all 40 (`B04-03` in `2.88 s` while QLever, Oxigraph, Fuseki, and Virtuoso all timed out at 30 s; `51.9 ms` across 26 comparable = **`5.25×` faster than Fuseki `272.0 ms`** and **`16.32×` faster than Oxigraph `846.0 ms`**; Virtuoso timed out on 5/5 `B04` and returned 0 rows on 5/5 `B05`).
 
 - **Scaling up to 1.005 Billion triples on the same 26 GB laptop (`v1.2.22`–`v1.2.27`):**
   - **WatDiv SF1000 (`109.1M` unique, `4.00 GB`, loaded in `197 s`):** **100/100 exact parity** — **Tripatha `7.7 ms`** vs QLever `12.6 ms` (**`1.64×` faster**; `C2` cut `890 → 330 ms`, `S3` cut `60.5 → 19 ms`); ahead of Fuseki (`1.25×`) and Oxigraph (`2.14×`) across 95 comparable queries while Virtuoso truncates `C3` at 1M rows.
