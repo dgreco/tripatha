@@ -543,6 +543,17 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
         if (expr instanceof BushyHashJoin bushy) {
             final QueryEvaluationStep left = precompile(bushy.getLeftArg(), context);
             final QueryEvaluationStep right = precompile(bushy.getRightArg(), context);
+            final java.util.List<StatementPattern> revOrder = BushyHashJoinOptimizer.orderPatternsFromBound(
+                    bushy.getLeftArg(), bushy.getJoinVar());
+            if (revOrder != null && batchingAllowed()) {
+                final ThreadLocal<java.util.List<BindingSet>> reverseKeys = new ThreadLocal<>();
+                TupleExpr revExpr = new EagerPartialGroupStep.KeyBatchPlaceholder(bushy.getJoinVar(), reverseKeys);
+                for (final StatementPattern sp : revOrder) {
+                    revExpr = new Join(revExpr, sp.clone());
+                }
+                final QueryEvaluationStep leftReverse = precompile(revExpr, context);
+                return new BushyHashJoinStep(left, right, leftReverse, reverseKeys, bushy.getJoinVar(), context);
+            }
             return new BushyHashJoinStep(left, right, bushy.getJoinVar(), context);
         }
         if (expr instanceof PredicateSlicePattern slice) {
