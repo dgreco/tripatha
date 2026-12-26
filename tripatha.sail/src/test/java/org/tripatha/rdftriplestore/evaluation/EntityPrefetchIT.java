@@ -286,6 +286,41 @@ public class EntityPrefetchIT extends RyaSailITBase {
         assertFalse(early.notes().stream().anyMatch(n -> n.text().startsWith("Check first")));
     }
 
+    @Test
+    void twoStageSelectiveFilterPrefetchSkipsDeadSiblingLookups() {
+        final SailRepository perRow = repository(1, conf -> conf.setJoinMergeRatio(0));
+        final SailRepository prefetched = repository(1000, conf -> conf.setJoinMergeRatio(0));
+        try (RepositoryConnection conn = perRow.getConnection()) {
+            final StringBuilder data = new StringBuilder("INSERT DATA { ");
+            for (int i = 0; i < 32; i++) {
+                data.append("<urn:item").append(i).append("> <urn:tag> <urn:all> ; <urn:payload> \"P").append(i).append("\" . ");
+                if (i < 3) {
+                    data.append("<urn:item").append(i).append("> <urn:rareFlag> <urn:yes> ; <urn:rareAttr> \"A").append(i).append("\" . ");
+                }
+            }
+            // Add unrelated subjects so <urn:tag> <urn:all> (32) is chosen as driver ahead of rareFlag/rareAttr (43),
+            // matching selective star queries like WatDiv S3/C1 where driver and filter have low overlap.
+            for (int i = 0; i < 40; i++) {
+                data.append("<urn:other").append(i).append("> <urn:rareFlag> <urn:yes> ; <urn:rareAttr> \"O").append(i)
+                        .append("\" ; <urn:payload> \"OP").append(i).append("\" . ");
+            }
+            for (int i = 0; i < 20; i++) {
+                data.append("<urn:extra").append(i).append("> <urn:payload> \"EP").append(i).append("\" . ");
+            }
+            conn.prepareUpdate(data.append("}").toString()).execute();
+        }
+        // Ground-object inner filter (?s <urn:rareFlag> <urn:yes>) + sibling (?s <urn:payload> ?p)
+        final String groundQuery = "SELECT ?s ?p WHERE { ?s <urn:tag> <urn:all> ; <urn:rareFlag> <urn:yes> ; <urn:payload> ?p }";
+        assertEquals(counts(run(perRow, groundQuery)), counts(run(prefetched, groundQuery)));
+
+        // CountedPattern inner filter (?s <urn:rareAttr> ?unused) + sibling (?s <urn:payload> ?p)
+        final String countedQuery = "SELECT ?s ?p WHERE { ?s <urn:tag> <urn:all> ; <urn:rareAttr> ?unused ; <urn:payload> ?p }";
+        final var trace = ReadTrace.capture(() -> run(prefetched, countedQuery));
+        assertEquals(counts(run(perRow, countedQuery)), counts(trace.rows()));
+        assertEquals(3, trace.rows().size());
+        assertTrue(trace.scans().stream().anyMatch(s -> s.forReason("stage 1 filter")), trace.scans()::toString);
+    }
+
     // ------------------------------------------------------------------ helpers
 
     /**

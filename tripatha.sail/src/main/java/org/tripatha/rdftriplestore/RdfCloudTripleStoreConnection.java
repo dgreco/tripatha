@@ -1838,6 +1838,51 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
             return adaptiveCache != null && adaptiveCache.hasTables();
         }
 
+        /**
+         * Checks whether a stage-1 filter lookup ({@code O59}) produced at least one match across
+         * the adaptive cache, the stage batch, or the query-scoped cache. Returns {@code true}
+         * conservatively if the key was not cached (never drops a real match).
+         */
+        public boolean matchesStageBatch(final LookupKey key, final boolean countedPattern, final Batch stageBatch) {
+            if (adaptiveCache != null && adaptiveCache.hasTables() && key.contexts().isEmpty()
+                    && key.subject() != null && key.predicate() != null) {
+                if (countedPattern && key.object() == null) {
+                    final long cnt = adaptiveCache.lookupCount(key.subject(), key.predicate());
+                    if (cnt >= 0L) {
+                        return cnt > 0L;
+                    }
+                } else {
+                    final Object raw = adaptiveCache.lookupRaw(key.subject(), key.predicate(), key.object());
+                    if (raw != null) {
+                        return raw != AdaptivePredicateCache.NO_MATCH;
+                    }
+                }
+            }
+            if (stageBatch != null) {
+                if (countedPattern) {
+                    final Long cnt = stageBatch.counts().get(key);
+                    if (cnt != null) {
+                        return cnt > 0L;
+                    }
+                }
+                final List<Statement> stmts = stageBatch.statements().get(key);
+                if (stmts != null) {
+                    return !stmts.isEmpty();
+                }
+            }
+            if (countedPattern) {
+                final Long cachedCount = queryCounts.get(key);
+                if (cachedCount != null) {
+                    return cachedCount > 0L;
+                }
+            }
+            final List<Statement> cachedList = queryStatements.get(key);
+            if (cachedList != null) {
+                return !cachedList.isEmpty();
+            }
+            return true;
+        }
+
         /** Zero-allocation count lookup into {@link AdaptivePredicateCache}, or {@code -1} on miss (O55c). */
         public long lookupAdaptiveCount(final Resource subject, final IRI predicate) {
             if (adaptiveCache == null || !adaptiveCache.hasTables()) {
@@ -2284,6 +2329,39 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
          * (ARCH.md 20.2.7, O26).
          */
         public record Batch(Map<LookupKey, List<Statement>> statements, Map<LookupKey, Long> counts) {
+            /** Combines two fetched batches for two-stage selective prefetch (O59). */
+            public Batch merge(final Batch other) {
+                if (other == null) {
+                    return null;
+                }
+                if (statements.isEmpty() && counts.isEmpty()) {
+                    return other;
+                }
+                if (other.statements.isEmpty() && other.counts.isEmpty()) {
+                    return this;
+                }
+                final Map<LookupKey, List<Statement>> mergedStmts;
+                if (other.statements.isEmpty()) {
+                    mergedStmts = statements;
+                } else if (statements.isEmpty()) {
+                    mergedStmts = other.statements;
+                } else {
+                    mergedStmts = HashMap.newHashMap(statements.size() + other.statements.size());
+                    mergedStmts.putAll(statements);
+                    mergedStmts.putAll(other.statements);
+                }
+                final Map<LookupKey, Long> mergedCounts;
+                if (other.counts.isEmpty()) {
+                    mergedCounts = counts;
+                } else if (counts.isEmpty()) {
+                    mergedCounts = other.counts;
+                } else {
+                    mergedCounts = HashMap.newHashMap(counts.size() + other.counts.size());
+                    mergedCounts.putAll(counts);
+                    mergedCounts.putAll(other.counts);
+                }
+                return new Batch(mergedStmts, mergedCounts);
+            }
         }
 
         /** Statements fetched ahead for a batch of lookups; closing it sends those lookups to the store again. */

@@ -74,6 +74,8 @@ final class EntityPrefetchStep implements QueryEvaluationStep {
     private final List<StatementPattern> patterns;
     private final BatchedJoinStep.LookupExtractor[] extractors;
     private final boolean[] innerJoin;
+    /** Leading prefix of cheap selective inner-join filters eligible for two-stage prefetch (O59). */
+    private final int stagePrefix;
     private final StoreTripleSource<?> source;
     private final JoinWindow sizes;
 
@@ -87,6 +89,11 @@ final class EntityPrefetchStep implements QueryEvaluationStep {
             this.extractors[i] = new BatchedJoinStep.LookupExtractor(patterns.get(i), context);
         }
         this.innerJoin = innerJoin;
+        int prefix = 0;
+        while (prefix < extractors.length && innerJoin[prefix] && extractors[prefix].isStageFilter()) {
+            prefix++;
+        }
+        this.stagePrefix = prefix < extractors.length ? prefix : 0;
         this.source = source;
         this.sizes = sizes;
     }
@@ -109,6 +116,8 @@ final class EntityPrefetchStep implements QueryEvaluationStep {
         private int windows;
         /** The next window, being fetched on another thread; null when none is. */
         private final AtomicReference<Ahead> ahead = new AtomicReference<>();
+        /** Adaptive two-stage selective filter prefetch (O59); self-disables when survival >= 75%. */
+        private volatile boolean stagingEnabled = stagePrefix > 0;
         private volatile boolean closed;
 
         PrefetchingIteration(final CloseableIteration<BindingSet> rows) {
@@ -165,16 +174,7 @@ final class EntityPrefetchStep implements QueryEvaluationStep {
                     if (closed) {
                         return new Fetched(null, false);
                     }
-                    final Set<LookupKey> keys = LinkedHashSet.newLinkedHashSet(next.size() * patterns.size());
-                    final Set<LookupKey> counted = LinkedHashSet.newLinkedHashSet(next.size());
-                    keysFor(next, keys, counted);
-                    if (keys.size() + counted.size() < 2) {
-                        return new Fetched(null, false);
-                    }
-                    final StoreTripleSource.Batch fetched = source.fetch(keys, counted, () -> "entity prefetch: "
-                            + (keys.size() + counted.size()) + " lookups for " + next.size() + " row" + (next.size() == 1 ? "" : "s")
-                            + " fetched together");
-                    return new Fetched(fetched, fetched == null);
+                    return fetchWindow(next);
                 }
             });
             final Ahead created = new Ahead(next, task);
@@ -214,13 +214,9 @@ final class EntityPrefetchStep implements QueryEvaluationStep {
             int n = pending.size();
             while (!closed) {
                 final List<BindingSet> head = head(n);
-                final Set<LookupKey> keys = LinkedHashSet.newLinkedHashSet(n * patterns.size());
-                final Set<LookupKey> counted = LinkedHashSet.newLinkedHashSet(n);
-                keysFor(head, keys, counted);
-                // A single lookup is cheapest done on its own, when it is made.
-                final StoreTripleSource<?>.Prefetch fetched = keys.size() + counted.size() < 2 ? null
-                        : source.prefetch(keys, counted, () -> "entity prefetch: " + (keys.size() + counted.size())
-                                + " lookups for " + head.size() + " row" + (head.size() == 1 ? "" : "s") + " fetched together");
+                final Fetched res = fetchWindow(head);
+                final StoreTripleSource<?>.Prefetch fetched = res.overflow() ? source.hold(null)
+                        : (res.batch() == null ? null : source.hold(res.batch()));
                 if (fetched == null || !fetched.isOverflow() || n == 1) {
                     setPrefetch(fetched);
                     for (int i = 0; i < n; i++) {
@@ -231,6 +227,89 @@ final class EntityPrefetchStep implements QueryEvaluationStep {
                 }
                 n /= 2;
             }
+        }
+
+        /**
+         * Fetches lookups for {@code rows}, staging leading selective inner-join filters
+         * ({@link #stagePrefix}) ahead of sibling patterns when they prune at least 25% of rows (O59).
+         */
+        private Fetched fetchWindow(final List<BindingSet> rows) {
+            if (stagingEnabled && rows.size() >= 16) {
+                final Set<LookupKey> stageKeys = LinkedHashSet.newLinkedHashSet(rows.size() * stagePrefix);
+                final Set<LookupKey> stageCounted = LinkedHashSet.newLinkedHashSet(rows.size() * stagePrefix);
+                final boolean filterAdaptive = source.hasAdaptiveTables();
+                for (final BindingSet row : rows) {
+                    if (filterAdaptive && failsInnerAdaptive(row)) {
+                        continue;
+                    }
+                    for (int i = 0; i < stagePrefix; i++) {
+                        extractors[i].addKey(row, stageKeys, stageCounted, true);
+                    }
+                }
+                final StoreTripleSource.Batch stageBatch;
+                if (stageKeys.isEmpty() && stageCounted.isEmpty()) {
+                    stageBatch = new StoreTripleSource.Batch(java.util.Map.of(), java.util.Map.of());
+                } else {
+                    stageBatch = source.fetch(stageKeys, stageCounted, () -> "entity prefetch (stage 1 filter): "
+                            + (stageKeys.size() + stageCounted.size()) + " lookups for " + rows.size() + " rows");
+                    if (stageBatch == null) {
+                        return new Fetched(null, true);
+                    }
+                }
+                final List<BindingSet> survivors = new ArrayList<>(rows.size());
+                for (final BindingSet row : rows) {
+                    if (survivesStage(row, stageBatch)) {
+                        survivors.add(row);
+                    }
+                }
+                if (survivors.size() * 4 >= rows.size() * 3) {
+                    stagingEnabled = false;
+                }
+                if (survivors.isEmpty()) {
+                    return new Fetched(stageBatch, false);
+                }
+                final int restPatterns = extractors.length - stagePrefix;
+                final Set<LookupKey> restKeys = LinkedHashSet.newLinkedHashSet(survivors.size() * restPatterns);
+                final Set<LookupKey> restCounted = LinkedHashSet.newLinkedHashSet(survivors.size());
+                final boolean filterAdaptiveRest = source.hasAdaptiveTables();
+                for (final BindingSet row : survivors) {
+                    if (filterAdaptiveRest && failsInnerAdaptive(row)) {
+                        continue;
+                    }
+                    for (int i = stagePrefix; i < extractors.length; i++) {
+                        extractors[i].addKey(row, restKeys, restCounted, true);
+                    }
+                }
+                if (restKeys.isEmpty() && restCounted.isEmpty()) {
+                    return new Fetched(stageBatch, false);
+                }
+                final StoreTripleSource.Batch restBatch = source.fetch(restKeys, restCounted,
+                        () -> "entity prefetch (stage 2): " + (restKeys.size() + restCounted.size())
+                                + " lookups for " + survivors.size() + "/" + rows.size() + " surviving rows");
+                if (restBatch == null) {
+                    return new Fetched(null, true);
+                }
+                return new Fetched(stageBatch.merge(restBatch), false);
+            }
+            final Set<LookupKey> keys = LinkedHashSet.newLinkedHashSet(rows.size() * patterns.size());
+            final Set<LookupKey> counted = LinkedHashSet.newLinkedHashSet(rows.size());
+            keysFor(rows, keys, counted);
+            if (keys.size() + counted.size() < 2) {
+                return new Fetched(null, false);
+            }
+            final StoreTripleSource.Batch fetched = source.fetch(keys, counted, () -> "entity prefetch: "
+                    + (keys.size() + counted.size()) + " lookups for " + rows.size() + " row" + (rows.size() == 1 ? "" : "s")
+                    + " fetched together");
+            return new Fetched(fetched, fetched == null);
+        }
+
+        private boolean survivesStage(final BindingSet row, final StoreTripleSource.Batch stageBatch) {
+            for (int i = 0; i < stagePrefix; i++) {
+                if (!extractors[i].matchesStageBatch(row, stageBatch, source)) {
+                    return false;
+                }
+            }
+            return true;
         }
 
         private void setPrefetch(final StoreTripleSource<?>.Prefetch next) {
