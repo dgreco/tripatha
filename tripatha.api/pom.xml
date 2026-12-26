@@ -22,7 +22,7 @@ under the License.
     <parent>
         <groupId>org.tripatha</groupId>
         <artifactId>tripatha</artifactId>
-        <version>1.2.26</version>
+        <version>1.2.27-SNAPSHOT</version>
     </parent>
 
     <artifactId>tripatha.api</artifactId>
