@@ -165,25 +165,28 @@ Tripatha is built to run on distributed stores, Accumulo and HBase clusters, wit
 - **Every statement three times** (`spo`, `po`, `osp`), plus cardinality counters and an entity index, all kept up to date on every write: it takes updates online.
 - **RDF4J's evaluation,** binding set by binding set.
 
-**The results,** measured on 2026-12-22 (`v1.2.12` PGO native binary) with `compare.sh`:
+**The results,** measured on 2026-12-26 (`v1.2.24`–`v1.2.27` PGO native binary) with `compare.sh` and `compare-bsbm.sh`:
 - **The setup:** one machine (12 cores, 26 GB, macOS, NVMe), each engine alone.
-- **The benchmark:** WatDiv v0.6 at scale factor 100, `10,974,325` statements (`10,890,631` unique), 5 queries from each of its 20 templates.
-- **The checks:** all four engines held the same statements, and every query (`100 / 100`) returned the exact same rows on all four.
-- **The times:** the median of 10 timed runs (after 3 warm-up runs), to the last byte of a TSV result over HTTP, with a warm cache.
+- **WatDiv SF100 (`10,901,897` unique statements, 100/100 exact parity across all 5 engines):**
 
-Geometric means, in ms:
+| Queries | Count | Tripatha (`v1.2.24` / `v1.2.27`) | Virtuoso 7.2.17 | Fuseki 6.4.0 | Oxigraph 0.5.14 | QLever 0.7.0 |
+|---|---:|---:|---:|---:|---:|---:|
+| **All** | 100 | **1.8 ms** *(**1.6 ms** on `v1.2.27`)* | 0.8 | 2.6 | 3.3 | 8.8 *(8.6)* |
+| Linear (L) | 25 | **1.0** | 0.6 | 1.7 | 1.2 | 3.4 |
+| Star (S) | 35 | **0.9** *(**0.7–0.8** on `v1.2.27`)* | 0.4 | 1.1 | 1.5 | 5.6 |
+| Snowflake (F) | 25 | **1.4** *(**1.2** on `v1.2.27`)* | 0.6 | 1.2 | 1.6 | 14.5 |
+| Complex (C) | 15 | **37.7** *(**33.0–33.2** on `v1.2.27`)* | 15.0 | 121.8 | 406.2 | 54.1 *(52.8)* |
+| Disk size | | **0.39 GB** | 0.50 GB | 1.38 GB | 1.22 GB | 0.28 GB |
 
-| Queries | Count | Tripatha | Fuseki 6.4.0 | Oxigraph 0.5.14 | QLever 0.7.0 |
-|---|---|---|---|---|---|
-| **All** | 100 | **2.3** *(2.5 tx on)* | 3.0 | 4.3 | 9.6 |
-| Linear (L) | 25 | **1.7** | 2.3 | 2.3 | 3.9 |
-| Star (S) | 35 | **1.1** | 1.5 | 2.0 | 6.0 |
-| Snowflake (F) | 25 | 1.4 | **1.3** | 1.4 | 15.5 |
-| Complex (C) | 15 | **50.6** *(46.3 tx on)* | 111.7 | 397.7 | 58.2 |
-| Fastest on (templates of 20) | | **9** (3 tied) | 6 | 5 | 3 |
+- **Scaling up to 1.005 Billion triples on the same 26 GB laptop (`v1.2.22`–`v1.2.27`):**
+  - **WatDiv SF1000 (`109.1M` unique, `4.00 GB`, loaded in `197 s`):** **100/100 exact parity** — **Tripatha `7.7 ms`** vs QLever `12.6 ms` (**`1.64×` faster**; `C2` cut `890 → 330 ms`, `S3` cut `60.5 → 19 ms`); ahead of Fuseki (`1.25×`) and Oxigraph (`2.14×`) across 95 comparable queries while Virtuoso truncates `C3` at 1M rows.
+  - **WatDiv SF9200 (`1,004,518,524` unique / `1.011B` input, `37.95 GB`, `37.8 B/triple` linear out-of-RAM):** loaded in **`36m31s`** (`462k stmts/s`), **100/100 exact parity** vs QLever (`60.3 vs 34.6 ms`; `S1 0.9–1.1 ms` = **`85–107×` faster**, `F5 0.9–1.4 ms` = **`17–22×` faster**, `C3` **`39.27M` rows** streamed in **`34.3 s`** at `3.9 GB` RSS).
+  - **BSBM 10M & 100M (`100,061,705` triples, `-pc 285000`):** at 10M, **40/40 BI solved** (only engine of all 5; `6.29×` vs Fuseki, `18.6×` vs Oxigraph); at **100M**, **2.1 ms** Explore across all 5 engines (`1.43×` vs Oxigraph `3.1 ms`, `2.67×` vs Fuseki `5.7 ms`, `10.7×` vs QLever `23.1 ms`, Virtuoso `1.5 ms`; **#1 of all 5** on `E06` `119 ms`) and **60/60 Explore+BI solved** in **`13.9 ms`** vs QLever `47.3 ms` (**`3.41×` faster**; QLever OOM'd on `B04-03`).
+  - **Real-world YAGO 4.5 (Wikidata + Schema.org, `23.26M` input / `16.48M` unique, `1.2 GB`):** direct `.ttl` piped `bulk-load`, `0.65 s` RocksDB `Checkpoint` backup, **10/10 exact parity** vs QLever (`STRSTARTS` `3.2 vs 9.7 ms` = `3.04×` faster, `rdfs:subClassOf+` `11,974` rows in `20.5 ms`, `GROUP BY` class counts in `44.2 ms`).
+  - **Chaos & ACID endurance soaks:** 5-minute HTAP soak sustained **`5,124 req/s`** (`1,549,044` queries, `0` errors, `3.42M` live writes/graph drops, zero RSS/FD leaks, `5× SIGKILL` recoveries in `0.65 s`); full-feature ACID + Full-Text + GeoSPARQL + RDF 1.2 soak sustained `2,323 req/s` + `637` atomic ACID tx/s with `0` partial commits and `1.03 s` `SIGKILL` recovery.
 
 <details>
-<summary>Per template: the median of its 5 queries, in ms</summary>
+<summary>Per template (WatDiv SF100 baseline details, ms)</summary>
 
 | Template | Rows | Tripatha | Fuseki 6.4.0 | Oxigraph 0.5.14 | QLever 0.7.0 |
 |---|---|---|---|---|---|
