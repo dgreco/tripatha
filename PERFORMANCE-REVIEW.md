@@ -1,5 +1,21 @@
 # Tripatha performance review
 
+## Phase 8.39 Single-Instance 1 Billion Triples, 100M BSBM, YAGO 4.5, Endurance Soaks & `O58`–`O62` (`v1.2.22`–`v1.2.27`)
+
+**26 December 2026 · Branch `release/1.2` (`v1.2.22`–`v1.2.27`, 12-core Apple Silicon macOS, 26 GB RAM, NVMe, Oracle GraalVM 25 PGO)**
+
+- **1.005 Billion triples out-of-RAM on one 26 GB laptop (WatDiv SF9200, `v1.2.22`):** Hardened `RocksBulkFileLoader` (parallel 64-way multi-pass `parallelSkewSplit` targeting `96 MB` sub-buckets, serialized `INGEST_LOCK`) and `RocksDatabase` (`max_open_files = 4096`) to load **`1,011,015,502` input → `1,004,518,524` unique statements** in **`2,191 s`** (`461,860 stmts/s`, `< 5 GB` RSS) into **`37.95 GB`** (`37.8 B/triple`, linear from 10M to 1B). Achieved **100/100 exact parity** with QLever (`60.3 vs 34.6 ms`; `S1 0.9–1.1 ms` = **`85–107×` faster**, `F5 0.9–1.4 ms` = **`17–22×` faster**, `C3` **`39,271,967` rows** streamed in **`34.3 s`** at `3.9 GB` RSS) and passed a 60 s mixed HTAP + `3× SIGKILL` soak (`38.8 req/s`, `0` errors, `0.65 s` WAL recovery).
+- **Join & real-world KG optimizations (`O55c`, `O55d`, `O58`, `O58b`, `O59`, `O60`, `O61`, `O62`):**
+  - **WatDiv SF100 (`10.9M`, 100/100 exact parity):** dropped to **`1.6 ms`** vs QLever `8.6–8.7 ms` (**`5.35–5.48×` faster**; Star `0.7–0.8 ms`, Complex `33.0–33.2 vs 52.8–54.1 ms`, `C2 11.1–11.4 ms` = **`3.07–3.14×` faster than QLever**, `S3 1.8 ms` = **`3.04×` faster**).
+  - **WatDiv SF1000 (`109.1M`, `4.00 GB`, 100/100 exact parity):** **`7.7 ms`** vs QLever `12.6 ms` (**`1.64×` faster**; `S3` cut `60.5 → 19 ms`, `C1` `152 → 85 ms`, `C2` `890 → 330 ms`).
+  - **BSBM 100M (`100,061,705` triples, `-pc 285000`):** **5-engine Explore `2.1 ms`** (`1.43×` vs Oxigraph `3.1 ms`, `2.67×` vs Fuseki `5.7 ms`, `10.73×` vs QLever `23.1 ms`, Virtuoso `1.5 ms`; **#1 of all 5** on `E06` `119.1 ms`); **Explore + BI `60/60` solved** in **`13.9 ms`** vs QLever `47.3 ms` (**`3.41×` faster**; QLever OOM'd on `B04-03`).
+  - **Real-world YAGO 4.5 (Wikidata + Schema.org, `23.26M` input / `16.48M` unique, `1.2 GB`):** direct piped `.ttl` `bulk-load`, `0.65 s` RocksDB `Checkpoint` backup, **10/10 exact parity** vs QLever (`STRSTARTS` `3.2 vs 9.7 ms` = `3.04×`, `O60` streaming `PO` group-count `62.2 → 44.2 ms`, `O61` batched BFS `rdfs:subClassOf+` `11,974` rows `53.0 → 20.5 ms` = `2.59×`).
+- **Endurance & ACID reliability:**
+  - **5-minute HTAP + Chaos soak (`stress-soak.py`):** **`1,549,044` queries (`5,124.4 req/s`, `p50 1.8 ms`, `p99 21.3 ms`, `0` errors)** + `912` live ingests / `228` graph drops (`3,420,171 == 3,420,171` exact) + `397` timeouts + `587` disconnects + zero RSS/FD leaks + `5× SIGKILL` recoveries in `0.65 s`.
+  - **Full-feature ACID + Full-Text + GeoSPARQL + RDF 1.2 soak:** `46,469` reads (`2,323.4 req/s`) + `12,746` atomic ACID pair commits (`637 tx/s`, `83` OCC retries, `0` errors, `0` partial commits) + `1.03 s` `SIGKILL` recovery.
+
+---
+
 ## Phase 8.38 Compact RocksDB storage (`O57`): bottommost ZSTD + 16 KB trained dictionary + LRU block cache + `o`/`po` singleton pruning (`1.00 GB → 0.39 GB`, `−60%`, faster queries & live HTTP POST)
 
 **21 December 2026 · Branch `release/1.2` (`1.2.3-SNAPSHOT`, 12-core Apple Silicon macOS, 24 GB RAM, NVMe)**
