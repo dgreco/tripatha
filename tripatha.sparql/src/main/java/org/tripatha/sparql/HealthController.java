@@ -15,6 +15,10 @@
  */
 package org.tripatha.sparql;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.util.Properties;
+
 import org.springframework.http.CacheControl;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -31,6 +35,8 @@ import org.springframework.web.bind.annotation.RestController;
  */
 @RestController
 public class HealthController {
+    private static final String VERSION = loadVersion();
+
     private final RyaProperties props;
     private final SparqlOperations operations;
 
@@ -39,9 +45,28 @@ public class HealthController {
         this.operations = operations;
     }
 
+    private static String loadVersion() {
+        try (InputStream in = HealthController.class.getResourceAsStream("/tripatha-version.properties")) {
+            if (in != null) {
+                final Properties p = new Properties();
+                p.load(in);
+                final String v = p.getProperty("version", "").trim();
+                if (!v.isEmpty() && !v.contains("${")) {
+                    return v;
+                }
+            }
+        } catch (final IOException ignored) {
+            // fall through
+        }
+        final Package pkg = HealthController.class.getPackage();
+        final String impl = pkg == null ? null : pkg.getImplementationVersion();
+        return impl == null || impl.isBlank() ? "dev" : impl;
+    }
+
     @GetMapping(path = {"/health", "/ready"}, produces = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<String> health() {
         final String body = "{\"status\":\"UP\""
+                + ",\"version\":\"" + jsonEscape(VERSION) + "\""
                 + ",\"backend\":\"" + jsonEscape(props.backend()) + "\""
                 + ",\"tablePrefix\":\"" + jsonEscape(props.tablePrefix()) + "\""
                 + ",\"activeQueries\":" + operations.activeQueries()
@@ -56,7 +81,8 @@ public class HealthController {
     @GetMapping(path = "/ui/config", produces = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<String> uiConfig() {
         final RyaProperties.Sparql sparql = props.sparql();
-        final String body = "{\"allowTrace\":" + sparql.allowTrace()
+        final String body = "{\"version\":\"" + jsonEscape(VERSION) + "\""
+                + ",\"allowTrace\":" + sparql.allowTrace()
                 + ",\"readOnly\":" + sparql.readOnly()
                 + "}\n";
         return ResponseEntity.ok()
