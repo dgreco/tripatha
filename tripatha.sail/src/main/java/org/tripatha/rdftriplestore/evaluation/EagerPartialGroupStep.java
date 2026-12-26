@@ -115,6 +115,9 @@ final class EagerPartialGroupStep implements QueryEvaluationStep {
             }
         }
         final Set<String> groupNames = group.getGroupBindingNames();
+        if (groupNames.isEmpty() || groupNames.size() > 2) {
+            return null;
+        }
         final Set<String> aggVars = new HashSet<>();
         for (final AggSpec spec : specs) {
             if (spec.argVar() != null) {

@@ -44,9 +44,17 @@ import org.tripatha.store.visibility.VisibilityExpression;
  * <p>Closes itself when it has returned its last cell; a scanner abandoned earlier must be closed.
  */
 final class RocksScan implements CellScanner {
+    /**
+     * When advancing monotonically between non-overlapping sorted ranges (e.g. entity-prefetch links
+     * on the same subject), step up to this many {@code iterator.next()} calls before issuing a
+     * full LSM-tree {@code iterator.seek(lower)} (ARCH.md 20.5, O64).
+     */
+    private static final int NEXT_BEFORE_SEEK = 4;
+
     private final RocksDatabase database;
     private final boolean counters;
     private final ScanSpec spec;
+    private final boolean hasSimpleFilterCheck;
     private final List<byte[][]> bounds;
     private final Pattern rowRegex;
     private final byte[] rowSuffix;
@@ -97,6 +105,9 @@ final class RocksScan implements CellScanner {
         this.rowRegex = spec.rowRegex() == null ? null : Pattern.compile(spec.rowRegex());
         this.rowSuffix = spec.rowSuffix();
         this.qualifierRegex = spec.qualifierRegex() == null ? null : Pattern.compile(spec.qualifierRegex());
+        this.hasSimpleFilterCheck = spec.families().isEmpty() && spec.columns().isEmpty()
+                && spec.minTimestamp() == null && spec.maxTimestamp() == null
+                && this.rowSuffix == null && this.rowRegex == null && this.qualifierRegex == null;
         database.retain();
         if (spec.snapshot() instanceof RocksSnapshot shared && shared.belongsTo(database) && shared.retain()) {
             this.borrowedSnapshot = shared;
@@ -174,6 +185,23 @@ final class RocksScan implements CellScanner {
                     // Iterator is already at or past lower; no seek needed.
                     continue;
                 }
+                // Fast-step across adjacent keys in the same SST data block before paying an LSM seek (O64).
+                boolean reached = false;
+                for (int step = 0; step < NEXT_BEFORE_SEEK; step++) {
+                    iterator.next();
+                    if (!iterator.isValid()) {
+                        range = bounds.size();
+                        return null;
+                    }
+                    currentKey = iterator.key();
+                    if (Arrays.compareUnsigned(currentKey, lower) >= 0) {
+                        reached = true;
+                        break;
+                    }
+                }
+                if (reached) {
+                    continue;
+                }
             }
             currentKey = null;
             if (lower.length == 0) {
@@ -195,6 +223,11 @@ final class RocksScan implements CellScanner {
     }
 
     private boolean accepts(final Cell cell) {
+        if (hasSimpleFilterCheck) {
+            return spec.auths().isAllHeld() || cell.visibility().length == 0
+                    || visible.computeIfAbsent(ByteBuffer.wrap(cell.visibility()),
+                            v -> VisibilityExpression.parse(cell.visibility()).isVisibleTo(spec.auths().labels()));
+        }
         if (!spec.families().isEmpty() || !spec.columns().isEmpty()) {
             boolean selected = false;
             for (final byte[] family : spec.families()) {

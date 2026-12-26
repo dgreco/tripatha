@@ -2491,7 +2491,8 @@ Each optimization has a short tag, such as `O26`, by which the code, the commit 
 | 20.3.26 | Streaming sorted-order `PO` group-count (`SortedPoGroupCountStep`) | O60 | [12.4](#124-evaluation-of-the-plan) |
 | 20.3.27 | Level-synchronous batched BFS property paths (`BatchedArbitraryLengthPathStep`) | O61 | [12.4](#124-evaluation-of-the-plan) |
 | 20.3.28 | Raw UTF-8 subject-bytes open-addressing `AdaptivePredicateCache` (`RawSubjectSet`) | O62 | [12.4](#124-evaluation-of-the-plan) |
-| 20.3.29 | Bounded-memory streaming `PO` hash-join fallback for high-probe large predicates (`BatchedJoinStep`, `RyaStoreQueryEngine.scanPredicateForSubjects`) | O63 | [12.4](#124-evaluation-of-the-plan) |
+| 20.3.29 | Bounded-memory streaming `PO` hash-join fallback for high-probe large predicates (`BatchedJoinStep`, `RyaStoreQueryEngine.scanPredicateForSubjects`) | O63, O63b | [12.4](#124-evaluation-of-the-plan) |
+| 20.3.30 | Adjacent-range SST fast-stepping in `RocksScan` (`O64`) and 0-key / N-key / `SAMPLE` `FastGroupStep` (`O65`) | O64, O65 | [12.4](#124-evaluation-of-the-plan) |
 | **20.4** | **Stars: merged, then intersected in the servers** | | |
 | 20.4.1 | Merge joins | O22 | [13.6](#136-merge-joins-a-stars-constant-patterns-intersected) |
 | 20.4.2 | Slices, and subjects only | O24 | [13.6](#136-merge-joins-a-stars-constant-patterns-intersected) |
@@ -3383,6 +3384,11 @@ With `query.join.mergeratio=35` (Accumulo's default `lookupCost`) on 10M RocksDB
 **Measured & verified:**
 - On 10M BSBM (`bsbm-28500`), calibrating `STREAM_MIN_PRED_CARD = 500,001` avoids over-scanning `285k`-row predicates (`B01-01` stays `119.3 ms` vs `242.0 ms` when triggered early at `8,906` probes; `B03-01` stays `50.8 ms`), keeping hot local parallel `BatchScan` at full speed while protecting large high-probe joins (`> 500k`) with bounded memory.
 - Verified by `StreamingHashJoinIT` (exact bag-semantics parity across single/multi-valued objects, duplicate left subjects, missing subjects, typed literals, and strict multi-tenant visibility isolation) and `MultiTenantVisibilityAuditIT` (concurrent multi-tenant zero-leak audit across `O58`–`O63` with `TENANT_A`, `TENANT_B`, `TENANT_A|TENANT_B`, and `TENANT_A&SECRET`).
+
+#### 20.3.30 Adjacent-range SST fast-stepping (`O64`) and 0-key / N-key / `SAMPLE` `FastGroupStep` (`O65`)
+
+- **`RocksScan` adjacent-range fast-stepping (`O64`):** When `RocksScan` advances monotonically between sorted non-overlapping ranges (e.g. `EntityPrefetchStep` chains probing multiple predicates of the same subject in `spo`), it steps up to `NEXT_BEFORE_SEEK = 4` `iterator.next()` calls inside the current 4 KB SST data block before falling back to a full LSM-tree `iterator.seek(lower)`, and uses a single-boolean `hasSimpleFilterCheck` fast path in `accepts()` when no family/column/timestamp/regex/suffix filters are active.
+- **`FastGroupStep` 0-key, N-key, and `SAMPLE` (`O65`):** Extends `FastGroupStep` beyond 1–2 keys to handle `0`-key global aggregates (`SUM`/`AVG`/`MIN`/`MAX`/`COUNT` without `GROUP BY`, zero `HashMap` lookups, exact SPARQL 1.1 empty-input semantics), `3+`-key `GROUP BY` via `ArrayKey`, and `SAMPLE(?v)`. Verified by `TopKAndFastGroupTest.fastGroupZeroKeyMultiKeyAndSampleParity`, `W3cSparqlComplianceIT`, `BatchedJoinIT`, `EntityPrefetchIT`, and `tripatha.rocksdb` (27/27).
 
 ### 20.4 Stars: merged, then intersected in the servers
 
