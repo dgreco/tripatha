@@ -240,6 +240,47 @@ class TopKAndFastGroupTest {
                 """);
     }
 
+    @Test
+    void fastGroupZeroKeyMultiKeyAndSampleParity() {
+        final Model m = new LinkedHashModel();
+        final IRI k1 = VF.createIRI("urn:k1");
+        final IRI k2 = VF.createIRI("urn:k2");
+        final IRI k3 = VF.createIRI("urn:k3");
+        final IRI val = VF.createIRI("urn:val");
+        final IRI tag = VF.createIRI("urn:tag");
+        for (int i = 0; i < 8; i++) {
+            final IRI s = VF.createIRI("urn:e" + i);
+            m.add(s, k1, VF.createLiteral("A" + (i % 2)));
+            m.add(s, k2, VF.createLiteral("B" + (i % 2)));
+            m.add(s, k3, VF.createLiteral("C" + (i % 2)));
+            m.add(s, val, VF.createLiteral(i + 1));
+            m.add(s, tag, VF.createLiteral("tag-" + (i % 2)));
+        }
+
+        // 0-key global aggregates (non-empty)
+        assertParity(m, """
+                SELECT (COUNT(?s) AS ?n) (SUM(?v) AS ?tot) (AVG(?v) AS ?avg) (MIN(?v) AS ?lo) (MAX(?v) AS ?hi) WHERE {
+                  ?s <urn:val> ?v .
+                }
+                """);
+
+        // 0-key global aggregates on empty input (SPARQL 1.1: 1 row with COUNT=0, SUM=0, AVG=0, MIN/MAX unbound)
+        assertParity(m, """
+                SELECT (COUNT(?s) AS ?n) (SUM(?v) AS ?tot) (AVG(?v) AS ?avg) (MIN(?v) AS ?lo) (MAX(?v) AS ?hi) WHERE {
+                  ?s <urn:doesNotExist> ?v .
+                }
+                """);
+
+        // 3-key GROUP BY + SAMPLE
+        assertParity(m, """
+                SELECT ?a ?b ?c (SUM(?v) AS ?tot) (SAMPLE(?t) AS ?anyTag) WHERE {
+                  ?s <urn:k1> ?a ; <urn:k2> ?b ; <urn:k3> ?c ; <urn:val> ?v ; <urn:tag> ?t .
+                }
+                GROUP BY ?a ?b ?c
+                ORDER BY ?a ?b ?c
+                """);
+    }
+
     private static List<BindingSet> collect(final CloseableIteration<BindingSet> it) {
         final List<BindingSet> out = new ArrayList<>();
         try (it) {

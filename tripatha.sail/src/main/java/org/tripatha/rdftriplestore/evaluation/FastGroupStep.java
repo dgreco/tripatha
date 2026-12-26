@@ -18,6 +18,7 @@ package org.tripatha.rdftriplestore.evaluation;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -48,6 +49,7 @@ import org.eclipse.rdf4j.query.algebra.GroupElem;
 import org.eclipse.rdf4j.query.algebra.MathExpr.MathOp;
 import org.eclipse.rdf4j.query.algebra.Max;
 import org.eclipse.rdf4j.query.algebra.Min;
+import org.eclipse.rdf4j.query.algebra.Sample;
 import org.eclipse.rdf4j.query.algebra.Sum;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
@@ -70,21 +72,55 @@ final class FastGroupStep implements QueryEvaluationStep {
     private static final Object UNBOUND_KEY = new Object();
 
     private final QueryEvaluationStep input;
+    private final int keyCount;
     private final Function<BindingSet, Value> group1Get;
     private final BiConsumer<Value, MutableBindingSet> group1Set;
     private final Function<BindingSet, Value> group2Get;
     private final BiConsumer<Value, MutableBindingSet> group2Set;
+    private final Function<BindingSet, Value>[] groupNGet;
+    private final BiConsumer<Value, MutableBindingSet>[] groupNSet;
     private final AggSpec[] specs;
     private final ValueFactory vf;
     private final QueryEvaluationContext context;
 
-    private FastGroupStep(final QueryEvaluationStep input, final String groupVar, final String groupVar2,
+    @SuppressWarnings("unchecked")
+    private FastGroupStep(final QueryEvaluationStep input, final List<String> groupVars,
             final AggSpec[] specs, final ValueFactory vf, final QueryEvaluationContext context) {
         this.input = input;
-        this.group1Get = context.getValue(groupVar);
-        this.group1Set = context.setBinding(groupVar);
-        this.group2Get = groupVar2 != null ? context.getValue(groupVar2) : null;
-        this.group2Set = groupVar2 != null ? context.setBinding(groupVar2) : null;
+        this.keyCount = groupVars.size();
+        if (keyCount == 0) {
+            this.group1Get = null;
+            this.group1Set = null;
+            this.group2Get = null;
+            this.group2Set = null;
+            this.groupNGet = null;
+            this.groupNSet = null;
+        } else if (keyCount == 1) {
+            this.group1Get = context.getValue(groupVars.get(0));
+            this.group1Set = context.setBinding(groupVars.get(0));
+            this.group2Get = null;
+            this.group2Set = null;
+            this.groupNGet = null;
+            this.groupNSet = null;
+        } else if (keyCount == 2) {
+            this.group1Get = context.getValue(groupVars.get(0));
+            this.group1Set = context.setBinding(groupVars.get(0));
+            this.group2Get = context.getValue(groupVars.get(1));
+            this.group2Set = context.setBinding(groupVars.get(1));
+            this.groupNGet = null;
+            this.groupNSet = null;
+        } else {
+            this.group1Get = null;
+            this.group1Set = null;
+            this.group2Get = null;
+            this.group2Set = null;
+            this.groupNGet = new Function[keyCount];
+            this.groupNSet = new BiConsumer[keyCount];
+            for (int i = 0; i < keyCount; i++) {
+                this.groupNGet[i] = context.getValue(groupVars.get(i));
+                this.groupNSet[i] = context.setBinding(groupVars.get(i));
+            }
+        }
         this.specs = specs;
         this.vf = vf;
         this.context = context;
@@ -95,25 +131,21 @@ final class FastGroupStep implements QueryEvaluationStep {
         return parseSpecs(group, null) != null;
     }
 
-    /** Returns a {@link FastGroupStep} if {@code group} uses only supported 1- or 2-key aggregates, else {@code null}. */
+    /** Returns a {@link FastGroupStep} if {@code group} uses only supported aggregates (0, 1, 2, or N keys), else {@code null}. */
     static FastGroupStep tryCreate(final Group group, final QueryEvaluationStep input, final ValueFactory vf,
             final QueryEvaluationContext context) {
         final AggSpec[] specs = parseSpecs(group, context);
         if (specs == null) {
             return null;
         }
-        final Iterator<String> names = group.getGroupBindingNames().iterator();
-        final String g1 = names.next();
-        final String g2 = names.hasNext() ? names.next() : null;
-        return new FastGroupStep(input, g1, g2, specs, vf, context);
+        return new FastGroupStep(input, new ArrayList<>(group.getGroupBindingNames()), specs, vf, context);
     }
 
     static AggSpec[] parseSpecs(final Group group, final QueryEvaluationContext context) {
-        final int keys = group.getGroupBindingNames().size();
-        if (keys < 1 || keys > 2) {
+        final List<GroupElem> elems = group.getGroupElements();
+        if (group.getGroupBindingNames().isEmpty() && elems.isEmpty()) {
             return null;
         }
-        final List<GroupElem> elems = group.getGroupElements();
         final AggSpec[] specs = new AggSpec[elems.size()];
         for (int i = 0; i < elems.size(); i++) {
             final AggSpec spec = parseElem(elems.get(i), context);
@@ -163,6 +195,9 @@ final class FastGroupStep implements QueryEvaluationStep {
         }
         if (op instanceof Max max && max.getArg() instanceof Var v && !v.hasValue()) {
             return new AggSpec(Kind.MAX, outSet, v.getName(), context != null ? context.getValue(v.getName()) : null, CastMode.NONE);
+        }
+        if (op instanceof Sample sample && sample.getArg() instanceof Var v && !v.hasValue()) {
+            return new AggSpec(Kind.SAMPLE, outSet, v.getName(), context != null ? context.getValue(v.getName()) : null, CastMode.NONE);
         }
         return null;
     }
@@ -234,7 +269,9 @@ final class FastGroupStep implements QueryEvaluationStep {
                 return;
             }
             try {
-                if (specs.length == 1) {
+                if (keyCount == 0) {
+                    results = materializeGlobal(it);
+                } else if (specs.length == 1) {
                     results = materializeSingle(it, specs[0]);
                 } else {
                     results = materializeMulti(it);
@@ -245,28 +282,76 @@ final class FastGroupStep implements QueryEvaluationStep {
             }
         }
 
-        private Object keyOf(final BindingSet bs) {
-            final Value g1 = group1Get.apply(bs);
-            final Object k1 = g1 != null ? g1 : UNBOUND_KEY;
-            if (group2Get == null) {
-                return k1;
+        /** Zero-key global aggregation with zero HashMap lookup or key boxing (O65). */
+        private Iterator<BindingSet> materializeGlobal(final CloseableIteration<BindingSet> it) {
+            final Acc[] accs = new Acc[specs.length];
+            ValueComparator vc = null;
+            for (int i = 0; i < specs.length; i++) {
+                accs[i] = new Acc(specs[i]);
+                if (vc == null && (specs[i].kind == Kind.MIN || specs[i].kind == Kind.MAX)) {
+                    vc = new TripathaValueComparator();
+                }
             }
-            final Value g2 = group2Get.apply(bs);
-            return new PairKey(k1, g2 != null ? g2 : UNBOUND_KEY);
+            int checks = 0;
+            while (!closed && it.hasNext()) {
+                if ((++checks & 0x3FF) == 0 && Thread.currentThread().isInterrupted()) {
+                    throw new QueryInterruptedException("Query interrupted during aggregation");
+                }
+                final BindingSet bs = it.next();
+                for (int i = 0; i < accs.length; i++) {
+                    accs[i].add(bs, vc);
+                }
+            }
+            if (closed) {
+                return Collections.emptyIterator();
+            }
+            final MutableBindingSet row = bindings.isEmpty() ? context.createBindingSet() : context.createBindingSet(bindings);
+            for (int i = 0; i < accs.length; i++) {
+                final Value val = accs[i].finish(vf);
+                if (val != null) {
+                    specs[i].outSet.accept(val, row);
+                }
+            }
+            return Collections.singletonList((BindingSet) row).iterator();
+        }
+
+        private Object keyOf(final BindingSet bs) {
+            if (keyCount == 1) {
+                final Value g1 = group1Get.apply(bs);
+                return g1 != null ? g1 : UNBOUND_KEY;
+            }
+            if (keyCount == 2) {
+                final Value g1 = group1Get.apply(bs);
+                final Value g2 = group2Get.apply(bs);
+                return new PairKey(g1 != null ? g1 : UNBOUND_KEY, g2 != null ? g2 : UNBOUND_KEY);
+            }
+            final Object[] vals = new Object[keyCount];
+            for (int i = 0; i < keyCount; i++) {
+                final Value g = groupNGet[i].apply(bs);
+                vals[i] = g != null ? g : UNBOUND_KEY;
+            }
+            return new ArrayKey(vals);
         }
 
         private void bindKey(final MutableBindingSet row, final Object key) {
-            if (group2Set == null) {
+            if (keyCount == 1) {
                 if (key != UNBOUND_KEY) {
                     group1Set.accept((Value) key, row);
                 }
-            } else {
+            } else if (keyCount == 2) {
                 final PairKey pk = (PairKey) key;
                 if (pk.k1 != UNBOUND_KEY) {
                     group1Set.accept((Value) pk.k1, row);
                 }
                 if (pk.k2 != UNBOUND_KEY) {
                     group2Set.accept((Value) pk.k2, row);
+                }
+            } else {
+                final Object[] vals = ((ArrayKey) key).vals;
+                for (int i = 0; i < keyCount; i++) {
+                    if (vals[i] != UNBOUND_KEY) {
+                        groupNSet[i].accept((Value) vals[i], row);
+                    }
                 }
             }
         }
@@ -537,11 +622,32 @@ final class FastGroupStep implements QueryEvaluationStep {
         return Double.parseDouble(s);
     }
 
-    enum Kind { COUNT_ALL, COUNT_VAR, COUNT_DISTINCT_VAR, SUM, AVG, MIN, MAX }
+    enum Kind { COUNT_ALL, COUNT_VAR, COUNT_DISTINCT_VAR, SUM, AVG, MIN, MAX, SAMPLE }
 
     enum CastMode { NONE, FLOAT, DOUBLE }
 
     record PairKey(Object k1, Object k2) {
+    }
+
+    /** Multi-key group tuple for 3+ {@code GROUP BY} variables (O65). */
+    static final class ArrayKey {
+        final Object[] vals;
+        private final int hash;
+
+        ArrayKey(final Object[] vals) {
+            this.vals = vals;
+            this.hash = Arrays.hashCode(vals);
+        }
+
+        @Override
+        public int hashCode() {
+            return hash;
+        }
+
+        @Override
+        public boolean equals(final Object obj) {
+            return this == obj || (obj instanceof ArrayKey other && hash == other.hash && Arrays.equals(vals, other.vals));
+        }
     }
 
     record AggSpec(Kind kind, BiConsumer<Value, MutableBindingSet> outSet, String argVar,
@@ -601,6 +707,12 @@ final class FastGroupStep implements QueryEvaluationStep {
             }
             if (spec.kind == Kind.MAX) {
                 if (extreme == null || vc.compare(v, extreme) > 0) {
+                    extreme = v;
+                }
+                return;
+            }
+            if (spec.kind == Kind.SAMPLE) {
+                if (extreme == null) {
                     extreme = v;
                 }
                 return;
@@ -677,6 +789,12 @@ final class FastGroupStep implements QueryEvaluationStep {
             }
             if (spec.kind == Kind.MAX) {
                 if (other.extreme != null && (extreme == null || vc.compare(other.extreme, extreme) > 0)) {
+                    extreme = other.extreme;
+                }
+                return;
+            }
+            if (spec.kind == Kind.SAMPLE) {
+                if (extreme == null && other.extreme != null) {
                     extreme = other.extreme;
                 }
                 return;
@@ -810,7 +928,7 @@ final class FastGroupStep implements QueryEvaluationStep {
             if (spec.kind == Kind.COUNT_ALL || spec.kind == Kind.COUNT_VAR || spec.kind == Kind.COUNT_DISTINCT_VAR) {
                 return vf.createLiteral(BigInteger.valueOf(count));
             }
-            if (spec.kind == Kind.MIN || spec.kind == Kind.MAX) {
+            if (spec.kind == Kind.MIN || spec.kind == Kind.MAX || spec.kind == Kind.SAMPLE) {
                 return extreme;
             }
             if (error) {
