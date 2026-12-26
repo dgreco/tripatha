@@ -596,6 +596,21 @@
         });
     }
 
+    // ---- Server version badge (GET /ui/config) ----
+
+    const versionBadge = document.getElementById("tripatha-version");
+    if (versionBadge) {
+        window.fetch(new URL("ui/config", window.location.href).href, { headers: { "Accept": "application/json" } })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((cfg) => {
+                if (cfg && cfg.version) {
+                    versionBadge.textContent = "v" + cfg.version;
+                    versionBadge.hidden = false;
+                }
+            })
+            .catch(() => {});
+    }
+
     // ---- SPARQL Formatter (button + Ctrl/Cmd+Shift+F) ----
 
     const formatBtn = document.getElementById("tripatha-format-btn");

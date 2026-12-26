@@ -5345,6 +5345,9 @@
       "glob": "application.yaml"
     },
     {
+      "glob": "tripatha-version.properties"
+    },
+    {
       "glob": "application.yml"
     },
     {
