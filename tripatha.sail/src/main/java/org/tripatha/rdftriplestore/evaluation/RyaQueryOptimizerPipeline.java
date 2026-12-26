@@ -192,6 +192,8 @@ public class RyaQueryOptimizerPipeline implements QueryOptimizerPipeline {
                 // Gives every join of a chain a statement pattern on its right, which is what the
                 // batched join and the entity prefetch work on.
                 new LeftDeepJoinOptimizer(),
+                // Splits multi-star bridge queries (e.g. C2) into parallel bushy hash joins (O58).
+                new BushyHashJoinOptimizer(statistics),
                 // Last: a star's merge becomes the driver of the left-deep chain.
                 new SubjectMergeOptimizer(statistics, conf, untracked, storeIntersects)));
         if (storeIntersects) {
