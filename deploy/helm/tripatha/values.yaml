@@ -72,7 +72,7 @@ backupCronJob:
 heap: "1g"
 
 rocksdb:
-  path: "/data/tripatha"
+  path: "/var/lib/tripatha"
 
 accumulo:
   instance: ""
