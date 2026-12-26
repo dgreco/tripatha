@@ -60,6 +60,16 @@ def rss_mb(pid: int) -> float:
         return 0.0
 
 
+def open_fds(pid: int) -> int:
+    try:
+        if platform.system() == "Linux":
+            return len(os.listdir(f"/proc/{pid}/fd"))
+        out = subprocess.check_output(["lsof", "-n", "-P", "-p", str(pid)], text=True, stderr=subprocess.DEVNULL)
+        return max(0, len(out.splitlines()) - 1)
+    except Exception:
+        return -1
+
+
 def start_server(binary: str, store_dir: str, prefix: str, port: int, heap: str, log_path: str):
     log_f = open(log_path, "ab")
     cmd = [
@@ -413,6 +423,7 @@ def main() -> int:
         threads.append(threading.Thread(target=disconnect_chaos_worker, daemon=True))
 
         t_start = time.monotonic()
+        fd_samples = [open_fds(proc.pid)]
         for t in threads:
             t.start()
 
@@ -421,11 +432,16 @@ def main() -> int:
                 stop_evt.set()
                 raise RuntimeError(f"Server CRASHED during Phase A with exit code {proc.returncode}!")
             rss_samples.append(rss_mb(proc.pid))
+            fd_samples.append(open_fds(proc.pid))
             time.sleep(2.0)
 
         stop_evt.set()
         for t in threads:
             t.join(timeout=30.0)
+        time.sleep(1.0)
+        fd_end = open_fds(proc.pid)
+        valid_fds = [f for f in fd_samples if f >= 0]
+        fd_leaked = (valid_fds and fd_end >= 0 and (fd_end - valid_fds[0]) > 256)
 
         elapsed = time.monotonic() - t_start
         qps = read_ok / elapsed if elapsed > 0 else 0.0
@@ -436,6 +452,8 @@ def main() -> int:
               f"expected live soak triples={write_triples_live} | errors {len(write_errors)}")
         print(f"  Chaos:    {chaos_timeouts} timeout-storm calls, {chaos_disconnects} mid-stream disconnects | unexpected {len(chaos_unexpected)}")
         print(f"  RSS (MB): start={rss_samples[0]:.0f} peak={max(rss_samples):.0f} end={rss_samples[-1]:.0f}")
+        if valid_fds:
+            print(f"  Open FDs: start={valid_fds[0]} peak={max(valid_fds)} end={fd_end} -> {'LEAK!' if fd_leaked else 'OK'}")
         if read_errors:
             print("  Sample read errors:", read_errors[:5])
         if write_errors:
@@ -514,7 +532,7 @@ def main() -> int:
             if mismatches > 0 or st_w not in (200, 201, 204) or cnt_after != 100:
                 raise RuntimeError(f"Crash-recovery cycle {cycle} failed verification!")
 
-        failed = bool(read_errors or write_errors or chaos_unexpected or actual_soak != write_triples_live or post_mismatches)
+        failed = bool(read_errors or write_errors or chaos_unexpected or actual_soak != write_triples_live or post_mismatches or fd_leaked)
         print(f"\nSOAK RESULT: {'PASS' if not failed else 'FAIL'}")
         return 0 if not failed else 1
     finally:
