@@ -1833,6 +1833,16 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
             cacheHits++;
         }
 
+        /** Streams {@code (object, count)} pairs for {@code ?s <p> ?o} directly from {@code po} (O60). */
+        public CloseableIteration<org.tripatha.store.query.RyaStoreQueryEngine.ObjectCount> groupCountByObject(
+                final IRI predicate, final boolean distinctSubjects) {
+            if (!(ryaDAO.getQueryEngine() instanceof org.tripatha.store.query.RyaStoreQueryEngine qe)
+                    || !(conf instanceof org.tripatha.store.StoreRdfConfiguration sc)) {
+                return null;
+            }
+            return qe.groupCountByObject(RdfToRyaConversions.convertIRI(predicate), distinctSubjects, sc);
+        }
+
         /** Fast volatile check for whether any adaptive semi-join or predicate table is active (O55b/c/d). */
         public boolean hasAdaptiveTables() {
             return adaptiveCache != null && adaptiveCache.hasTables();

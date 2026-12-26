@@ -123,6 +123,18 @@ public final class RocksStore implements Store, FastStreamIngester, FastBulkFile
                 stats.sortAndSstSeconds(), stats.ingestSeconds(), stats.totalSeconds());
     }
 
+    @Override
+    public FastBulkFileLoader.Result bulkLoadStream(final StoreRdfConfiguration conf, final InputStream ntOrNqStream,
+            final long estimatedBytes, final RyaIRI defaultGraph, final boolean forceGraph, final String visibility,
+            final int threads, final Path tempDir, final int buckets, final Function<String, RyaStatement> fallback)
+            throws Exception {
+        final RocksBulkFileLoader.LoadStats stats = RocksBulkFileLoader.loadStream(
+                this, conf, ntOrNqStream, estimatedBytes, defaultGraph, forceGraph, visibility, threads, tempDir,
+                buckets, fallback);
+        return new FastBulkFileLoader.Result(stats.statements(), stats.parseAndPartitionSeconds(),
+                stats.sortAndSstSeconds(), stats.ingestSeconds(), stats.totalSeconds());
+    }
+
     /** Writes a table's memory to disk and fully compacts it. */
     public void compact(final String table) {
         database.compact(table);
