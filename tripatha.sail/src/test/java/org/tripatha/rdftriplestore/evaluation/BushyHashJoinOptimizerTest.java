@@ -193,6 +193,38 @@ class BushyHashJoinOptimizerTest {
         assertEquals(4, out.size(), "2 left rows × 2 right rows on k1 = 4 merged rows");
     }
 
+    @Test
+    void bushyHashJoinStepUsesReverseProbeWhenBuildSideIsBounded() {
+        final IRI k1 = VF.createIRI("urn:k:1");
+        final IRI a1 = VF.createIRI("urn:a:1");
+        final IRI b1 = VF.createIRI("urn:b:1");
+        final ThreadLocal<List<BindingSet>> revKeys = new ThreadLocal<>();
+
+        final QueryEvaluationStep leftFull = b -> {
+            throw new AssertionError("Full left scan should not run when reverseProbe covers build keys");
+        };
+        final QueryEvaluationStep right = b -> new CloseableIteratorIteration<>(List.of(row("v3", k1, "v4", b1)).iterator());
+        final QueryEvaluationStep leftReverse = b -> {
+            final List<BindingSet> keys = revKeys.get();
+            assertNotNull(keys);
+            assertEquals(1, keys.size());
+            assertEquals(k1, keys.get(0).getValue("v3"));
+            return new CloseableIteratorIteration<>(List.of(row("v3", k1, "v0", a1)).iterator());
+        };
+        final QueryEvaluationContext ctx = new QueryEvaluationContext.Minimal(null, VF, null);
+
+        final List<BindingSet> out = new ArrayList<>();
+        try (var it = new BushyHashJoinStep(leftFull, right, leftReverse, revKeys, "v3", ctx)
+                .evaluate(EmptyBindingSet.getInstance())) {
+            while (it.hasNext()) {
+                out.add(it.next());
+            }
+        }
+        assertEquals(1, out.size());
+        assertEquals(a1, out.get(0).getValue("v0"));
+        assertEquals(b1, out.get(0).getValue("v4"));
+    }
+
     private static BindingSet row(final String k1, final IRI v1, final String k2, final IRI v2) {
         final MapBindingSet bs = new MapBindingSet();
         bs.addBinding(k1, v1);

@@ -354,6 +354,34 @@ final class BushyHashJoinOptimizer implements QueryOptimizer {
         return order;
     }
 
+    /**
+     * Orders all {@link StatementPattern}s in a plain conjunctive {@code leftArg} connected from
+     * {@code joinVar} (used by {@link RyaEvaluationStrategy} to build the {@code O58b} reverse-probe
+     * plan from the build side's distinct join keys), or returns {@code null} if not plain/connected.
+     */
+    static List<StatementPattern> orderPatternsFromBound(final TupleExpr expr, final String joinVar) {
+        final List<StatementPattern> raw = new ArrayList<>();
+        if (!collectPatterns(expr, raw) || raw.isEmpty()) {
+            return null;
+        }
+        final List<Pat> pats = new ArrayList<>(raw.size());
+        for (int i = 0; i < raw.size(); i++) {
+            final StatementPattern sp = raw.get(i);
+            final double card = sp.isCardinalitySet() && Double.isFinite(sp.getCardinality())
+                    ? Math.max(1.0, sp.getCardinality()) : 1_000_000.0;
+            pats.add(new Pat(i, sp, card, varsOf(sp), varName(sp.getSubjectVar())));
+        }
+        final List<Pat> ordered = orderConnected(pats, Set.of(joinVar));
+        if (ordered == null) {
+            return null;
+        }
+        final List<StatementPattern> out = new ArrayList<>(ordered.size());
+        for (final Pat p : ordered) {
+            out.add(p.sp);
+        }
+        return out;
+    }
+
     private static TupleExpr buildLeftDeep(final List<Pat> order) {
         if (order == null || order.isEmpty()) {
             return null;
