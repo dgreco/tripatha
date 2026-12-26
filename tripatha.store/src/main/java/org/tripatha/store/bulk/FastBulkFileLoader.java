@@ -15,6 +15,7 @@
  */
 package org.tripatha.store.bulk;
 
+import java.io.InputStream;
 import java.nio.file.Path;
 import java.util.function.Function;
 
@@ -54,5 +55,14 @@ public interface FastBulkFileLoader {
      */
     Result bulkLoadFile(StoreRdfConfiguration conf, Path file, RyaIRI defaultGraph, boolean forceGraph,
             String visibility, int threads, Path tempDir, int buckets,
+            Function<String, RyaStatement> fallback) throws Exception;
+
+    /**
+     * Bulk-loads an uncompressed N-Triples or N-Quads byte stream directly into this store,
+     * allowing callers to pipe streamed Turtle / TriG / RDF/XML conversions without writing a
+     * temporary intermediate file to disk.
+     */
+    Result bulkLoadStream(StoreRdfConfiguration conf, InputStream ntOrNqStream, long estimatedBytes,
+            RyaIRI defaultGraph, boolean forceGraph, String visibility, int threads, Path tempDir, int buckets,
             Function<String, RyaStatement> fallback) throws Exception;
 }

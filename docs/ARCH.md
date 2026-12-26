@@ -2489,6 +2489,8 @@ Each optimization has a short tag, such as `O26`, by which the code, the commit 
 | 20.3.23 | Cost-based text cardinality (`TextCounts`) and calibrated small-PO / predicate-only adaptive caches (`AdaptivePredicateCache`) | O55 | [11.2](#112-how-a-patterns-cardinality-is-estimated), [12.3](#123-the-optimizer-pipeline), [16.4](#164-how-a-search-query-runs) |
 | 20.3.24 | Parallel bushy hash join + build-side reverse-probe (`BushyHashJoinOptimizer`, `BushyHashJoinStep`) | O58, O58b | [12.3](#123-the-optimizer-pipeline) |
 | 20.3.25 | Adaptive two-stage selective inner-filter prefetch (`EntityPrefetchStep`) | O59 | [13.5](#135-entity-prefetch-a-chain-of-joins-at-once) |
+| 20.3.26 | Streaming sorted-order `PO` group-count (`SortedPoGroupCountStep`) | O60 | [12.4](#124-evaluation-of-the-plan) |
+| 20.3.27 | Level-synchronous batched BFS property paths (`BatchedArbitraryLengthPathStep`) | O61 | [12.4](#124-evaluation-of-the-plan) |
 | **20.4** | **Stars: merged, then intersected in the servers** | | |
 | 20.4.1 | Merge joins | O22 | [13.6](#136-merge-joins-a-stars-constant-patterns-intersected) |
 | 20.4.2 | Slices, and subjects only | O24 | [13.6](#136-merge-joins-a-stars-constant-patterns-intersected) |
@@ -3322,9 +3324,34 @@ With `query.join.mergeratio=35` (Accumulo's default `lookupCost`) on 10M RocksDB
 
 **Measured (native PGO `-Xmx6g -Xms6g`, 12-core macOS NVMe, 100/100 exact parity with QLever):**
 - **WatDiv SF100 (`10.9M`):** overall 100/100 geo-mean dropped **`1.8 → 1.6 ms`** vs QLever `8.7 ms` (**`5.48×` faster** — new all-time record!); **Star `0.7 vs 5.5 ms`** (`S3` cut **`3.2 → 1.8–2.9 ms`**, up to **`3.04×` faster than QLever**), **Complex `33.0 vs 54.1 ms` (`1.64×` faster)** — `C1` **`12.1–12.3 ms`** (`1.64×` vs QLever), **`C2` `11.1–11.4 ms`** (**`3.14×` faster than QLever**, down from `15.6 ms`!).
+- **WatDiv SF1000 (`109.1M`, `4.00 GB`, 100/100 exact parity):** overall 100-query geo-mean dropped **`8.0 → 7.7 ms`** vs QLever `12.6 ms` (**`1.64×` faster than QLever at 109.1M** — Linear `3.2 vs 4.3 ms`, Star `2.5 vs 6.9 ms`, Snowflake `7.6 vs 17.8 ms`); **`S3` cut `60.5 → 18.7–20.7 ms` (`3.1×` faster)**, **`C1` cut `130–152 → 84.4–105.9 ms` (`1.6×` faster)**, **`C2` cut `363 → 330.4–338.1 ms` (`2.7×` faster than baseline)**.
 - **BSBM BI (`10.1M`, 37 comparable queries vs QLever):** **`38.8 vs 36.5 ms`** (`B01` cut `162.4 → 139.4 ms`, `B04` `29.8 vs 754.7 ms` = `25.3×` faster, `B02` `8.6 vs 87.2 ms` = `10.2×` faster, `40/40` solved while QLever OOMs on `B04-03`).
 
-**Verified:** `EntityPrefetchIT.twoStageSelectiveFilterPrefetchSkipsDeadSiblingLookups`, all `128/128` `tripatha.sail` unit tests, all `259/259` `tripatha.sail` RocksDB ITs, and 100/100 WatDiv SF100 + BSBM BI parity.
+**Verified:** `EntityPrefetchIT.twoStageSelectiveFilterPrefetchSkipsDeadSiblingLookups`, all `128/128` `tripatha.sail` unit tests, all `259/259` `tripatha.sail` RocksDB ITs, and 100/100 WatDiv SF100, SF1000 & BSBM BI parity.
+
+#### 20.3.26 Streaming sorted-order `PO` group-count (O60)
+
+**The problem.** Single-predicate object histograms (`SELECT ?o (COUNT(?s) AS ?n) WHERE { ?s <p> ?o } GROUP BY ?o`, such as `rdf:type` class counts on real-world knowledge graphs) previously decoded every subject IRI, allocated a `RyaStatement` and `BindingSet` per triple, and hashed every object into `FastGroupStep` — even though `po` rows (`p 00 o 00 s 01 type`) are already physically sorted by object bytes `o`.
+
+**How it works (`RyaStoreQueryEngine.groupCountByObject`, `SortedPoGroupCountStep`):**
+- Triggers in `RyaEvaluationStrategy.prepare(Group, context)` on single-key `COUNT(*)` / `COUNT(?s)` / `COUNT(DISTINCT ?s)` over `?s <p> ?o` with no dataset, no context variable, and non-hashed row layout.
+- Scans `po` directly through `Store.scan` (preserving visibility, TTL, and cross-thread cancellation across RocksDB, Accumulo, and HBase), comparing raw `(o, type)` byte slices (`Arrays.equals`) without decoding subjects or allocating statements per triple, spilling only rare same-bytes mixed-type collisions into a tiny per-group map, and decoding each distinct object once via `WholeRowTripleResolver.deserializeObject`.
+
+**Measured (native PGO `-Xmx6g -Xms6g`, YAGO 4.5 16.48M unique Wikidata + Schema.org triples):**
+- `Y01-top-classes` (`SELECT ?c (COUNT(?s) AS ?n) WHERE { ?s rdf:type ?c } GROUP BY ?c ORDER BY DESC(?n) LIMIT 15`): **`62.2 → 44.2 ms` (`1.41×` faster)**, exact `15 == 15` parity with QLever.
+
+#### 20.3.27 Level-synchronous batched BFS for transitive property paths (O61)
+
+**The problem.** RDF4J's default `ArbitraryLengthPathIteration` issues one individual store lookup per visited node during `p+` / `p*` traversal (e.g., 11,975 sequential lookups for `rdfs:subClassOf+ <schema:Organization>` on YAGO 4.5).
+
+**How it works (`BatchedArbitraryLengthPathStep`):**
+- Triggers in `RyaEvaluationStrategy.prepare(ArbitraryLengthPath, context)` on single-predicate `p+` / `p*` paths (`minLength <= 1`, no context var, no dataset) when exactly one endpoint is bound (forward on `SPO` or reverse on `PO`).
+- Expands one full BFS frontier level at a time via `StoreTripleSource.fetch` (`BatchLookup`, chunked to 1,000 keys/batch), keeping separate `emitted` and `expanded` sets to preserve exact SPARQL 1.1 cycle and self-loop semantics (`a p a` emits `a` for `p+`).
+
+**Measured (native PGO `-Xmx6g -Xms6g`, YAGO 4.5 16.48M unique Wikidata + Schema.org triples):**
+- `Y02-subclass-path` (`?sub rdfs:subClassOf+ <schema:Organization>`, `11,974` rows): **`53.0 → 20.5 ms` (`2.59×` faster)**, exact `11,974 == 11,974` parity with QLever.
+
+**Verified (`O60` & `O61`):** `SortedPoGroupCountAndPathIT` (mixed types, `COUNT` vs `COUNT(DISTINCT)`, visibility labels, forward/reverse/cyclic/self-loop/`p*` paths), `ArbitraryLengthQueryIT`, `W3cSparqlComplianceIT`, and full `tripatha.sail` RocksDB ITs.
 
 ### 20.4 Stars: merged, then intersected in the servers
 

@@ -19,10 +19,13 @@ package org.tripatha.store.query;
  * under the License.
  */
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Deque;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -194,6 +197,42 @@ public class RyaStoreQueryEngine implements RyaQueryEngine<StoreRdfConfiguration
         }
     }
 
+    /** One distinct object value and its exact statement/subject count from a streaming {@code po} scan (O60). */
+    public record ObjectCount(RyaType object, long count) {
+    }
+
+    /**
+     * Streams {@code SELECT ?o (COUNT(?s) AS ?n) WHERE { ?s <p> ?o } GROUP BY ?o} (and
+     * {@code COUNT(DISTINCT ?s)}) directly from {@code po} in physical object order without
+     * decoding subjects or allocating statements per triple (ARCH.md 20.3.26, O60).
+     */
+    public CloseableIteration<ObjectCount> groupCountByObject(final RyaIRI predicate, final boolean distinctSubjects,
+            StoreRdfConfiguration conf) {
+        Preconditions.checkNotNull(predicate);
+        if (conf == null) {
+            conf = configuration;
+        }
+        Preconditions.checkArgument(!Boolean.TRUE.equals(conf.isPrefixRowsWithHash()),
+                "Streaming PO group-count does not support the hashed row layout");
+        try {
+            final byte[] prefix = Bytes.concat(predicate.getData().getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                    RdfCloudTripleStoreConstants.DELIM_BYTES);
+            final byte[] stop = Bytes.concat(prefix, RdfCloudTripleStoreConstants.LAST_BYTES);
+            final ScanSpec spec = spec(null, null, null, null, conf, conf.getBatchSize());
+            final RyaStatement pattern = new RyaStatement(null, predicate, null);
+            final CellScanner cells;
+            try (StoreTrace.Reason why = StoreTrace.reason(() -> "streaming PO group-count " + TraceText.pattern(pattern)
+                    + (distinctSubjects ? " (DISTINCT)" : ""))) {
+                cells = store.scan(table(TABLE_LAYOUT.PO, conf), KeyRange.rows(prefix, true, stop, false), spec);
+            }
+            return new PoObjectCountIterator(cells, prefix.length, distinctSubjects);
+        } catch (final RyaDAOException e) {
+            throw e;
+        } catch (final Exception e) {
+            throw new RyaDAOException(e);
+        }
+    }
+
     /**
      * Reads one slice of a whole predicate {@code ?s <p> ?o} from {@code po} (ARCH.md 20.4.6, O7b),
      * decoding statements as they are iterated (so a slice thread decodes its own statements).
@@ -335,6 +374,202 @@ public class RyaStoreQueryEngine implements RyaQueryEngine<StoreRdfConfiguration
                 cells.close();
             }
         };
+    }
+
+    /**
+     * Streams {@code (object, count)} pairs from a {@code po} scan ({@code p 00 o 00 s 01 type})
+     * by comparing raw object byte slices without decoding subjects or allocating statements (O60).
+     */
+    private static final class PoObjectCountIterator implements CloseableIteration<ObjectCount> {
+        private final CellScanner cells;
+        private final int oStart;
+        private final boolean distinctSubjects;
+        private final Deque<ObjectCount> pending = new ArrayDeque<>();
+        private byte[] lookaheadRow;
+        private int lookaheadOEnd;
+        private int lookaheadTypeIdx;
+        private boolean exhausted;
+        private boolean closed;
+
+        PoObjectCountIterator(final CellScanner cells, final int oStart, final boolean distinctSubjects) {
+            this.cells = cells;
+            this.oStart = oStart;
+            this.distinctSubjects = distinctSubjects;
+        }
+
+        private record TypeKey(byte[] row, int start, int len) {
+            @Override
+            public boolean equals(final Object o) {
+                if (!(o instanceof TypeKey other) || len != other.len) {
+                    return false;
+                }
+                return Arrays.equals(row, start, start + len, other.row, other.start, other.start + len);
+            }
+
+            @Override
+            public int hashCode() {
+                int h = 1;
+                for (int i = 0; i < len; i++) {
+                    h = 31 * h + row[start + i];
+                }
+                return h;
+            }
+        }
+
+        private static final class MixedAcc {
+            final byte[] sampleRow;
+            final int oEnd;
+            final int typeIdx;
+            long count;
+            byte[] lastRow;
+            int lastSStart;
+            int lastSEnd;
+
+            MixedAcc(final byte[] row, final int oEnd, final int typeIdx) {
+                this.sampleRow = row;
+                this.oEnd = oEnd;
+                this.typeIdx = typeIdx;
+                this.count = 1L;
+                this.lastRow = row;
+                this.lastSStart = oEnd + 1;
+                this.lastSEnd = typeIdx;
+            }
+        }
+
+        private boolean readNextRow() {
+            while (cells.hasNext()) {
+                final byte[] row = cells.next().row();
+                final int oEnd = indexOfByte(row, RdfCloudTripleStoreConstants.DELIM_BYTE, oStart);
+                if (oEnd < 0) {
+                    continue;
+                }
+                final int typeIdx = indexOfByte(row, RdfCloudTripleStoreConstants.TYPE_DELIM_BYTE, oEnd + 1);
+                if (typeIdx < 0) {
+                    continue;
+                }
+                lookaheadRow = row;
+                lookaheadOEnd = oEnd;
+                lookaheadTypeIdx = typeIdx;
+                return true;
+            }
+            exhausted = true;
+            lookaheadRow = null;
+            return false;
+        }
+
+        private static int indexOfByte(final byte[] arr, final byte target, final int from) {
+            for (int i = from; i < arr.length; i++) {
+                if (arr[i] == target) {
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        private void fillPending() {
+            if (closed || !pending.isEmpty()) {
+                return;
+            }
+            if (lookaheadRow == null && (exhausted || !readNextRow())) {
+                return;
+            }
+            final byte[] firstRow = lookaheadRow;
+            final int firstOEnd = lookaheadOEnd;
+            final int firstTypeIdx = lookaheadTypeIdx;
+            final int firstTypeLen = firstRow.length - firstTypeIdx;
+            long count = 1L;
+            byte[] lastSRow = firstRow;
+            int lastSStart = firstOEnd + 1;
+            int lastSEnd = firstTypeIdx;
+            Map<TypeKey, MixedAcc> mixed = null;
+
+            while (readNextRow()) {
+                final byte[] row = lookaheadRow;
+                final int oEnd = lookaheadOEnd;
+                final int typeIdx = lookaheadTypeIdx;
+                if (!Arrays.equals(row, oStart, oEnd, firstRow, oStart, firstOEnd)) {
+                    break;
+                }
+                final int typeLen = row.length - typeIdx;
+                if (mixed == null && typeLen == firstTypeLen
+                        && Arrays.equals(row, typeIdx, row.length, firstRow, firstTypeIdx, firstRow.length)) {
+                    if (!distinctSubjects
+                            || !Arrays.equals(row, oEnd + 1, typeIdx, lastSRow, lastSStart, lastSEnd)) {
+                        count++;
+                        lastSRow = row;
+                        lastSStart = oEnd + 1;
+                        lastSEnd = typeIdx;
+                    }
+                } else {
+                    if (mixed == null) {
+                        mixed = new LinkedHashMap<>(4);
+                        final MixedAcc firstAcc = new MixedAcc(firstRow, firstOEnd, firstTypeIdx);
+                        firstAcc.count = count;
+                        firstAcc.lastRow = lastSRow;
+                        firstAcc.lastSStart = lastSStart;
+                        firstAcc.lastSEnd = lastSEnd;
+                        mixed.put(new TypeKey(firstRow, firstTypeIdx, firstTypeLen), firstAcc);
+                    }
+                    final TypeKey tk = new TypeKey(row, typeIdx, typeLen);
+                    final MixedAcc acc = mixed.get(tk);
+                    if (acc == null) {
+                        mixed.put(tk, new MixedAcc(row, oEnd, typeIdx));
+                    } else if (!distinctSubjects
+                            || !Arrays.equals(row, oEnd + 1, typeIdx, acc.lastRow, acc.lastSStart, acc.lastSEnd)) {
+                        acc.count++;
+                        acc.lastRow = row;
+                        acc.lastSStart = oEnd + 1;
+                        acc.lastSEnd = typeIdx;
+                    }
+                }
+            }
+
+            try {
+                if (mixed == null) {
+                    final RyaType obj = org.tripatha.api.resolver.triple.impl.WholeRowTripleResolver
+                            .deserializeObject(firstRow, oStart, firstOEnd, firstTypeIdx);
+                    pending.add(new ObjectCount(obj, count));
+                } else {
+                    for (final MixedAcc acc : mixed.values()) {
+                        final RyaType obj = org.tripatha.api.resolver.triple.impl.WholeRowTripleResolver
+                                .deserializeObject(acc.sampleRow, oStart, acc.oEnd, acc.typeIdx);
+                        pending.add(new ObjectCount(obj, acc.count));
+                    }
+                }
+            } catch (final Exception e) {
+                throw new RyaDAOException("Failed to decode PO object during streaming group-count", e);
+            }
+        }
+
+        @Override
+        public boolean hasNext() {
+            if (pending.isEmpty()) {
+                fillPending();
+            }
+            return !pending.isEmpty();
+        }
+
+        @Override
+        public ObjectCount next() {
+            if (!hasNext()) {
+                throw new NoSuchElementException();
+            }
+            return pending.poll();
+        }
+
+        @Override
+        public void remove() {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void close() {
+            if (!closed) {
+                closed = true;
+                pending.clear();
+                cells.close();
+            }
+        }
     }
 
     /** The subject bytes of po rows {@code p 00 object 00 subject typeInfo}. */
