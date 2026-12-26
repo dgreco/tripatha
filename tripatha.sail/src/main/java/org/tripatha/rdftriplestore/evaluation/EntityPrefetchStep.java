@@ -73,17 +73,20 @@ final class EntityPrefetchStep implements QueryEvaluationStep {
     private final QueryEvaluationStep driver;
     private final List<StatementPattern> patterns;
     private final BatchedJoinStep.LookupExtractor[] extractors;
+    private final boolean[] innerJoin;
     private final StoreTripleSource<?> source;
     private final JoinWindow sizes;
 
     EntityPrefetchStep(final QueryEvaluationStep driver, final List<StatementPattern> patterns,
-            final StoreTripleSource<?> source, final JoinWindow sizes, final QueryEvaluationContext context) {
+            final boolean[] innerJoin, final StoreTripleSource<?> source, final JoinWindow sizes,
+            final QueryEvaluationContext context) {
         this.driver = driver;
         this.patterns = patterns;
         this.extractors = new BatchedJoinStep.LookupExtractor[patterns.size()];
         for (int i = 0; i < patterns.size(); i++) {
             this.extractors[i] = new BatchedJoinStep.LookupExtractor(patterns.get(i), context);
         }
+        this.innerJoin = innerJoin;
         this.source = source;
         this.sizes = sizes;
     }
@@ -254,11 +257,24 @@ final class EntityPrefetchStep implements QueryEvaluationStep {
          * counted instead into {@code counted} ({@link CountedPattern}, ARCH.md 20.2.7, O26).
          */
         private void keysFor(final List<BindingSet> head, final Set<LookupKey> keys, final Set<LookupKey> counted) {
+            final boolean filterAdaptive = extractors.length >= 2 && source.hasAdaptiveTables();
             for (final BindingSet row : head) {
+                if (filterAdaptive && failsInnerAdaptive(row)) {
+                    continue;
+                }
                 for (final BatchedJoinStep.LookupExtractor extractor : extractors) {
                     extractor.addKey(row, keys, counted, true);
                 }
             }
+        }
+
+        private boolean failsInnerAdaptive(final BindingSet row) {
+            for (int i = 0; i < extractors.length; i++) {
+                if (innerJoin[i] && extractors[i].isAdaptiveNoMatch(row, source)) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         private void release() {

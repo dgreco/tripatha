@@ -54,7 +54,7 @@ class AdaptivePredicateCacheTest {
                 return 4_000L; // threshold = max(256, 4000 / 8) = 500
             }
             if (P_COUNTRY.equals(predicate) && O_BIG.equals(object)) {
-                return 300_000L; // exceeds MAX_SEMIJOIN_CARD (250,000) -> never scanned
+                return 600_000L; // exceeds MAX_SEMIJOIN_CARD (500,000) -> never scanned
             }
             return -1L;
         };
@@ -117,5 +117,87 @@ class AdaptivePredicateCacheTest {
         cache.observeKeys(java.util.Collections.nCopies(25_000, k));
         assertEquals(1, scans.get(), "large PO semi-join triggers once probes reach poCard / 2");
         assertEquals(Integer.valueOf(1), cache.lookupRaw(s1, pLikes, oProd));
+    }
+
+    @Test
+    void predicateMapMaterializesVariableObjectLookupsAndPreservesMultiValues() {
+        final IRI pJob = VF.createIRI("urn:test:jobTitle");
+        final IRI s1 = VF.createIRI("urn:test:u1");
+        final IRI s2 = VF.createIRI("urn:test:u2");
+        final IRI s3 = VF.createIRI("urn:test:u3");
+        final var v1 = VF.createLiteral("Engineer");
+        final var v2a = VF.createLiteral("Manager");
+        final var v2b = VF.createLiteral("Director");
+        final List<Statement> stored = List.of(
+                VF.createStatement(s1, pJob, v1),
+                VF.createStatement(s2, pJob, v2a),
+                VF.createStatement(s2, pJob, v2b));
+        final AtomicInteger scans = new AtomicInteger();
+        final AdaptivePredicateCache.Stats stats = new AdaptivePredicateCache.Stats() {
+            @Override
+            public long predicateObjectCount(final IRI predicate, final org.eclipse.rdf4j.model.Value object) {
+                return -1L;
+            }
+
+            @Override
+            public long predicateCount(final IRI predicate) {
+                return pJob.equals(predicate) ? 4_000L : -1L; // threshold = max(512, 4000 / 2) = 2000
+            }
+        };
+        final AdaptivePredicateCache cache = new AdaptivePredicateCache(stats,
+                (p, o) -> {
+                    scans.incrementAndGet();
+                    assertNull(o);
+                    return new CloseableIteratorIteration<>(stored.iterator());
+                }, VF, 8);
+
+        cache.observeKeys(java.util.Collections.nCopies(1_500, LookupKey.of(s1, pJob, null)));
+        assertEquals(0, scans.get());
+        cache.observeKeys(java.util.Collections.nCopies(600, LookupKey.of(s1, pJob, null)));
+        assertEquals(1, scans.get());
+        assertTrue(cache.isCovered(LookupKey.of(s1, pJob, null)));
+        assertEquals(v1, cache.lookupRaw(s1, pJob, null));
+        assertEquals(List.of(v2a, v2b), cache.lookupRaw(s2, pJob, null));
+        assertSame(AdaptivePredicateCache.NO_MATCH, cache.lookupRaw(s3, pJob, null));
+        assertEquals(1L, cache.lookupCount(s1, pJob));
+        assertEquals(2L, cache.lookupCount(s2, pJob));
+        assertEquals(0L, cache.lookupCount(s3, pJob));
+        assertEquals(2, cache.lookupExisting(s2, pJob, null).size());
+    }
+
+    @Test
+    void countedPredicateSemiJoinTriggersAndCountsWithoutObjectValues() {
+        final IRI pVotes = VF.createIRI("urn:test:totalVotes");
+        final IRI s1 = VF.createIRI("urn:test:rev1");
+        final IRI s2 = VF.createIRI("urn:test:rev2");
+        final List<Statement> stored = List.of(
+                VF.createStatement(s1, pVotes, VF.createLiteral(10)),
+                VF.createStatement(s1, pVotes, VF.createLiteral(20)));
+        final AtomicInteger scans = new AtomicInteger();
+        final AdaptivePredicateCache.Stats stats = new AdaptivePredicateCache.Stats() {
+            @Override
+            public long predicateObjectCount(final IRI predicate, final org.eclipse.rdf4j.model.Value object) {
+                return -1L;
+            }
+
+            @Override
+            public long predicateCount(final IRI predicate) {
+                return pVotes.equals(predicate) ? 3_200L : -1L; // threshold = 400
+            }
+        };
+        final AdaptivePredicateCache cache = new AdaptivePredicateCache(stats,
+                (p, o) -> {
+                    scans.incrementAndGet();
+                    return new CloseableIteratorIteration<>(stored.iterator());
+                }, VF, 8);
+
+        cache.observeCountedKeys(java.util.Collections.nCopies(300, LookupKey.of(s1, pVotes, null)));
+        assertEquals(0, scans.get());
+        cache.observeCountedKeys(java.util.Collections.nCopies(150, LookupKey.of(s1, pVotes, null)));
+        assertEquals(1, scans.get());
+        assertEquals(2L, cache.lookupCount(s1, pVotes));
+        assertEquals(0L, cache.lookupCount(s2, pVotes));
+        // Counted set does not materialize object values, so lookupRaw remains uncovered.
+        assertNull(cache.lookupRaw(s1, pVotes, null));
     }
 }

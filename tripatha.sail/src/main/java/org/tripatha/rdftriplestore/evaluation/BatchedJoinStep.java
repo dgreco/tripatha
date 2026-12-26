@@ -159,6 +159,26 @@ final class BatchedJoinStep implements QueryEvaluationStep {
             return context != null ? context.getValue(var.getName()) : bs -> bs.getValue(var.getName());
         }
 
+        /**
+         * True when this pattern is already covered by an active {@link AdaptivePredicateCache}
+         * table in RAM and returns zero matches for {@code row} (O55d).
+         */
+        boolean isAdaptiveNoMatch(final BindingSet row, final StoreTripleSource<?> source) {
+            if (hasContextVar) {
+                return false;
+            }
+            final Value s = sConst != null ? sConst : (sGet != null ? sGet.apply(row) : null);
+            final Value p = pConst != null ? pConst : (pGet != null ? pGet.apply(row) : null);
+            final Value o = oConst != null ? oConst : (oGet != null ? oGet.apply(row) : null);
+            if (!(s instanceof Resource r) || !(p instanceof IRI pred)) {
+                return false;
+            }
+            if (countedPattern && o == null) {
+                return source.lookupAdaptiveCount(r, pred) == 0L;
+            }
+            return source.lookupAdaptiveRaw(r, pred, o) == AdaptivePredicateCache.NO_MATCH;
+        }
+
         void addKey(final BindingSet row, final Set<LookupKey> keys, final Set<LookupKey> counted,
                 final boolean requireSubjectOrObject) {
             final Value s = sConst != null ? sConst : (sGet != null ? sGet.apply(row) : null);

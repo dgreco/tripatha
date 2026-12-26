@@ -305,7 +305,12 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
             return batchedJoin(join, context, true);
         }
         final EntityChain chain = stage ? candidate.afterFirst() : candidate;
-        QueryEvaluationStep step = new EntityPrefetchStep(precompile(chain.driver(), context), chain.patterns(), source, window, context);
+        final boolean[] innerJoin = new boolean[chain.links().size()];
+        for (int i = 0; i < innerJoin.length; i++) {
+            innerJoin[i] = !(chain.links().get(i) instanceof LeftJoin);
+        }
+        QueryEvaluationStep step = new EntityPrefetchStep(precompile(chain.driver(), context), chain.patterns(),
+                innerJoin, source, window, context);
         StoreTrace.planningNote("join", () -> "RyaEntityPrefetch for " + chain.links().size()
                 + " lookups bound by the driver (" + chain.links().stream().filter(LeftJoin.class::isInstance).count()
                 + " OPTIONAL), window " + window.first() + " to " + window.maximum()
