@@ -93,7 +93,7 @@ under the License.
         <hadoop.version>3.5.0</hadoop.version>
         <!-- HBase 3.0.0 with the plain (unshaded) client; its own Hadoop 3.4.3 is replaced by ${hadoop.version}
              everywhere, which is what runs on JDK 25 (see BACKENDS-STUDY.md, phase 0). -->
-        <hbase.version>3.0.1</hbase.version>
+        <hbase.version>3.0.0</hbase.version>
         <rocksdb.version>11.14.0</rocksdb.version>
         <rdf4j.version>6.1.0</rdf4j.version>
 
