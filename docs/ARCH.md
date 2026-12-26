@@ -2486,7 +2486,8 @@ Each optimization has a short tag, such as `O26`, by which the code, the commit 
 | 20.3.20 | In-place row decoding, zero-alloc RocksDB cells/prefix bounds, `StatementMetadata` fix, 1-var join seeds, and adaptive lookup cache | O52 | [12.4](#124-evaluation-of-the-plan) |
 | 20.3.21 | Direct prefetched join & `StoreStatementPatternStep`, exact fast decimal parser, IRI `BatchLookup` keys, and zero-copy cache hits | O53 | [12.4](#124-evaluation-of-the-plan) |
 | 20.3.22 | Adaptive PO/SPO hash anti-join/semi-join (`BatchedExistsFilterStep`), Yan & Larson eager partial `GROUP BY`, and direct chain join | O54 | [12.4](#124-evaluation-of-the-plan), [13.5](#135-entity-prefetch-a-chain-of-joins-at-once) |
-| 20.3.23 | Cost-based text cardinality (`TextCounts`) and calibrated small-PO semi-join (`AdaptivePredicateCache`) | O55 | [11.2](#112-how-a-patterns-cardinality-is-estimated), [12.3](#123-the-optimizer-pipeline), [16.4](#164-how-a-search-query-runs) |
+| 20.3.23 | Cost-based text cardinality (`TextCounts`) and calibrated small-PO / predicate-only adaptive caches (`AdaptivePredicateCache`) | O55 | [11.2](#112-how-a-patterns-cardinality-is-estimated), [12.3](#123-the-optimizer-pipeline), [16.4](#164-how-a-search-query-runs) |
+| 20.3.24 | Parallel bushy hash join for multi-star bridge queries (`BushyHashJoinOptimizer`, `BushyHashJoinStep`) | O58 | [12.3](#123-the-optimizer-pipeline) |
 | **20.4** | **Stars: merged, then intersected in the servers** | | |
 | 20.4.1 | Merge joins | O22 | [13.6](#136-merge-joins-a-stars-constant-patterns-intersected) |
 | 20.4.2 | Slices, and subjects only | O24 | [13.6](#136-merge-joins-a-stars-constant-patterns-intersected) |
@@ -3287,6 +3288,22 @@ With `query.join.mergeratio=35` (Accumulo's default `lookupCost`) on 10M RocksDB
 - **RDF 1.2 3.9M:** **`0.62 ms`** across all `40/40` (**`258.2×` faster than Oxigraph `160.1 ms`**, `R05` **`0.48 ms`** = `31,558×`).
 
 **Verified:** `IndexSearchOptimizerTest`, `AdaptivePredicateCacheTest`, `W3cSparqlComplianceIT`, official W3C `w3c/rdf-tests` SPARQL 1.1 & 1.2 runner (`708 / 761` = `93.0%`), full 5-module RocksDB verification, and native `smoke-test.sh` (`75/75`).
+
+#### 20.3.24 Parallel bushy hash join for multi-star bridge queries (O58)
+
+**The problem.** In multi-star bridge queries such as WatDiv `C2` (10 patterns across `Retailer → Offer → Product ?v3`, `User → Purchase → Product ?v3`, and `Product ?v3 → Review`), any left-deep plan starts from one star's tiny anchor (`?v0 legalName ?v1`, 128–12k rows), expands through its hub (`offers`), and must then traverse the *other* star backwards from the bridge variable `?v3` through high-fanout hub edges (`purchaseFor`, `makesPurchase`) before reaching its selective filters (`jobTitle`, `homepage`).
+
+**How it works (`BushyHashJoin`, `BushyHashJoinOptimizer`, `BushyHashJoinStep`):**
+- Runs in `RyaQueryOptimizerPipeline` after `LeftDeepJoinOptimizer` and before `SubjectMergeOptimizer` / `CountedPatternOptimizer` on connected conjunctive `Join` trees of 6–16 plain `StatementPattern`s with no outer bindings and no enclosing `LIMIT`.
+- Finds cut variables `v` separating at least two branches (`>= 3` patterns each) whose selective internal anchor is at least `15×` smaller than the bridge edge touching `v` (`bridgeCard >= 15 * anchorCard`) and at least 2 hops away from `v` (`Collections.disjoint(anchorPat.vars, bridgeVars)` — leaving 1-hop stars like `C1` left-deep).
+- Orders each branch left-deep from its own anchor (preserving `EntityPrefetchStep`, `BatchedJoinStep`, `CountedPattern`, and `AdaptivePredicateCache` independently inside both branches), wraps them in `BushyHashJoin(left, right, v)`, and attaches any remaining components (`C2`'s `hasReview` + `totalVotes`) above the hash join as normal left-deep lookups on the tiny surviving set of `v`.
+- `BushyHashJoinStep` executes the right (build) branch concurrently on a daemon worker thread (joined to `StoreTrace.current()`, cancelled & awaited cleanly in `handleClose()`) while priming the left (probe) branch, building a compact `HashMap<Value, Object>` (`BindingSet` or `List<BindingSet>`) on `v` and streaming merged rows.
+
+**Measured (native PGO `-Xmx6g -Xms6g`, 12-core macOS NVMe, 100/100 exact parity with QLever):**
+- **WatDiv SF100 (`10.9M`):** overall 100/100 geo-mean **`1.7 ms`** vs QLever `8.6 ms` (**`4.91×` faster**); **Complex `43.4 vs 52.9 ms` (`1.22×` faster than QLever)** — `C2` **`23.6–24.1 ms`** (`1.45×` faster than QLever `34.6 ms`, down from `32.0 ms` baseline), `C1` unchanged at **`13.8 ms`** (`1.44×` faster than QLever).
+- **WatDiv SF1000 (`109.1M`, `4.00 GB`, loaded in `196 s`):** overall 100/100 geo-mean **`7.9 ms`** vs QLever `12.5 ms` (**`1.57×` faster** — Linear `3.4 vs 4.3 ms`, Star `2.4 vs 6.5 ms`, Snowflake `7.5 vs 17.3 ms`); `C2` dropped **`818–890 ms → 612–653 ms`** (even with `793` rows vs `51` earlier), `C1` stayed **`85–90 ms`**.
+
+**Verified:** `BushyHashJoinOptimizerTest`, all `127/127` `tripatha.sail` unit tests, all `258/258` `tripatha.sail` RocksDB ITs, and 100/100 WatDiv SF100 & SF1000 exact parity.
 
 ### 20.4 Stars: merged, then intersected in the servers
 

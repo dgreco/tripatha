@@ -540,6 +540,11 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
         if (expr instanceof SubjectMergeJoin merge) {
             return prepare(merge, context);
         }
+        if (expr instanceof BushyHashJoin bushy) {
+            final QueryEvaluationStep left = precompile(bushy.getLeftArg(), context);
+            final QueryEvaluationStep right = precompile(bushy.getRightArg(), context);
+            return new BushyHashJoinStep(left, right, bushy.getJoinVar(), context);
+        }
         if (expr instanceof PredicateSlicePattern slice) {
             final QueryEvaluationStep fallback = precompile(slice.getPattern(), context);
             return tripleSource instanceof StoreTripleSource<?> source
