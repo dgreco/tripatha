@@ -1428,9 +1428,16 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
             if (adaptiveStats != null && this.queryCacheLimit > 0L) {
                 final int lookupCost = ryaDAO instanceof RyaStoreDAO dao
                         ? (int) Math.round(dao.getStore().capabilities().lookupCost()) : 8;
+                final AdaptivePredicateCache.SubjectBytesScanner rawSubjects =
+                        !Boolean.TRUE.equals(conf.isPrefixRowsWithHash())
+                                && conf instanceof org.tripatha.store.StoreRdfConfiguration sc
+                                && ryaDAO.getQueryEngine() instanceof org.tripatha.store.query.RyaStoreQueryEngine qe
+                                ? (p, o) -> qe.subjects(RdfToRyaConversions.convertIRI(p),
+                                        RdfToRyaConversions.convertValue(o), null, null, sc)
+                                : null;
                 this.adaptiveCache = new AdaptivePredicateCache(adaptiveStats,
                         (p, o) -> inGraphs(new Resource[0], graph -> pattern(null, p, o, graph)),
-                        getValueFactory(), lookupCost);
+                        rawSubjects, getValueFactory(), lookupCost);
             } else {
                 this.adaptiveCache = null;
             }
