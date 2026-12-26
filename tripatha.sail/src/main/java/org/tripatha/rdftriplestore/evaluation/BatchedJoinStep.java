@@ -160,6 +160,35 @@ final class BatchedJoinStep implements QueryEvaluationStep {
         }
 
         /**
+         * True when this pattern is a cheap selective filter suitable for stage-1 prefetching
+         * ahead of sibling patterns in {@link EntityPrefetchStep} (O59): either a counted
+         * predicate-existence check ({@code ?s <p> ?unused}) or a ground-object check
+         * ({@code ?s <p> <o>}).
+         */
+        boolean isStageFilter() {
+            if (hasContextVar || !(pConst instanceof IRI)) {
+                return false;
+            }
+            return (countedPattern && oConst == null) || (!countedPattern && oConst != null);
+        }
+
+        /**
+         * True when this stage-1 filter matched at least one statement for {@code row} in
+         * {@code stageBatch} or the query's caches (O59).
+         */
+        boolean matchesStageBatch(final BindingSet row, final StoreTripleSource.Batch stageBatch,
+                final StoreTripleSource<?> source) {
+            final Value s = sConst != null ? sConst : (sGet != null ? sGet.apply(row) : null);
+            final Value p = pConst != null ? pConst : (pGet != null ? pGet.apply(row) : null);
+            final Value o = oConst != null ? oConst : (oGet != null ? oGet.apply(row) : null);
+            if (!(s instanceof Resource r) || !(p instanceof IRI pred) || isLangLiteral(o)) {
+                return true;
+            }
+            final LookupKey key = LookupKey.of(r, pred, o);
+            return source.matchesStageBatch(key, countedPattern && o == null, stageBatch);
+        }
+
+        /**
          * True when this pattern is already covered by an active {@link AdaptivePredicateCache}
          * table in RAM and returns zero matches for {@code row} (O55d).
          */
