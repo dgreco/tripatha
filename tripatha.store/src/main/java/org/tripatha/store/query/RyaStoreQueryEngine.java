@@ -202,6 +202,53 @@ public class RyaStoreQueryEngine implements RyaQueryEngine<StoreRdfConfiguration
     }
 
     /**
+     * Zero-allocation filter callback for streaming {@code po} hash-joins (O63): receives the
+     * UTF-8 subject slice {@code row[subjStart..subjEnd)} directly from the raw {@code po} key
+     * and returns the caller's left-side payload on match, or {@code null} to skip object decoding.
+     */
+    @FunctionalInterface
+    public interface RawSubjectMatcher {
+        Object match(byte[] row, int subjStart, int subjEnd);
+    }
+
+    /** One matched left payload paired with the decoded {@link RyaType} object from a streaming {@code po} scan (O63). */
+    public record MatchedObject(Object leftPayload, RyaType object) {
+    }
+
+    /**
+     * Streams {@code po} for {@code predicate} once, probing {@code matcher} on raw UTF-8 subject
+     * bytes before decoding objects (ARCH.md 20.3.29, O63). Preserves cell visibility, TTL, and
+     * read snapshots via {@code conf}.
+     */
+    public CloseableIteration<MatchedObject> scanPredicateForSubjects(final RyaIRI predicate,
+            final RawSubjectMatcher matcher, StoreRdfConfiguration conf) {
+        Preconditions.checkNotNull(predicate);
+        Preconditions.checkNotNull(matcher);
+        if (conf == null) {
+            conf = configuration;
+        }
+        Preconditions.checkArgument(!Boolean.TRUE.equals(conf.isPrefixRowsWithHash()),
+                "Streaming PO hash-join does not support the hashed row layout");
+        try {
+            final byte[] prefix = Bytes.concat(predicate.getData().getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                    RdfCloudTripleStoreConstants.DELIM_BYTES);
+            final byte[] stop = Bytes.concat(prefix, RdfCloudTripleStoreConstants.LAST_BYTES);
+            final ScanSpec spec = spec(null, null, null, null, conf, conf.getBatchSize());
+            final RyaStatement pattern = new RyaStatement(null, predicate, null);
+            final CellScanner cells;
+            try (StoreTrace.Reason why = StoreTrace.reason(() -> "streaming PO hash-join (O63) "
+                    + TraceText.pattern(pattern))) {
+                cells = store.scan(table(TABLE_LAYOUT.PO, conf), KeyRange.rows(prefix, true, stop, false), spec);
+            }
+            return new PoMatchedObjectIterator(cells, prefix.length, matcher);
+        } catch (final RyaDAOException e) {
+            throw e;
+        } catch (final Exception e) {
+            throw new RyaDAOException(e);
+        }
+    }
+
+    /**
      * Streams {@code SELECT ?o (COUNT(?s) AS ?n) WHERE { ?s <p> ?o } GROUP BY ?o} (and
      * {@code COUNT(DISTINCT ?s)}) directly from {@code po} in physical object order without
      * decoding subjects or allocating statements per triple (ARCH.md 20.3.26, O60).
@@ -567,6 +614,89 @@ public class RyaStoreQueryEngine implements RyaQueryEngine<StoreRdfConfiguration
             if (!closed) {
                 closed = true;
                 pending.clear();
+                cells.close();
+            }
+        }
+    }
+
+    /**
+     * Streams {@code po} cells for one predicate, probing {@link RawSubjectMatcher} on raw UTF-8
+     * subject bytes before decoding objects (ARCH.md 20.3.29, O63).
+     */
+    private static final class PoMatchedObjectIterator implements CloseableIteration<MatchedObject> {
+        private final CellScanner cells;
+        private final int oStart;
+        private final RawSubjectMatcher matcher;
+        private MatchedObject next;
+        private long scanned;
+        private volatile boolean closed;
+
+        PoMatchedObjectIterator(final CellScanner cells, final int oStart, final RawSubjectMatcher matcher) {
+            this.cells = cells;
+            this.oStart = oStart;
+            this.matcher = matcher;
+        }
+
+        @Override
+        public boolean hasNext() {
+            if (closed) {
+                return false;
+            }
+            if (next != null) {
+                return true;
+            }
+            while (!closed && cells.hasNext()) {
+                if ((++scanned & 0x3FFL) == 0L && Thread.currentThread().isInterrupted()) {
+                    close();
+                    throw new org.eclipse.rdf4j.query.QueryInterruptedException(
+                            "Query interrupted during streaming PO hash-join scan");
+                }
+                final byte[] row = cells.next().row();
+                final int oEnd = PoObjectCountIterator.indexOfByte(row, RdfCloudTripleStoreConstants.DELIM_BYTE, oStart);
+                if (oEnd < 0) {
+                    continue;
+                }
+                final int typeIdx = PoObjectCountIterator.indexOfByte(row, RdfCloudTripleStoreConstants.TYPE_DELIM_BYTE,
+                        oEnd + 1);
+                if (typeIdx < 0) {
+                    continue;
+                }
+                final Object payload = matcher.match(row, oEnd + 1, typeIdx);
+                if (payload == null) {
+                    continue;
+                }
+                try {
+                    final RyaType obj = org.tripatha.api.resolver.triple.impl.WholeRowTripleResolver
+                            .deserializeObject(row, oStart, oEnd, typeIdx);
+                    next = new MatchedObject(payload, obj);
+                    return true;
+                } catch (final Exception e) {
+                    throw new RyaDAOException("Failed to decode PO object during streaming hash-join", e);
+                }
+            }
+            return false;
+        }
+
+        @Override
+        public MatchedObject next() {
+            if (!hasNext()) {
+                throw new NoSuchElementException();
+            }
+            final MatchedObject out = next;
+            next = null;
+            return out;
+        }
+
+        @Override
+        public void remove() {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void close() {
+            if (!closed) {
+                closed = true;
+                next = null;
                 cells.close();
             }
         }

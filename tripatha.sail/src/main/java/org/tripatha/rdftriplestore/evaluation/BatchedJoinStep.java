@@ -19,7 +19,9 @@ package org.tripatha.rdftriplestore.evaluation;
  * under the License.
  */
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -28,7 +30,10 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
+import org.tripatha.api.resolver.RdfToRyaConversions;
+import org.tripatha.api.resolver.RyaToRdfConversions;
 import org.tripatha.rdftriplestore.RdfCloudTripleStoreConnection.StoreTripleSource;
+import org.tripatha.store.query.RyaStoreQueryEngine;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.LookAheadIteration;
 import org.eclipse.rdf4j.model.IRI;
@@ -355,8 +360,18 @@ final class BatchedJoinStep implements QueryEvaluationStep {
      * binds statements straight out of the fetched batch map without re-hashing keys or wrapping
      * per-row iterations. Falls back to {@code directRight.evaluate(row)} on batch overflow,
      * single-row windows, or unbatched keys (e.g. full scans).
+     *
+     * <p>When cumulative probes against a large constant predicate {@code (?s, <p>, ?o)} exceed
+     * the sequential-scan break-even point ({@code O63}), buffers bounded left-side chunks into
+     * a raw UTF-8 subject-bytes hash map and streams {@code po} once per chunk without decoding
+     * non-matching objects.
      */
     private final class DirectBatchedJoinIteration extends LookAheadIteration<BindingSet> {
+        private static final long STREAM_MIN_PROBES = 32_768L;
+        private static final long STREAM_MIN_PRED_CARD = AdaptivePredicateCache.MAX_SEMIJOIN_CARD + 1L;
+        private static final long STREAM_MAX_PRED_CARD = 50_000_000L;
+        private static final int STREAM_CHUNK_ROWS = 131_072;
+
         private final CloseableIteration<BindingSet> leftRows;
         private int window = windows.first();
         private List<BindingSet> rows;
@@ -377,11 +392,41 @@ final class BatchedJoinStep implements QueryEvaluationStep {
         private boolean rawOFree;
         private final Value[] spoBuf = new Value[3];
         private boolean adaptiveStreaming;
+        private long cumulativeProbes;
+        private long streamTrigger = -1L;
+        private final AtomicReference<CloseableIteration<RyaStoreQueryEngine.MatchedObject>> streamScan = new AtomicReference<>();
+        private Resource streamSubj;
+        private IRI streamPred;
+        private Value streamObj;
+        private List<BindingSet> streamLeftList;
+        private int streamLeftIdx;
+        private List<BindingSet> deferredRows;
+        private int deferredIdx;
         private final AtomicReference<CloseableIteration<BindingSet>> fallback = new AtomicReference<>();
         private volatile boolean closed;
 
         DirectBatchedJoinIteration(final CloseableIteration<BindingSet> leftRows) {
             this.leftRows = leftRows;
+        }
+
+        private boolean hasMoreLeft() {
+            return (deferredRows != null && deferredIdx < deferredRows.size()) || leftRows.hasNext();
+        }
+
+        private BindingSet nextLeft() {
+            if (deferredRows != null) {
+                if (deferredIdx < deferredRows.size()) {
+                    final BindingSet row = deferredRows.get(deferredIdx++);
+                    if (deferredIdx >= deferredRows.size()) {
+                        deferredRows = null;
+                        deferredIdx = 0;
+                    }
+                    return row;
+                }
+                deferredRows = null;
+                deferredIdx = 0;
+            }
+            return leftRows.next();
         }
 
         @Override
@@ -413,6 +458,43 @@ final class BatchedJoinStep implements QueryEvaluationStep {
                         }
                     }
                     rawValueList = null;
+                }
+                if (streamLeftList != null) {
+                    final int size = streamLeftList.size();
+                    while (streamLeftIdx < size) {
+                        final BindingSet bound = directRight.bindRawValue(streamLeftList.get(streamLeftIdx++),
+                                false, true, streamObj, streamSubj, streamPred, null);
+                        if (bound != null) {
+                            return bound;
+                        }
+                    }
+                    streamLeftList = null;
+                }
+                final CloseableIteration<RyaStoreQueryEngine.MatchedObject> ss = streamScan.get();
+                if (ss != null) {
+                    while (!closed && ss.hasNext()) {
+                        final RyaStoreQueryEngine.MatchedObject hit = ss.next();
+                        final SubjectEntry entry = (SubjectEntry) hit.leftPayload();
+                        final Value objVal = RyaToRdfConversions.convertValue(hit.object());
+                        if (entry.left instanceof BindingSet single) {
+                            final BindingSet bound = directRight.bindRawValue(single, false, true, objVal,
+                                    entry.subject, streamPred, null);
+                            if (bound != null) {
+                                return bound;
+                            }
+                        } else {
+                            streamSubj = entry.subject;
+                            streamObj = objVal;
+                            streamLeftList = (List<BindingSet>) entry.left;
+                            streamLeftIdx = 0;
+                            break;
+                        }
+                    }
+                    if (streamLeftList != null) {
+                        continue;
+                    }
+                    closeStreamScan();
+                    continue;
                 }
                 if (currentStmts != null) {
                     final int size = currentStmts.size();
@@ -485,13 +567,13 @@ final class BatchedJoinStep implements QueryEvaluationStep {
                 rows = null;
                 rowKeys = null;
                 batchMap = null;
-                if (closed || !leftRows.hasNext()) {
+                if (closed || !hasMoreLeft()) {
                     return null;
                 }
                 // Once an adaptive semi-join or predicate table covers this join, stream left rows
                 // directly through the hash map with zero window buffering or LookupKey boxing (O55b/c).
                 if (adaptiveStreaming) {
-                    final BindingSet leftRow = leftRows.next();
+                    final BindingSet leftRow = nextLeft();
                     final Object adaptive = directRight.lookupAdaptiveForRow(leftRow, spoBuf);
                     if (adaptive != null) {
                         if (adaptive == AdaptivePredicateCache.NO_MATCH) {
@@ -528,12 +610,15 @@ final class BatchedJoinStep implements QueryEvaluationStep {
                     }
                     continue;
                 }
+                if (deferredRows == null && maybeStartStreamingHashJoin()) {
+                    continue;
+                }
                 final List<BindingSet> nextRows = new ArrayList<>(window);
                 final LookupKey[] nextKeys = new LookupKey[window];
                 final Set<LookupKey> uniqueKeys = LinkedHashSet.newLinkedHashSet(window);
                 int count = 0;
-                while (count < window && !closed && leftRows.hasNext()) {
-                    final BindingSet row = leftRows.next();
+                while (count < window && !closed && hasMoreLeft()) {
+                    final BindingSet row = nextLeft();
                     nextRows.add(row);
                     final LookupKey key = directRight.lookupKey(row);
                     nextKeys[count++] = key;
@@ -544,6 +629,7 @@ final class BatchedJoinStep implements QueryEvaluationStep {
                 if (closed) {
                     return null;
                 }
+                cumulativeProbes += uniqueKeys.size();
                 if (!uniqueKeys.isEmpty() && count > 1) {
                     final StoreTripleSource.Batch fetched = source.fetchDirect(uniqueKeys);
                     if (closed) {
@@ -559,6 +645,110 @@ final class BatchedJoinStep implements QueryEvaluationStep {
             return null;
         }
 
+        private boolean maybeStartStreamingHashJoin() {
+            if (streamTrigger == Long.MAX_VALUE || !leftRows.hasNext()) {
+                return false;
+            }
+            final long testTrigger = Long.getLong("tripatha.test.streamHashTrigger", 0L);
+            final long minCheck = testTrigger > 0L ? testTrigger : STREAM_MIN_PROBES;
+            if (cumulativeProbes < minCheck) {
+                return false;
+            }
+            final IRI constPred = directRight.constantPredicate();
+            if (constPred == null || directRight.constantObject() != null || directRight.isSubjectConstant()) {
+                streamTrigger = Long.MAX_VALUE;
+                return false;
+            }
+            if (streamTrigger < 0L) {
+                if (testTrigger > 0L) {
+                    streamTrigger = testTrigger;
+                } else {
+                    final long pCard = source.predicateCount(constPred);
+                    if (pCard < STREAM_MIN_PRED_CARD || pCard > STREAM_MAX_PRED_CARD) {
+                        streamTrigger = Long.MAX_VALUE;
+                        return false;
+                    }
+                    final int cost = Math.max(4, source.lookupCost());
+                    final long ratio = cost <= 10 ? 2L : Math.max(2L, cost / 2L);
+                    streamTrigger = Math.max(STREAM_MIN_PROBES, pCard / ratio);
+                }
+            }
+            if (cumulativeProbes < streamTrigger) {
+                return false;
+            }
+            final int minChunk = testTrigger > 0L
+                    ? Math.max(1, (int) Math.min(testTrigger, 1024L))
+                    : Math.max(2_048, (int) Math.min(streamTrigger / 2L, 16_384L));
+            final List<BindingSet> buffered = new ArrayList<>(Math.min(STREAM_CHUNK_ROWS, Math.max(minChunk, 4096)));
+            final List<BindingSet> otherRows = new ArrayList<>(0);
+            int eligibleCount = 0;
+            while (buffered.size() < STREAM_CHUNK_ROWS && !closed && leftRows.hasNext()) {
+                final BindingSet row = leftRows.next();
+                final LookupKey key = directRight.lookupKey(row);
+                if (key == null) {
+                    continue;
+                }
+                if (key.subject() != null && key.object() == null && constPred.equals(key.predicate())) {
+                    buffered.add(row);
+                    eligibleCount++;
+                } else {
+                    otherRows.add(row);
+                }
+            }
+            if (closed) {
+                return false;
+            }
+            if (eligibleCount < minChunk) {
+                // Remaining left stream is small: finish via normal batched lookup instead of scanning po.
+                streamTrigger = Long.MAX_VALUE;
+                if (!otherRows.isEmpty()) {
+                    buffered.addAll(otherRows);
+                }
+                if (!buffered.isEmpty()) {
+                    deferredRows = buffered;
+                    deferredIdx = 0;
+                }
+                return false;
+            }
+            final RawSubjectLeftMap leftMap = new RawSubjectLeftMap(eligibleCount);
+            for (int i = 0; i < buffered.size(); i++) {
+                final BindingSet row = buffered.get(i);
+                final LookupKey key = directRight.lookupKey(row);
+                if (key != null && key.subject() != null) {
+                    leftMap.put(key.subject(), row);
+                }
+            }
+            final CloseableIteration<RyaStoreQueryEngine.MatchedObject> scan =
+                    source.scanPredicateForSubjects(constPred, leftMap::get);
+            if (scan == null) {
+                streamTrigger = Long.MAX_VALUE;
+                if (!otherRows.isEmpty()) {
+                    buffered.addAll(otherRows);
+                }
+                deferredRows = buffered;
+                deferredIdx = 0;
+                return false;
+            }
+            streamPred = constPred;
+            streamScan.set(scan);
+            if (closed) {
+                closeStreamScan();
+                return false;
+            }
+            if (!otherRows.isEmpty()) {
+                deferredRows = otherRows;
+                deferredIdx = 0;
+            }
+            return true;
+        }
+
+        private void closeStreamScan() {
+            final CloseableIteration<RyaStoreQueryEngine.MatchedObject> ss = streamScan.getAndSet(null);
+            if (ss != null) {
+                ss.close();
+            }
+        }
+
         private void closeFallback() {
             final CloseableIteration<BindingSet> fb = fallback.getAndSet(null);
             if (fb != null) {
@@ -572,14 +762,139 @@ final class BatchedJoinStep implements QueryEvaluationStep {
             currentStmts = null;
             rawValueList = null;
             rawSemiJoinLeft = 0;
+            streamLeftList = null;
+            deferredRows = null;
             rows = null;
             rowKeys = null;
             batchMap = null;
             try {
-                closeFallback();
+                try {
+                    closeStreamScan();
+                } finally {
+                    closeFallback();
+                }
             } finally {
                 leftRows.close();
             }
+        }
+    }
+
+    /** Left-side hash-table entry pairing one distinct subject with its matching left row(s) (O63). */
+    private static final class SubjectEntry {
+        final Resource subject;
+        Object left; // BindingSet for 1 row, or List<BindingSet> for duplicates
+
+        SubjectEntry(final Resource subject, final BindingSet first) {
+            this.subject = subject;
+            this.left = first;
+        }
+
+        @SuppressWarnings("unchecked")
+        void add(final BindingSet row) {
+            if (left instanceof List<?> list) {
+                ((List<BindingSet>) list).add(row);
+            } else {
+                final List<BindingSet> multi = new ArrayList<>(2);
+                multi.add((BindingSet) left);
+                multi.add(row);
+                left = multi;
+            }
+        }
+    }
+
+    /**
+     * Compact open-addressing hash map keyed by raw UTF-8 subject bytes for {@code O63} streaming
+     * {@code po} hash-joins: probes {@code (row, subjStart, subjEnd)} directly with zero allocation.
+     */
+    private static final class RawSubjectLeftMap {
+        private byte[][] keys;
+        private SubjectEntry[] values;
+        private int mask;
+        private int size;
+        private int resizeAt;
+
+        RawSubjectLeftMap(final int expectedEntries) {
+            int cap = 64;
+            final long wanted = Math.max(64L, ((long) expectedEntries * 10L) / 7L + 1L);
+            while (cap < wanted && cap < (1 << 22)) {
+                cap <<= 1;
+            }
+            this.keys = new byte[cap][];
+            this.values = new SubjectEntry[cap];
+            this.mask = cap - 1;
+            this.resizeAt = (cap * 7) / 10;
+        }
+
+        void put(final Resource subject, final BindingSet row) {
+            if (size >= resizeAt) {
+                rehash();
+            }
+            final String s = subject instanceof IRI ? subject.stringValue()
+                    : RdfToRyaConversions.convertResource(subject).getData();
+            final byte[] utf8 = s.getBytes(StandardCharsets.UTF_8);
+            int slot = hashSlice(utf8, 0, utf8.length) & mask;
+            while (true) {
+                final byte[] existing = keys[slot];
+                if (existing == null) {
+                    keys[slot] = utf8;
+                    values[slot] = new SubjectEntry(subject, row);
+                    size++;
+                    return;
+                }
+                if (Arrays.equals(existing, utf8)) {
+                    values[slot].add(row);
+                    return;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+
+        SubjectEntry get(final byte[] row, final int subjStart, final int subjEnd) {
+            final int len = subjEnd - subjStart;
+            int slot = hashSlice(row, subjStart, subjEnd) & mask;
+            while (true) {
+                final byte[] existing = keys[slot];
+                if (existing == null) {
+                    return null;
+                }
+                if (existing.length == len && Arrays.equals(existing, 0, len, row, subjStart, subjEnd)) {
+                    return values[slot];
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+
+        private void rehash() {
+            final byte[][] oldKeys = keys;
+            final SubjectEntry[] oldVals = values;
+            final int newCap = oldKeys.length << 1;
+            final byte[][] newKeys = new byte[newCap][];
+            final SubjectEntry[] newVals = new SubjectEntry[newCap];
+            final int newMask = newCap - 1;
+            for (int i = 0; i < oldKeys.length; i++) {
+                final byte[] k = oldKeys[i];
+                if (k == null) {
+                    continue;
+                }
+                int slot = hashSlice(k, 0, k.length) & newMask;
+                while (newKeys[slot] != null) {
+                    slot = (slot + 1) & newMask;
+                }
+                newKeys[slot] = k;
+                newVals[slot] = oldVals[i];
+            }
+            this.keys = newKeys;
+            this.values = newVals;
+            this.mask = newMask;
+            this.resizeAt = (newCap * 7) / 10;
+        }
+
+        private static int hashSlice(final byte[] b, final int start, final int end) {
+            int h = 0x811c9dc5;
+            for (int i = start; i < end; i++) {
+                h = (h ^ (b[i] & 0xFF)) * 0x01000193;
+            }
+            return h;
         }
     }
 }

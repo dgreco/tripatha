@@ -204,6 +204,11 @@ final class StoreStatementPatternStep implements QueryEvaluationStep {
         return out;
     }
 
+    /** True when the subject term is a constant value. */
+    boolean isSubjectConstant() {
+        return sConst != null;
+    }
+
     /** Constant predicate IRI of this pattern, or {@code null} if predicate is a variable. */
     IRI constantPredicate() {
         return pConst instanceof IRI iri ? iri : null;

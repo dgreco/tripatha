@@ -2492,6 +2492,7 @@ Each optimization has a short tag, such as `O26`, by which the code, the commit 
 | 20.3.26 | Streaming sorted-order `PO` group-count (`SortedPoGroupCountStep`) | O60 | [12.4](#124-evaluation-of-the-plan) |
 | 20.3.27 | Level-synchronous batched BFS property paths (`BatchedArbitraryLengthPathStep`) | O61 | [12.4](#124-evaluation-of-the-plan) |
 | 20.3.28 | Raw UTF-8 subject-bytes open-addressing `AdaptivePredicateCache` (`RawSubjectSet`) | O62 | [12.4](#124-evaluation-of-the-plan) |
+| 20.3.29 | Bounded-memory streaming `PO` hash-join fallback for high-probe large predicates (`BatchedJoinStep`, `RyaStoreQueryEngine.scanPredicateForSubjects`) | O63 | [12.4](#124-evaluation-of-the-plan) |
 | **20.4** | **Stars: merged, then intersected in the servers** | | |
 | 20.4.1 | Merge joins | O22 | [13.6](#136-merge-joins-a-stars-constant-patterns-intersected) |
 | 20.4.2 | Slices, and subjects only | O24 | [13.6](#136-merge-joins-a-stars-constant-patterns-intersected) |
@@ -3369,6 +3370,19 @@ With `query.join.mergeratio=35` (Accumulo's default `lookupCost`) on 10M RocksDB
   - **100M Explore + BI (55 comparable, 60/60 solved by Tripatha):** **Tripatha `13.9 ms`** vs QLever `47.3 ms` (**`3.41×` faster**; QLever OOM'd on `B04-03` while Tripatha solved all `60/60` with zero timeouts/OOMs).
 
 **Verified:** `AdaptivePredicateCacheTest.rawSubjectBytesSemiJoinHandlesAsciiNonAsciiAndMultiplicity`, `BulkLoadAndAdminCliTest`, expanded `tripatha.standalone/smoke-test.sh` (77/77 checks on native PGO), WatDiv SF100 (100/100), and 100M BSBM (all 5 engines).
+
+#### 20.3.29 Bounded-memory streaming `PO` hash-join fallback for high-probe large predicates (O63)
+
+**The problem.** `AdaptivePredicateCache` (`O55c`) caps in-memory right-side predicate maps at `500,000` triples so large predicates (`> 500k` rows) never promote tens of megabytes into GraalVM Native Image Serial GC old-gen. When a `BatchedJoinStep` probes a predicate larger than `500k` triples hundreds of thousands of times (especially on distributed backends Accumulo/HBase where remote point-lookup RPCs cost `20–35×` a sequential scan), random `SPO` point lookups dominate wall-clock time.
+
+**How it works (`BatchedJoinStep.DirectBatchedJoinIteration`, `RyaStoreQueryEngine.scanPredicateForSubjects`):**
+- Tracks cumulative unique probes per `DirectBatchedJoinIteration` against constant-predicate patterns `(?s, <p>, ?o)` whose prefetched cardinality exceeds `MAX_SEMIJOIN_CARD` (`500,000`, up to `50M`).
+- Once cumulative probes exceed `max(32_768, pCard / ratio)` (`ratio = 2` on local multi-threaded RocksDB so hot in-cache parallel `BatchScan` is never regressed, and `max(2, lookupCost / 2)` on distributed Accumulo/HBase), buffers bounded left-side chunks (`131,072` rows, ~15 MB transient heap) into a compact open-addressing raw UTF-8 subject-bytes map (`RawSubjectLeftMap`) instead of materializing the right predicate.
+- Streams `po` once per chunk through `RyaStoreQueryEngine.scanPredicateForSubjects`, probing raw UTF-8 subject slices with zero allocation and decoding only matched objects via `WholeRowTripleResolver.deserializeObject` while preserving cell visibility, TTL, and read snapshots. Small remainders (`< minChunk`) finish via normal batched lookup.
+
+**Measured & verified:**
+- On 10M BSBM (`bsbm-28500`), calibrating `STREAM_MIN_PRED_CARD = 500,001` avoids over-scanning `285k`-row predicates (`B01-01` stays `119.3 ms` vs `242.0 ms` when triggered early at `8,906` probes; `B03-01` stays `50.8 ms`), keeping hot local parallel `BatchScan` at full speed while protecting large high-probe joins (`> 500k`) with bounded memory.
+- Verified by `StreamingHashJoinIT` (exact bag-semantics parity across single/multi-valued objects, duplicate left subjects, missing subjects, typed literals, and strict multi-tenant visibility isolation) and `MultiTenantVisibilityAuditIT` (concurrent multi-tenant zero-leak audit across `O58`–`O63` with `TENANT_A`, `TENANT_B`, `TENANT_A|TENANT_B`, and `TENANT_A&SECRET`).
 
 ### 20.4 Stars: merged, then intersected in the servers
 
