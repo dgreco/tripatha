@@ -718,8 +718,7 @@ final class BatchedJoinStep implements QueryEvaluationStep {
                     leftMap.put(key.subject(), row);
                 }
             }
-            final CloseableIteration<RyaStoreQueryEngine.MatchedObject> scan =
-                    source.scanPredicateForSubjects(constPred, leftMap::get);
+            final CloseableIteration<RyaStoreQueryEngine.MatchedObject> scan = openStreamScan(constPred, leftMap);
             if (scan == null) {
                 streamTrigger = Long.MAX_VALUE;
                 if (!otherRows.isEmpty()) {
@@ -740,6 +739,86 @@ final class BatchedJoinStep implements QueryEvaluationStep {
                 deferredIdx = 0;
             }
             return true;
+        }
+
+        /**
+         * Opens a single or {@code po}-sliced parallel streaming hash-join scan (O63/O63b):
+         * {@link RawSubjectLeftMap#get} is lock-free and read-only, so slice threads probe
+         * concurrently into a bounded {@link SliceQueue}.
+         */
+        private CloseableIteration<RyaStoreQueryEngine.MatchedObject> openStreamScan(final IRI pred,
+                final RawSubjectLeftMap leftMap) {
+            final int wanted = Math.max(1, source.mergeSlices());
+            final List<byte[]> bounds = wanted > 1 ? source.predicateBoundaries(pred, wanted) : List.of();
+            if (bounds.isEmpty()) {
+                return source.scanPredicateForSubjects(pred, leftMap::get);
+            }
+            final int count = bounds.size() + 1;
+            final List<CloseableIteration<RyaStoreQueryEngine.MatchedObject>> scans = new ArrayList<>(count);
+            boolean ok = false;
+            try {
+                for (int i = 0; i < count; i++) {
+                    final byte[] from = i == 0 ? null : bounds.get(i - 1);
+                    final byte[] to = i == count - 1 ? null : bounds.get(i);
+                    final CloseableIteration<RyaStoreQueryEngine.MatchedObject> slice =
+                            source.scanPredicateForSubjects(pred, leftMap::get, from, to);
+                    if (slice == null) {
+                        return null;
+                    }
+                    scans.add(slice);
+                }
+                ok = true;
+            } finally {
+                if (!ok) {
+                    for (final CloseableIteration<RyaStoreQueryEngine.MatchedObject> s : scans) {
+                        try {
+                            s.close();
+                        } catch (final RuntimeException ignored) {
+                        }
+                    }
+                }
+            }
+            final SliceQueue<RyaStoreQueryEngine.MatchedObject> queue = new SliceQueue<>(16, count);
+            for (final CloseableIteration<RyaStoreQueryEngine.MatchedObject> slice : scans) {
+                SubjectMergeStep.SLICE_THREADS.execute(() -> {
+                    int chunkSize = 32;
+                    try (slice) {
+                        List<RyaStoreQueryEngine.MatchedObject> batch = new ArrayList<>(chunkSize);
+                        while (!queue.stopped() && slice.hasNext()) {
+                            batch.add(slice.next());
+                            if (batch.size() >= chunkSize) {
+                                queue.put(batch);
+                                chunkSize = Math.min(1024, chunkSize * 2);
+                                batch = new ArrayList<>(chunkSize);
+                            }
+                        }
+                        if (!batch.isEmpty()) {
+                            queue.put(batch);
+                        }
+                    } catch (final Throwable t) {
+                        queue.fail(t);
+                        return;
+                    }
+                    queue.finish();
+                });
+            }
+            return new LookAheadIteration<>() {
+                @Override
+                protected RyaStoreQueryEngine.MatchedObject getNextElement() {
+                    return queue.take();
+                }
+
+                @Override
+                protected void handleClose() {
+                    queue.cancel();
+                    for (final CloseableIteration<RyaStoreQueryEngine.MatchedObject> s : scans) {
+                        try {
+                            s.close();
+                        } catch (final RuntimeException ignored) {
+                        }
+                    }
+                }
+            };
         }
 
         private void closeStreamScan() {

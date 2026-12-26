@@ -15,24 +15,24 @@
 class Tripatha < Formula
   desc "High-performance RDF 1.1/1.2 & SPARQL 1.1/1.2 triple store (native standalone executable)"
   homepage "https://tripatha.org/"
-  version "1.1.17"
+  version "1.2.28"
   license "Apache-2.0"
 
   on_macos do
     on_arm do
       url "https://github.com/dgreco/tripatha/releases/download/v#{version}/tripatha-v#{version}-macos-arm64.tar.gz"
-      sha256 "3ed988c6ea300e6c5226adc2b10bd4e3172beb20ee448e32315e2ff152a72ca4"
+      sha256 "4310a8b248567d32816a04be8e973ee3a0664cf0c19311055ee75d0d54e1e202"
     end
   end
 
   on_linux do
     on_arm do
       url "https://github.com/dgreco/tripatha/releases/download/v#{version}/tripatha-v#{version}-linux-arm64.tar.gz"
-      sha256 "5026376e88a3f2bf477b8d87013e6491016322829696ef47ed325bf4f0a7fd23"
+      sha256 "1d4097addd8cd9e7df3d6c56453cc5573e66927a167ee64bafe90e7a1d355066"
     end
     on_intel do
       url "https://github.com/dgreco/tripatha/releases/download/v#{version}/tripatha-v#{version}-linux-x64.tar.gz"
-      sha256 "bb2281621cafaa2e617aa3d06df82b0ee4147ff831fb21439d1b441a1b87524a"
+      sha256 "49f81786b66023e5ba746a9e8190e50543b7a404475bd0c23d28e11a2ab21353"
     end
   end
 
