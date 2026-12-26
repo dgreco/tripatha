@@ -200,4 +200,39 @@ class AdaptivePredicateCacheTest {
         // Counted set does not materialize object values, so lookupRaw remains uncovered.
         assertNull(cache.lookupRaw(s1, pVotes, null));
     }
+
+    @Test
+    void rawSubjectBytesSemiJoinHandlesAsciiNonAsciiAndMultiplicity() {
+        final IRI pLikes = VF.createIRI("urn:test:likes");
+        final IRI oProd = VF.createIRI("urn:test:Product0");
+        final IRI sAscii = VF.createIRI("urn:test:user1");
+        final IRI sUnicode = VF.createIRI("urn:test:用户_é");
+        final IRI sMiss = VF.createIRI("urn:test:nobody");
+        final List<byte[]> rawSubjects = List.of(
+                sAscii.stringValue().getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                sAscii.stringValue().getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                sUnicode.stringValue().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        final AtomicInteger rawScans = new AtomicInteger();
+        final AdaptivePredicateCache.Stats stats = (p, o) -> pLikes.equals(p) && oProd.equals(o) ? 1_000L : -1L;
+        final AdaptivePredicateCache cache = new AdaptivePredicateCache(
+                stats,
+                (p, o) -> {
+                    throw new AssertionError("Statement scanner should not be used when rawSubjectScanner is available");
+                },
+                (p, o) -> {
+                    rawScans.incrementAndGet();
+                    return new CloseableIteratorIteration<>(rawSubjects.iterator());
+                },
+                VF, 8);
+
+        cache.observeKeys(java.util.Collections.nCopies(300, LookupKey.of(sAscii, pLikes, oProd)));
+        assertEquals(1, rawScans.get());
+        assertTrue(cache.isCovered(LookupKey.of(sAscii, pLikes, oProd)));
+        assertEquals(2, cache.lookupExisting(sAscii, pLikes, oProd).size());
+        assertEquals(1, cache.lookupExisting(sUnicode, pLikes, oProd).size());
+        assertEquals(0, cache.lookupExisting(sMiss, pLikes, oProd).size());
+        assertSame(AdaptivePredicateCache.NO_MATCH, cache.lookupRaw(sMiss, pLikes, oProd));
+        assertEquals(1, cache.lookupRaw(sUnicode, pLikes, oProd));
+        assertEquals(2, cache.lookupRaw(sAscii, pLikes, oProd));
+    }
 }
