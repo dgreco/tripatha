@@ -2491,6 +2491,7 @@ Each optimization has a short tag, such as `O26`, by which the code, the commit 
 | 20.3.25 | Adaptive two-stage selective inner-filter prefetch (`EntityPrefetchStep`) | O59 | [13.5](#135-entity-prefetch-a-chain-of-joins-at-once) |
 | 20.3.26 | Streaming sorted-order `PO` group-count (`SortedPoGroupCountStep`) | O60 | [12.4](#124-evaluation-of-the-plan) |
 | 20.3.27 | Level-synchronous batched BFS property paths (`BatchedArbitraryLengthPathStep`) | O61 | [12.4](#124-evaluation-of-the-plan) |
+| 20.3.28 | Raw UTF-8 subject-bytes open-addressing `AdaptivePredicateCache` (`RawSubjectSet`) | O62 | [12.4](#124-evaluation-of-the-plan) |
 | **20.4** | **Stars: merged, then intersected in the servers** | | |
 | 20.4.1 | Merge joins | O22 | [13.6](#136-merge-joins-a-stars-constant-patterns-intersected) |
 | 20.4.2 | Slices, and subjects only | O24 | [13.6](#136-merge-joins-a-stars-constant-patterns-intersected) |
@@ -3352,6 +3353,22 @@ With `query.join.mergeratio=35` (Accumulo's default `lookupCost`) on 10M RocksDB
 - `Y02-subclass-path` (`?sub rdfs:subClassOf+ <schema:Organization>`, `11,974` rows): **`53.0 → 20.5 ms` (`2.59×` faster)**, exact `11,974 == 11,974` parity with QLever.
 
 **Verified (`O60` & `O61`):** `SortedPoGroupCountAndPathIT` (mixed types, `COUNT` vs `COUNT(DISTINCT)`, visibility labels, forward/reverse/cyclic/self-loop/`p*` paths), `ArbitraryLengthQueryIT`, `W3cSparqlComplianceIT`, and full `tripatha.sail` RocksDB ITs.
+
+#### 20.3.28 Raw UTF-8 subject-bytes open-addressing `AdaptivePredicateCache` (O62)
+
+**The problem.** Ground-object adaptive semi-joins (`O55b`, e.g., `(?s, <p>, <o>)` on `WatDiv L2`, `S3`, `F4`, `BSBM B01`) previously materialized `HashSet<Resource>` by scanning full `RyaStatement` objects through `queryEngine.query()`, allocating a `RyaStatement`, `RyaIRI`, `SimpleStatement`, `SimpleIRI`, and `HashMap.Node` per subject, and capped the low-threshold tier at `20,000` rows.
+
+**How it works (`AdaptivePredicateCache.RawSubjectSet`, `SubjectBytesScanner`):**
+- Uses `RyaStoreQueryEngine.subjects(predicate, object, null, null, conf)` directly on non-hashed layouts to stream raw UTF-8 `byte[]` subjects from `po` without decoding predicates, objects, or RDF4J statements.
+- Stores subjects + multiplicities in a compact power-of-2 open-addressing `byte[][]` / `int[]` table (`RawSubjectSet`, FNV-1a hash), probing ASCII `IRI`s directly from `String.charAt` with zero allocation per lookup (falling back to UTF-8 bytes for non-ASCII IRIs and `BNode`s), and raises `SMALL_SEMIJOIN_CARD` from `20,000` to `60,000`.
+
+**Measured (native PGO `-Xmx6g -Xms6g`, 12-core macOS NVMe):**
+- **WatDiv SF100 (`10.9M`, 100/100 exact parity with QLever):** **`1.6 ms`** vs QLever `8.6 ms` (**`5.35×` faster**; `F4` **`1.8–2.1 ms`** = `25.7×` faster than QLever, `C2` **`11.3 ms`** = `3.07×` faster).
+- **BSBM 100M (`100,061,705` triples, `-pc 285000`, all 5 engines on Explore + Tripatha vs QLever on Explore+BI):**
+  - **5-engine 100M Explore (33 comparable queries):** **Tripatha `2.1 ms`** vs Virtuoso `1.5 ms`, **Oxigraph `3.1 ms` (`1.43×` faster)**, **Fuseki `5.7 ms` (`2.67×` faster)**, **QLever `23.1 ms` (`10.73×` faster)** — `#1` of all 5 on `E06` (`119.1 ms`, `1.98×` vs Fuseki, `3.01×` vs Virtuoso, `3.09×` vs QLever, `26.1×` vs Oxigraph).
+  - **100M Explore + BI (55 comparable, 60/60 solved by Tripatha):** **Tripatha `13.9 ms`** vs QLever `47.3 ms` (**`3.41×` faster**; QLever OOM'd on `B04-03` while Tripatha solved all `60/60` with zero timeouts/OOMs).
+
+**Verified:** `AdaptivePredicateCacheTest.rawSubjectBytesSemiJoinHandlesAsciiNonAsciiAndMultiplicity`, `BulkLoadAndAdminCliTest`, expanded `tripatha.standalone/smoke-test.sh` (77/77 checks on native PGO), WatDiv SF100 (100/100), and 100M BSBM (all 5 engines).
 
 ### 20.4 Stars: merged, then intersected in the servers
 

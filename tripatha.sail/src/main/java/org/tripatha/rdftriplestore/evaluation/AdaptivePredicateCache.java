@@ -15,6 +15,8 @@
  */
 package org.tripatha.rdftriplestore.evaluation;
 
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -54,8 +56,8 @@ import org.tripatha.store.trace.StoreTrace;
  * {@code card / 2} probes so medium-probe queries never over-scan.
  */
 public final class AdaptivePredicateCache {
-    /** Small cardinality threshold using {@code card / lookupCost} trigger (O55b/O55c). */
-    static final long SMALL_SEMIJOIN_CARD = 20_000L;
+    /** Small cardinality threshold using {@code card / lookupCost} trigger (O55b/O55c/O62). */
+    static final long SMALL_SEMIJOIN_CARD = 60_000L;
     /** Maximum cardinality eligible for an adaptive table (requires {@code card / 2} probes above {@value #SMALL_SEMIJOIN_CARD}). */
     static final long MAX_SEMIJOIN_CARD = 500_000L;
     /** Hard scan cap if drifted stats underestimate cardinality. */
@@ -78,20 +80,165 @@ public final class AdaptivePredicateCache {
         CloseableIteration<? extends Statement> scan(IRI predicate, Value object);
     }
 
+    /** Optional raw UTF-8 subject-bytes scan on {@code po} for ground-object semi-joins (O62). */
+    @FunctionalInterface
+    public interface SubjectBytesScanner {
+        CloseableIteration<byte[]> scanSubjects(IRI predicate, Value object);
+    }
+
     private record PoKey(IRI predicate, Value object) {
     }
 
-    private static final class SemiJoinSet {
-        static final SemiJoinSet ABORTED = new SemiJoinSet(Set.of(), null);
-        final Set<Resource> subjects;
-        final Map<Resource, Integer> extraCounts; // non-null only when a subject repeats across graphs
+    /**
+     * Compact open-addressing UTF-8 subject-bytes set with multiplicity counts (O62), eliminating
+     * {@code RyaStatement}, {@code RyaIRI}, {@code SimpleIRI}, and {@code HashMap.Node} allocation
+     * on both build and ASCII probe.
+     */
+    private static final class RawSubjectSet {
+        private byte[][] keys;
+        private int[] counts;
+        private int mask;
+        private int size;
+        private int resizeAt;
 
-        SemiJoinSet(final Set<Resource> subjects, final Map<Resource, Integer> extraCounts) {
-            this.subjects = subjects;
-            this.extraCounts = extraCounts;
+        RawSubjectSet(final int expectedEntries) {
+            int cap = 64;
+            final long wanted = Math.max(64L, ((long) expectedEntries * 10L) / 7L + 1L);
+            while (cap < wanted && cap < (1 << 24)) {
+                cap <<= 1;
+            }
+            this.keys = new byte[cap][];
+            this.counts = new int[cap];
+            this.mask = cap - 1;
+            this.resizeAt = (cap * 7) / 10;
+        }
+
+        void add(final byte[] key) {
+            if (size >= resizeAt) {
+                rehash();
+            }
+            final int h = hashBytes(key);
+            int slot = h & mask;
+            while (true) {
+                final byte[] existing = keys[slot];
+                if (existing == null) {
+                    keys[slot] = key;
+                    counts[slot] = 1;
+                    size++;
+                    return;
+                }
+                if (Arrays.equals(existing, key)) {
+                    counts[slot]++;
+                    return;
+                }
+                slot = (slot + 1) & mask;
+            }
         }
 
         int multiplicity(final Resource subject) {
+            final String s = subject instanceof IRI ? subject.stringValue()
+                    : org.tripatha.api.resolver.RdfToRyaConversions.convertResource(subject).getData();
+            final int len = s.length();
+            int h = 0x811c9dc5;
+            boolean ascii = true;
+            for (int i = 0; i < len; i++) {
+                final char c = s.charAt(i);
+                if (c >= 0x80) {
+                    ascii = false;
+                    break;
+                }
+                h = (h ^ c) * 0x01000193;
+            }
+            if (ascii) {
+                int slot = h & mask;
+                while (true) {
+                    final byte[] existing = keys[slot];
+                    if (existing == null) {
+                        return 0;
+                    }
+                    if (equalsAscii(existing, s, len)) {
+                        return counts[slot];
+                    }
+                    slot = (slot + 1) & mask;
+                }
+            }
+            final byte[] utf8 = s.getBytes(StandardCharsets.UTF_8);
+            int slot = hashBytes(utf8) & mask;
+            while (true) {
+                final byte[] existing = keys[slot];
+                if (existing == null) {
+                    return 0;
+                }
+                if (Arrays.equals(existing, utf8)) {
+                    return counts[slot];
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+
+        private void rehash() {
+            final byte[][] oldKeys = keys;
+            final int[] oldCounts = counts;
+            final int newCap = oldKeys.length << 1;
+            final byte[][] newKeys = new byte[newCap][];
+            final int[] newCounts = new int[newCap];
+            final int newMask = newCap - 1;
+            for (int i = 0; i < oldKeys.length; i++) {
+                final byte[] k = oldKeys[i];
+                if (k == null) {
+                    continue;
+                }
+                int slot = hashBytes(k) & newMask;
+                while (newKeys[slot] != null) {
+                    slot = (slot + 1) & newMask;
+                }
+                newKeys[slot] = k;
+                newCounts[slot] = oldCounts[i];
+            }
+            this.keys = newKeys;
+            this.counts = newCounts;
+            this.mask = newMask;
+            this.resizeAt = (newCap * 7) / 10;
+        }
+
+        private static int hashBytes(final byte[] b) {
+            int h = 0x811c9dc5;
+            for (int i = 0; i < b.length; i++) {
+                h = (h ^ (b[i] & 0xFF)) * 0x01000193;
+            }
+            return h;
+        }
+
+        private static boolean equalsAscii(final byte[] b, final String s, final int len) {
+            if (b.length != len) {
+                return false;
+            }
+            for (int i = 0; i < len; i++) {
+                if ((b[i] & 0xFF) != s.charAt(i)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+
+    private static final class SemiJoinSet {
+        static final SemiJoinSet ABORTED = new SemiJoinSet(Set.of(), null, null);
+        final Set<Resource> subjects;
+        final Map<Resource, Integer> extraCounts; // non-null only when a subject repeats across graphs
+        final RawSubjectSet rawSubjects; // non-null for O62 raw-byte PO semi-joins
+
+        SemiJoinSet(final Set<Resource> subjects, final Map<Resource, Integer> extraCounts,
+                final RawSubjectSet rawSubjects) {
+            this.subjects = subjects;
+            this.extraCounts = extraCounts;
+            this.rawSubjects = rawSubjects;
+        }
+
+        int multiplicity(final Resource subject) {
+            if (rawSubjects != null) {
+                return rawSubjects.multiplicity(subject);
+            }
             if (!subjects.contains(subject)) {
                 return 0;
             }
@@ -128,6 +275,7 @@ public final class AdaptivePredicateCache {
 
     private final Stats stats;
     private final DirectScanner scanner;
+    private final SubjectBytesScanner rawSubjectScanner;
     private final ValueFactory vf;
     private final int lookupCost;
 
@@ -141,8 +289,14 @@ public final class AdaptivePredicateCache {
 
     public AdaptivePredicateCache(final Stats stats, final DirectScanner scanner, final ValueFactory vf,
             final int lookupCost) {
+        this(stats, scanner, null, vf, lookupCost);
+    }
+
+    public AdaptivePredicateCache(final Stats stats, final DirectScanner scanner,
+            final SubjectBytesScanner rawSubjectScanner, final ValueFactory vf, final int lookupCost) {
         this.stats = stats;
         this.scanner = scanner;
+        this.rawSubjectScanner = rawSubjectScanner;
         this.vf = vf;
         this.lookupCost = Math.max(4, lookupCost);
     }
@@ -401,12 +555,31 @@ public final class AdaptivePredicateCache {
 
     private SemiJoinSet buildSemiJoin(final IRI predicate, final Value object, final long estCard) {
         final int initCap = (int) Math.min(MAX_SEMIJOIN_SCAN, Math.max(64L, estCard));
+        final String label = object != null
+                ? "adaptive semi-join (O62): raw PO subject scan of " + predicate.getLocalName() + " = " + object + " (est. " + estCard + ")"
+                : "adaptive counted semi-join (O55c): PO scan of " + predicate.getLocalName() + " (est. " + estCard + ")";
+        if (object != null && rawSubjectScanner != null) {
+            final CloseableIteration<byte[]> rawIt = rawSubjectScanner.scanSubjects(predicate, object);
+            if (rawIt != null) {
+                final RawSubjectSet rawSet = new RawSubjectSet(initCap);
+                long seen = 0L;
+                try (StoreTrace.Reason why = StoreTrace.reason(() -> label); rawIt) {
+                    while (rawIt.hasNext()) {
+                        if ((++seen & 0x3FFL) == 0L && Thread.currentThread().isInterrupted()) {
+                            throw new QueryInterruptedException("Query interrupted during adaptive semi-join scan");
+                        }
+                        if (seen > MAX_SEMIJOIN_SCAN) {
+                            return SemiJoinSet.ABORTED;
+                        }
+                        rawSet.add(rawIt.next());
+                    }
+                }
+                return new SemiJoinSet(null, null, rawSet);
+            }
+        }
         final Set<Resource> subjects = HashSet.newHashSet(initCap);
         Map<Resource, Integer> extra = null;
         long seen = 0L;
-        final String label = object != null
-                ? "adaptive semi-join (O55b): PO scan of " + predicate.getLocalName() + " = " + object + " (est. " + estCard + ")"
-                : "adaptive counted semi-join (O55c): PO scan of " + predicate.getLocalName() + " (est. " + estCard + ")";
         try (StoreTrace.Reason why = StoreTrace.reason(() -> label);
                 CloseableIteration<? extends Statement> it = scanner.scan(predicate, object)) {
             while (it.hasNext()) {
@@ -425,7 +598,7 @@ public final class AdaptivePredicateCache {
                 }
             }
         }
-        return new SemiJoinSet(subjects, extra);
+        return new SemiJoinSet(subjects, extra, null);
     }
 
     @SuppressWarnings("unchecked")
