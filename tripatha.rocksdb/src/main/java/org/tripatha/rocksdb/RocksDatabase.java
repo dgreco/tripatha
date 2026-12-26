@@ -156,6 +156,7 @@ final class RocksDatabase {
                 .setMaxWriteBufferNumber(4)
                 .setLevel0FileNumCompactionTrigger(4);
         this.dbOptions = new DBOptions().setCreateIfMissing(true).setCreateMissingColumnFamilies(true)
+                .setMaxOpenFiles(4096)
                 .setMaxBackgroundJobs(bgJobs)
                 .setIncreaseParallelism(bgJobs)
                 .setAllowConcurrentMemtableWrite(true)

@@ -438,21 +438,12 @@ footer a:hover { color: var(--fg); }
       <p class="score-note" style="margin-top: 14px; max-width: 78ch">Measured on 2026-12-25 on the same 12-core, 26 GB macOS NVMe machine (median of 5 timed runs after 2 warm-ups; QLever result cache cleared before each run; all five engines held 109,135,460 unique statements). Under 32 concurrent HTTP clients on the 95 comparable SF1000 queries (0 errors across all engines): Tripatha JVM G1GC reached <strong>51.0 req/s</strong> (<code>p95 2,124 ms</code> — beating QLever's <code>2,259 ms</code> p95), Tripatha native reached <strong>24.9 req/s</strong> (<code>p95 4,368 ms</code>), ahead of Fuseki (<code>23.9 req/s</code>, <code>p95 10,702 ms</code>) and Oxigraph (<code>20.2 req/s</code>, <code>p95 16,742 ms</code>), behind QLever (<code>62.3 req/s</code>) and Virtuoso (<code>1,439 req/s</code>).</p>
 
       <div class="section-head" style="margin-top: 48px">
-        <p class="eyebrow">WatDiv · scale factor 2300 &amp; 4600 · 251M to 501.9M statements (25×–50× scale) &amp; Live Chaos Soak</p>
-        <h3 style="font-size: var(--step-2); font-weight: 600; letter-spacing: -0.02em; margin-top: 4px">Half a billion triples in 19.39 GB on one laptop — 19.5M-row streams and sub-second kill -9 recovery.</h3>
-        <p>Pushing the same 26 GB laptop to <strong>251.0M</strong> (<code>9.45 GB</code>) and <strong>501.9M unique statements</strong> (<code>505.2M</code> input triples, <code>19.39 GB</code> on disk — <code>39 B/triple</code> linear all the way from 10M to 502M), Tripatha keeps selective lookups sub-millisecond (<code>L1 0.5–0.8 ms</code>, <code>L3 0.5–0.8 ms</code>, <code>S1 1.1 ms</code>, <code>S7 0.3–0.4 ms</code>, <code>F5 1.3–1.7 ms</code>), <strong>beats QLever on Star and ties on Snowflake at 501.9M</strong>, streams <strong>19.47M-row</strong> HTTP results in <code>15.7 s</code> with zero OOMs, and passes live mixed read/write + timeout-storm + <code>SIGKILL</code> crash-recovery soaks with zero errors.</p>
+        <p class="eyebrow">WatDiv · scale factor 2300, 4600 &amp; 9200 · 251M to 1.005 BILLION statements (100× scale) &amp; Live Chaos Soak</p>
+        <h3 style="font-size: var(--step-2); font-weight: 600; letter-spacing: -0.02em; margin-top: 4px">One billion triples in 37.95 GB on one laptop — 39.3M-row streams and 0.65 s kill -9 recovery.</h3>
+        <p>Pushing the same 26 GB laptop past <strong>501.9M</strong> (<code>19.39 GB</code>) to <strong>1,004,518,524 unique statements</strong> (<code>1.011B</code> input triples, loaded in <code>36m31s</code> at <code>462k stmts/s</code>, <strong>37.95 GB</strong> on disk — <code>37.8 B/triple</code> linear all the way from 10M to 1B, true out-of-RAM on 26 GB), Tripatha keeps selective lookups sub-millisecond (<code>S7 0.2–0.3 ms</code>, <code>L3 0.4–0.5 ms</code>, <code>L1 0.5 ms</code>, <code>S1 0.9–1.1 ms</code> — <strong>85×–107× faster than QLever</strong>, <code>F5 0.9–1.4 ms</code> — <strong>17×–22× faster</strong>), streams <strong>39.27M-row</strong> HTTP results in <code>34.3 s</code> (<code>1.15M rows/s</code>, <code>3.9 GB</code> RSS, zero OOMs) with <strong>100/100 exact parity</strong>, and passes live mixed read/write + timeout-storm + <code>SIGKILL</code> crash-recovery soaks with zero errors.</p>
       </div>
 
       <div class="race" id="race-250m">
-        <article class="race-card">
-          <div><h3>WatDiv 251M · 95 comparable</h3><p class="sub">SF2300 geo-mean p50 (9.45 GB · 10M-row C3 in 7.64 s)</p></div>
-          <div class="bars">
-            <div class="bar"><span class="who">Virtuoso</span><div class="track"><div class="fill v" style="--w: 30.4%"></div></div><span class="val">3.8 ms</span></div>
-            <div class="bar"><span class="who">QLever</span><div class="track"><div class="fill q" style="--w: 94.4%"></div></div><span class="val">11.8 ms</span></div>
-            <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 100%"></div></div><span class="val">12.5 ms</span></div>
-          </div>
-          <p class="verdict">Beats QLever on Star (<em>4.5 vs 7.8 ms</em>) &amp; Snowflake (<em>18.7 vs 22.8 ms</em>) · Virtuoso <em>truncated C3 at 1.05M rows</em></p>
-        </article>
         <article class="race-card">
           <div><h3>WatDiv 501.9M · all 100 queries</h3><p class="sub">SF4600 (19.39 GB · 100/100 exact parity · 19.47M-row C3 in 15.7 s)</p></div>
           <div class="bars">
@@ -462,21 +453,29 @@ footer a:hover { color: var(--fg); }
           <p class="verdict">Beats QLever on Star (<em>10.1 vs 11.1 ms</em>), ties Snowflake (<em>28.9 ms</em>), streams <em>1.24M rows/s</em> on C3</p>
         </article>
         <article class="race-card">
+          <div><h3>WatDiv 1.005B · all 100 queries</h3><p class="sub">SF9200 out-of-RAM (37.95 GB · 100/100 parity · 39.27M-row C3 in 34.3 s)</p></div>
+          <div class="bars">
+            <div class="bar"><span class="who">QLever</span><div class="track"><div class="fill q" style="--w: 57.4%"></div></div><span class="val">34.6 ms</span></div>
+            <div class="bar us"><span class="who">Tripatha</span><div class="track"><div class="fill t" style="--w: 100%"></div></div><span class="val">60.3 ms</span></div>
+          </div>
+          <p class="verdict"><em>85–107×</em> faster on S1 (<em>1.0 ms</em>) &amp; <em>17–22×</em> on F5 (<em>1.2 ms</em>) · streams <em>1.15M rows/s</em> at <em>3.9 GB</em> RSS</p>
+        </article>
+        <article class="race-card">
           <div><h3>Live HTAP + Chaos + kill -9 Soak</h3><p class="sub">16R / 2W + timeout storm + mid-stream disconnects + 3× SIGKILL</p></div>
           <div class="bars">
             <div class="bar us"><span class="who">109M soak</span><div class="track"><div class="fill t" style="--w: 100%"></div></div><span class="val">1,312 req/s</span></div>
             <div class="bar us"><span class="who">251M soak</span><div class="track"><div class="fill t" style="--w: 22.3%"></div></div><span class="val">292 req/s</span></div>
             <div class="bar us"><span class="who">502M soak</span><div class="track"><div class="fill t" style="--w: 5.8%"></div></div><span class="val">76 req/s</span></div>
+            <div class="bar us"><span class="who">1.0B soak</span><div class="track"><div class="fill t" style="--w: 3.0%"></div></div><span class="val">39 req/s</span></div>
           </div>
-          <p class="verdict"><em>0 errors</em> at 109M, 251M &amp; 502M · <em>p50 2.4–3.5 ms</em> · <em>0.66–0.98 s</em> WAL recovery · exact count parity</p>
+          <p class="verdict"><em>0 errors</em> from 109M to 1.005B · <em>p50 2.4–4.0 ms</em> · <em>0.65 s</em> WAL recovery at 1B · exact count parity</p>
         </article>
       </div>
       <div class="legend" aria-hidden="true">
-        <span><i style="background: var(--ember)"></i>Tripatha (native PGO, -Xmx6g · 251M 9.45 GB · 502M 19.39 GB)</span>
-        <span><i style="background: var(--rose)"></i>Virtuoso 7.2.17 (6G · 251M 6.58 GB)</span>
-        <span><i style="background: var(--lilac)"></i>QLever 0.7.0 (-m 6G · 251M 7.19 GB · 502M 14.75 GB)</span>
+        <span><i style="background: var(--ember)"></i>Tripatha (native PGO, -Xmx6g · 502M 19.39 GB · 1.005B 37.95 GB)</span>
+        <span><i style="background: var(--lilac)"></i>QLever 0.7.0 (-m 6G · 502M 14.75 GB · 1.005B 29.85 GB)</span>
       </div>
-      <p class="score-note" style="margin-top: 14px; max-width: 78ch">Measured on 2026-12-25 on the same 12-core, 26 GB macOS NVMe machine (502M: 1 warm-up + 3 timed runs, 501,884,667 unique statements, 100/100 exact row parity with QLever). All three soak tests ran <code>tripatha.loader/stress-soak.py</code> for 60 s against APFS clones of the 109.1M, 251.0M, and 501.9M stores (16 readers verifying 35/35 exact row parity + 2 live N-Triples writers ingesting 0.85M–1.43M triples + graph deletes + 1 s timeout storm on C2/C3 + abrupt mid-stream C3 disconnects + 3× <code>SIGKILL</code> mid-ingest crash-recovery cycles).</p>
+      <p class="score-note" style="margin-top: 14px; max-width: 78ch">Measured on 2026-12-25/26 on the same 12-core, 26 GB macOS NVMe machine (SF9200: 3 warm-ups + 10 timed runs, 1,004,518,524 unique statements, 100/100 exact row parity with QLever; at 251M SF2300, Tripatha 12.5 ms vs QLever 11.8 ms and Virtuoso 3.8 ms on 95 comparable queries while Virtuoso truncated C3 at 1.05M rows). All four soak tests ran <code>tripatha.loader/stress-soak.py</code> for 60 s against APFS clones of the 109.1M, 251.0M, 501.9M, and 1,004.5M stores (16 readers verifying 35/35 exact row parity + 2 live N-Triples writers ingesting 0.99M–1.43M triples + graph deletes + 1 s timeout storm on C2/C3 + abrupt mid-stream C3 disconnects + 3× <code>SIGKILL</code> mid-ingest crash-recovery cycles).</p>
     </div>
   </section>
 
