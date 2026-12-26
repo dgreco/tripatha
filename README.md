@@ -351,6 +351,9 @@ tripatha.standalone/target/tripatha --tripatha.backend=rocksdb --tripatha.rocksd
 - **A faster build:** `tripatha.standalone/build-optimized.sh` builds it with profile-guided optimization. On WatDiv it was 11–16 % faster overall, and 10–19 % on the complex queries.
   - It needs [Oracle GraalVM](https://www.graalvm.org/downloads/) for JDK 25, which is free to use and to redistribute at no charge under the [GraalVM Free Terms and Conditions](https://www.oracle.com/downloads/licenses/graal-free-license.html), but isn't open source. GraalVM Community, used by CI and the Docker image, has no profile-guided optimization.
   - It trains an instrumented build on the join benchmark's queries over a small generated store, then builds from that profile. That takes about 5 minutes after the modules are built.
+- **High-concurrency workloads (32+ concurrent clients):** the default native executable uses Serial GC (lowest single-client latency and footprint). Under heavy multi-client concurrency at 100M+ scale, G1GC cuts tail latency in half and doubles throughput (on 109M WatDiv SF1000 at 32 clients: `51.0 req/s`, `p95 2,124 ms` vs `24.9 req/s`, `p95 4,368 ms` Serial GC):
+  - **Linux (native executable):** pass `--gc g1` to `tripatha.standalone/build-optimized.sh --gc g1` (uses Oracle GraalVM's `--gc=G1`, Linux-only).
+  - **macOS &amp; Linux (JVM executable jar):** run `TRIPATHA_HEAP=6g tripatha.standalone/run-g1gc.sh --tripatha.rocksdb.path=/var/lib/tripatha` (`-XX:+UseG1GC -XX:MaxGCPauseMillis=100 --enable-native-access=ALL-UNNAMED`).
 - `tripatha.standalone/smoke-test.sh http://localhost:8080` runs a started endpoint through its result formats, updates, searches, triple terms, tracing and the query page's files. It empties the store first.
 - The loader is not part of it: load through SPARQL updates, or with the loader jar while the endpoint is stopped.
 
