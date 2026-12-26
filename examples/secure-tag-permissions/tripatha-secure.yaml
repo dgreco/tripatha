@@ -1,0 +1,93 @@
+# Hardened tag-based (ABAC) security configuration for Tripatha.
+#
+# This profile enforces cell-level visibility labels using short-lived asymmetric
+# OIDC/JWT Bearer tokens (RS256/RS384/RS512 or ES256/ES384/ES512) verified against
+# a JWKS endpoint with pure-JDK cryptography (no shared secrets on the wire).
+#
+# Production launch:
+#   ./tripatha -Xms2g -Xmx2g \
+#     --spring.config.additional-location=file:./examples/secure-tag-permissions/tripatha-secure.yaml \
+#     --tripatha.rocksdb.path=/var/lib/tripatha \
+#     --tripatha.sparql.jwt.issuer=https://idp.example.com/realms/tripatha \
+#     --tripatha.sparql.jwt.jwks-uri=https://idp.example.com/realms/tripatha/protocol/openid-connect/certs
+
+server:
+  port: 8080
+  http2:
+    enabled: true
+
+tripatha:
+  backend: rocksdb
+  rocksdb:
+    # Restrict OS directory permissions to 0700 (owner-only) on RocksDB.
+    path: /var/lib/tripatha
+  entity-index: true
+  text-index: true
+  geo-index: true
+
+  # Visibility-scoped ACID transactions:
+  # - Snapshot isolation on RocksDB (readers never see half-applied commits).
+  # - Visibility-scoped OCC locks (tenants with disjoint tags never block each other).
+  tx:
+    enabled: true
+    journal: true
+    locking: graph
+    conflict-retries: 3
+
+  sparql:
+    # 1. SERVER-SIDE TAG CEILING (defense-in-depth).
+    #    Every caller's JWT `tripatha_auths` claim is intersected with this list.
+    #    Even a misconfigured IdP issuing an unlisted tag (e.g. SUPERUSER) is clamped.
+    authorizations:
+      - PUBLIC
+      - ACME
+      - GLOBEX
+      - CONFIDENTIAL
+      - PII
+      - AUDIT
+
+    # 2. NEVER allow unprivileged callers to forge `?visibility=` on writes.
+    #    Only principals holding a role in `allow-request-visibility-roles` or
+    #    `admin-roles` can pass `?visibility=`. All other writers are forcibly
+    #    stamped with their JWT `tripatha_visibility` claim.
+    default-visibility: ""
+    allow-request-visibility: false
+
+    # 3. DISABLE side-channel & SSRF surfaces in hardened deployments.
+    #    - allow-trace: false prevents leaking storage scan counts / index layout.
+    #    - allow-federation: false blocks outbound SPARQL SERVICE calls.
+    allow-trace: false
+    allow-federation: false
+
+    # 4. BOUNDED RESOURCE LIMITS & TENANT-ISOLATED RESULT CACHE.
+    #    QueryResultCache keys entries by (query, effective authorizations, dataset),
+    #    guaranteeing zero cross-tenant cache bleed.
+    query-timeout: 30s
+    max-query-timeout: 120s
+    max-concurrent-queries: 64
+    result-cache-mb: 64
+
+    # 5. STRUCTURED JSON AUDIT LOGGING.
+    #    Emits one JSON line per request under logger `org.tripatha.sparql.audit`
+    #    recording principal, effective auths, operation type, status, and duration.
+    audit-log: true
+
+    # 6. OIDC / JWT BEARER AUTHENTICATION (asymmetric JWKS).
+    jwt:
+      enabled: true
+      issuer: "${TRIPATHA_JWT_ISSUER:https://idp.example.com/realms/tripatha}"
+      jwks-uri: "${TRIPATHA_JWT_JWKS_URI:https://idp.example.com/realms/tripatha/protocol/openid-connect/certs}"
+      audience: "${TRIPATHA_JWT_AUDIENCE:tripatha-sparql}"
+      principal-claim: "sub"
+      authorizations-claim: "tripatha_auths"
+      default-visibility-claim: "tripatha_visibility"
+      roles-claim: "roles"
+      read-only-roles:
+        - viewer
+      admin-roles:
+        - tripatha-admin
+      allow-request-visibility-roles:
+        - ingester
+      default-read-only: false
+      jwks-cache-ttl: 10m
+      clock-skew: 30s
