@@ -41,6 +41,11 @@ limitations under the License.
             <groupId>org.eclipse.rdf4j</groupId>
             <artifactId>rdf4j-queryalgebra-geosparql</artifactId>
         </dependency>
+        <dependency>
+            <!-- Google S2 spherical Hilbert-curve cell covering for the geo index (geo/2). -->
+            <groupId>com.google.geometry</groupId>
+            <artifactId>s2-geometry</artifactId>
+        </dependency>
 
         <dependency>
             <groupId>org.slf4j</groupId>
