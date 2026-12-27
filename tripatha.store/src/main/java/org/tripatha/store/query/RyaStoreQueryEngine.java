@@ -259,6 +259,103 @@ public class RyaStoreQueryEngine implements RyaQueryEngine<StoreRdfConfiguration
     }
 
     /**
+     * Streams one {@code po} slice {@code [fromRow, toRow)} for {@code predicate} restricted to
+     * {@code ranges}, probing {@code matcher} on raw UTF-8 subject bytes before decoding objects
+     * (ARCH.md 20.3.29, O63c).
+     */
+    public CloseableIteration<MatchedObject> scanValueRangesForSubjects(final RyaIRI predicate,
+            final List<RyaValueRange> ranges, final RawSubjectMatcher matcher,
+            final byte[] fromRow, final byte[] toRow, StoreRdfConfiguration conf) {
+        Preconditions.checkNotNull(predicate);
+        Preconditions.checkNotNull(ranges);
+        Preconditions.checkNotNull(matcher);
+        if (conf == null) {
+            conf = configuration;
+        }
+        Preconditions.checkArgument(!Boolean.TRUE.equals(conf.isPrefixRowsWithHash()),
+                "Streaming PO hash-join does not support the hashed row layout");
+        final byte[] prefix = Bytes.concat(predicate.getData().getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                RdfCloudTripleStoreConstants.DELIM_BYTES);
+        final List<CloseableIteration<MatchedObject>> scans = new ArrayList<>(ranges.size());
+        boolean ok = false;
+        try {
+            final RyaStatement pattern = new RyaStatement(null, predicate, null);
+            for (final RyaValueRange range : ranges) {
+                final CellScanner cells;
+                try (StoreTrace.Reason why = StoreTrace.reason(() -> "streaming PO range hash-join (O63c) "
+                        + TraceText.pattern(pattern) + (fromRow == null && toRow == null ? "" : ", one slice"))) {
+                    cells = valueRangeScan(predicate, null, null, range, conf, conf.getBatchSize(), fromRow, toRow);
+                }
+                if (cells != null) {
+                    scans.add(new PoMatchedObjectIterator(cells, prefix.length, matcher));
+                }
+            }
+            ok = true;
+        } catch (final RyaDAOException e) {
+            throw e;
+        } catch (final Exception e) {
+            throw new RyaDAOException(e);
+        } finally {
+            if (!ok) {
+                for (final CloseableIteration<MatchedObject> s : scans) {
+                    try {
+                        s.close();
+                    } catch (final RuntimeException ignored) {
+                    }
+                }
+            }
+        }
+        if (scans.isEmpty()) {
+            return new org.eclipse.rdf4j.common.iteration.EmptyIteration<>();
+        }
+        if (scans.size() == 1) {
+            return scans.get(0);
+        }
+        return new ConcatMatchedObjectIterator(scans);
+    }
+
+    private static final class ConcatMatchedObjectIterator implements CloseableIteration<MatchedObject> {
+        private final List<CloseableIteration<MatchedObject>> scans;
+        private int idx;
+        private volatile boolean closed;
+
+        ConcatMatchedObjectIterator(final List<CloseableIteration<MatchedObject>> scans) {
+            this.scans = scans;
+        }
+
+        @Override
+        public boolean hasNext() {
+            while (!closed && idx < scans.size()) {
+                if (scans.get(idx).hasNext()) {
+                    return true;
+                }
+                scans.get(idx++).close();
+            }
+            return false;
+        }
+
+        @Override
+        public MatchedObject next() {
+            if (!hasNext()) {
+                throw new NoSuchElementException();
+            }
+            return scans.get(idx).next();
+        }
+
+        @Override
+        public void close() {
+            closed = true;
+            for (int i = idx; i < scans.size(); i++) {
+                try {
+                    scans.get(i).close();
+                } catch (final RuntimeException ignored) {
+                }
+            }
+            idx = scans.size();
+        }
+    }
+
+    /**
      * Streams {@code SELECT ?o (COUNT(?s) AS ?n) WHERE { ?s <p> ?o } GROUP BY ?o} (and
      * {@code COUNT(DISTINCT ?s)}) directly from {@code po} in physical object order without
      * decoding subjects or allocating statements per triple (ARCH.md 20.3.26, O60).
@@ -807,6 +904,12 @@ public class RyaStoreQueryEngine implements RyaQueryEngine<StoreRdfConfiguration
      */
     private CellScanner valueRangeScan(final RyaIRI predicate, final RyaIRI context, final String qualifier,
             final RyaValueRange range, final StoreRdfConfiguration conf, final Integer batchSize) throws Exception {
+        return valueRangeScan(predicate, context, qualifier, range, conf, batchSize, null, null);
+    }
+
+    private CellScanner valueRangeScan(final RyaIRI predicate, final RyaIRI context, final String qualifier,
+            final RyaValueRange range, final StoreRdfConfiguration conf, final Integer batchSize,
+            final byte[] fromRow, final byte[] toRow) throws Exception {
         // The hashed layout puts a hash before the predicate, which these rows don't have.
         Preconditions.checkArgument(!Boolean.TRUE.equals(conf.isPrefixRowsWithHash()),
                 "Value ranges don't support the hashed row layout");
@@ -814,11 +917,26 @@ public class RyaStoreQueryEngine implements RyaQueryEngine<StoreRdfConfiguration
                 RdfCloudTripleStoreConstants.DELIM_BYTES);
         final byte[] startData = range.getStartData();
         final byte[] stopData = range.getStopData();
-        final byte[] start = startData == null ? prefix : Bytes.concat(prefix, startData);
+        byte[] start = startData == null ? prefix : Bytes.concat(prefix, startData);
         // Stop past both canonical rows (stopData 0x00 subj) and non-canonical lexical rows
         // (stopData 0x02 rawLexical 0x00 subj), while staying below any longer encoded value (>= 0x2D).
-        final byte[] stop = stopData == null ? Bytes.concat(prefix, RdfCloudTripleStoreConstants.LAST_BYTES)
+        byte[] stop = stopData == null ? Bytes.concat(prefix, RdfCloudTripleStoreConstants.LAST_BYTES)
                 : Bytes.concat(prefix, stopData, new byte[] { 0x03 });
+        boolean stopInclusive = true;
+        if (fromRow != null && java.util.Arrays.compareUnsigned(fromRow, start) > 0) {
+            start = fromRow;
+        }
+        if (toRow != null) {
+            final int cmp = java.util.Arrays.compareUnsigned(toRow, stop);
+            if (cmp <= 0) {
+                stop = toRow;
+                stopInclusive = false;
+            }
+        }
+        final int order = java.util.Arrays.compareUnsigned(start, stop);
+        if (order > 0 || (order == 0 && !stopInclusive)) {
+            return null;
+        }
         final byte[] typeInfo = range.getMarker() == CustomDatatypeResolver.DT_LITERAL_MARKER
                 ? Bytes.concat(RdfCloudTripleStoreConstants.TYPE_DELIM_BYTES,
                         range.getDataType().stringValue().getBytes(java.nio.charset.StandardCharsets.UTF_8),
@@ -829,7 +947,7 @@ public class RyaStoreQueryEngine implements RyaQueryEngine<StoreRdfConfiguration
         final TripleRowRegex regex = typeOnly ? null : ryaContext.retrieveStrategy(TABLE_LAYOUT.PO).buildRegex(
                 conf.getRegexSubject(), conf.getRegexPredicate(), conf.getRegexObject(), null, typeInfo);
         final ScanSpec spec = spec(context, qualifier, regex, typeOnly ? typeInfo : null, conf, batchSize);
-        return store.scan(table(TABLE_LAYOUT.PO, conf), KeyRange.closed(start, stop), spec);
+        return store.scan(table(TABLE_LAYOUT.PO, conf), KeyRange.rows(start, true, stop, stopInclusive), spec);
     }
 
     /**

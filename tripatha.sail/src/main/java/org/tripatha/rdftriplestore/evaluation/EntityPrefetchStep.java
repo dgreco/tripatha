@@ -93,7 +93,12 @@ final class EntityPrefetchStep implements QueryEvaluationStep {
         while (prefix < extractors.length && innerJoin[prefix] && extractors[prefix].isStageFilter()) {
             prefix++;
         }
-        this.stagePrefix = prefix < extractors.length ? prefix : 0;
+        // When every pattern in a multi-pattern chain is an inner-join filter (e.g. observedProperty
+        // + rdf:type), stage the first selective filter ahead of the remaining filters on local
+        // stores (O59b). On distributed stores (lookupCost > 10), same-subject keys share one
+        // RFile/HFile block, so a second sequential round trip hurts wall latency.
+        this.stagePrefix = prefix < extractors.length ? prefix
+                : (extractors.length > 1 && source.lookupCost() <= 10 ? 1 : 0);
         this.source = source;
         this.sizes = sizes;
     }

@@ -129,13 +129,45 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
         }
         final StoreTripleSource<?> source = (StoreTripleSource<?>) tripleSource;
         final QueryEvaluationStep left = precompile(node.getLeftArg(), context);
-        final QueryEvaluationStep right = precompile(node.getRightArg(), context);
         node.setAlgorithm("RyaBatchedJoin");
         final JoinWindow window = JoinWindow.forJoin(node, source.getConf().getJoinBatchSize());
         StoreTrace.planningNote("join", () -> "RyaBatchedJoin for " + PlannerTrace.pattern(rightPattern)
                 + ", window " + window.first() + " to " + window.maximum()
                 + ", up to " + source.getConf().getJoinLookupThreads() + " lookup threads, "
                 + (staged ? "one lookup left after the required check" : noChainReason()));
+        if (node.getRightArg() instanceof Filter && rightPattern instanceof ValueRangePattern ranged
+                && ranged.getContextVar() == null && !ranged.getRanges().isEmpty()) {
+            final java.util.List<org.eclipse.rdf4j.query.algebra.ValueExpr> conditions = new java.util.ArrayList<>();
+            TupleExpr cur = node.getRightArg();
+            while (cur instanceof Filter f) {
+                conditions.add(f.getCondition());
+                cur = f.getArg();
+            }
+            final QueryEvaluationStep right = precompile(rightPattern, context);
+            QueryEvaluationStep step = new BatchedJoinStep(left, right, rightPattern, source, window, context);
+            for (int i = conditions.size() - 1; i >= 0; i--) {
+                final QueryEvaluationStep inner = step;
+                final org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep cond =
+                        precompile(conditions.get(i), context);
+                step = bindings -> new org.eclipse.rdf4j.common.iteration.FilterIteration<>(inner.evaluate(bindings)) {
+                    @Override
+                    protected boolean accept(final BindingSet row) {
+                        try {
+                            return org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtil
+                                    .getEffectiveBooleanValue(cond.evaluate(row));
+                        } catch (final org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException e) {
+                            return false;
+                        }
+                    }
+
+                    @Override
+                    protected void handleClose() {
+                    }
+                };
+            }
+            return step;
+        }
+        final QueryEvaluationStep right = precompile(node.getRightArg(), context);
         return new BatchedJoinStep(left, right, rightPattern, source, window, context);
     }
 
@@ -305,18 +337,47 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
             return batchedJoin(join, context, true);
         }
         final EntityChain chain = stage ? candidate.afterFirst() : candidate;
-        final boolean[] innerJoin = new boolean[chain.links().size()];
-        for (int i = 0; i < innerJoin.length; i++) {
-            innerJoin[i] = !(chain.links().get(i) instanceof LeftJoin);
+        final List<BinaryTupleOperator> links = new ArrayList<>(chain.links());
+        final List<StatementPattern> patterns = new ArrayList<>(chain.patterns());
+        // Order leading inner-join ground-object / counted filter links by ascending estimated
+        // cardinality so O59b stages the most selective filter first (e.g. observedProperty before rdf:type).
+        int filterRun = 0;
+        while (filterRun < links.size() && !(links.get(filterRun) instanceof LeftJoin)
+                && links.get(filterRun).getRightArg() instanceof StatementPattern sp
+                && sp.getPredicateVar().hasValue()
+                && (sp.getObjectVar().hasValue() || sp instanceof CountedPattern)) {
+            filterRun++;
         }
-        QueryEvaluationStep step = new EntityPrefetchStep(precompile(chain.driver(), context), chain.patterns(),
+        if (filterRun > 1) {
+            final Integer[] idx = new Integer[filterRun];
+            for (int i = 0; i < filterRun; i++) {
+                idx[i] = i;
+            }
+            java.util.Arrays.sort(idx, java.util.Comparator.comparingDouble(
+                    i -> patterns.get(i).getResultSizeEstimate()));
+            final List<BinaryTupleOperator> reorderedLinks = new ArrayList<>(links);
+            final List<StatementPattern> reorderedPatterns = new ArrayList<>(patterns);
+            for (int i = 0; i < filterRun; i++) {
+                reorderedLinks.set(i, links.get(idx[i]));
+                reorderedPatterns.set(i, patterns.get(idx[i]));
+            }
+            links.clear();
+            links.addAll(reorderedLinks);
+            patterns.clear();
+            patterns.addAll(reorderedPatterns);
+        }
+        final boolean[] innerJoin = new boolean[links.size()];
+        for (int i = 0; i < innerJoin.length; i++) {
+            innerJoin[i] = !(links.get(i) instanceof LeftJoin);
+        }
+        QueryEvaluationStep step = new EntityPrefetchStep(precompile(chain.driver(), context), patterns,
                 innerJoin, source, window, context);
-        StoreTrace.planningNote("join", () -> "RyaEntityPrefetch for " + chain.links().size()
-                + " lookups bound by the driver (" + chain.links().stream().filter(LeftJoin.class::isInstance).count()
+        StoreTrace.planningNote("join", () -> "RyaEntityPrefetch for " + links.size()
+                + " lookups bound by the driver (" + links.stream().filter(LeftJoin.class::isInstance).count()
                 + " OPTIONAL), window " + window.first() + " to " + window.maximum()
                 + ", up to " + source.getConf().getJoinLookupThreads() + " lookup threads"
                 + ", prefetch ahead " + source.getConf().isJoinPrefetchAhead());
-        for (final BinaryTupleOperator link : chain.links()) {
+        for (final BinaryTupleOperator link : links) {
             final QueryEvaluationStep left = step;
             final QueryEvaluationStep right = precompile(link.getRightArg(), context);
             if (link instanceof LeftJoin leftJoin) {
