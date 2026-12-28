@@ -151,17 +151,49 @@ public class IndexSearchOptimizer implements QueryOptimizer {
             for (final StatementPattern sp : targets) {
                 if (sp.getObjectVar().getName().equals(e.getKey()) && accepts(sp, query.get())) {
                     IndexQuery q = query.get();
-                    if (q instanceof IndexQuery.Text text && targets.size() == 1
-                            && e.getValue().allTextExact()
-                            && !bindings.hasBinding(e.getKey())
-                            && isUnusedOutsideTextMatches(root, e.getKey(), e.getValue().texts.size())) {
-                        q = new IndexQuery.Text(text.candidates(), TextCandidates.syntheticMatch(text.candidates()));
+                    if (q instanceof IndexQuery.Text text) {
+                        final String synthetic = targets.size() == 1
+                                && e.getValue().allTextExact()
+                                && !bindings.hasBinding(e.getKey())
+                                && isUnusedOutsideTextMatches(root, e.getKey(), e.getValue().texts.size())
+                                ? TextCandidates.syntheticMatch(text.candidates()) : null;
+                        final long limit = enclosingLimit(top);
+                        if (synthetic != null || limit >= 0) {
+                            q = new IndexQuery.Text(text.candidates(), synthetic, limit);
+                        }
                     }
                     final long estimate = estimateCardinality(sp, q);
                     sp.replaceWith(new IndexedStatementPattern(sp, q, estimate));
                 }
             }
         }
+    }
+
+    /**
+     * Returns {@code limit + offset} when {@code node} is directly bounded by a {@link Slice}
+     * (walking only through {@link Filter}, {@link Projection}, and {@link Extension}, never
+     * across {@code ORDER BY}, {@code DISTINCT}, {@code GROUP BY}, or joins), or {@code -1} if unbounded.
+     */
+    private static long enclosingLimit(final TupleExpr node) {
+        org.eclipse.rdf4j.query.algebra.QueryModelNode cur = node.getParentNode();
+        while (cur != null) {
+            if (cur instanceof org.eclipse.rdf4j.query.algebra.Slice slice) {
+                if (!slice.hasLimit()) {
+                    return -1;
+                }
+                final long off = slice.hasOffset() ? Math.max(0L, slice.getOffset()) : 0L;
+                final long lim = Math.max(0L, slice.getLimit());
+                return lim > Long.MAX_VALUE - off ? Long.MAX_VALUE : lim + off;
+            }
+            if (cur instanceof Filter
+                    || cur instanceof org.eclipse.rdf4j.query.algebra.Projection
+                    || cur instanceof org.eclipse.rdf4j.query.algebra.Extension) {
+                cur = cur.getParentNode();
+            } else {
+                return -1;
+            }
+        }
+        return -1;
     }
 
     /**
