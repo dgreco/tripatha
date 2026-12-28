@@ -285,7 +285,7 @@ footer a:hover { color: var(--fg); }
     </a>
     <nav class="nav-links" aria-label="Sections">
       <a class="hide-sm" href="#benchmark">Benchmark</a>
-      <a class="hide-sm" href="#cluster">At 1B</a>
+      <a class="hide-sm" href="#cluster">At 2B</a>
       <a class="hide-sm" href="#compliance">Compliance</a>
       <a class="hide-sm" href="#transactions">ACIDity</a>
       <a class="hide-sm" href="#inside">Inside</a>
@@ -641,43 +641,72 @@ footer a:hover { color: var(--fg); }
   <section id="cluster" aria-labelledby="cluster-title">
     <div class="wrap">
       <div class="section-head">
-        <p class="eyebrow">Accumulo cluster · 1,000,000,000 triples · 8 tablet servers on 4 ARM64 nodes</p>
-        <h2 id="cluster-title">Doubling 500M to 1B triples kept selective latency flat.</h2>
-        <p>Bulk-loaded with Spark onto eight 2 GiB Accumulo tablet servers with text, geo, entity indexes and value-range histograms. Every selective query touched the same ranges and cells at 1B as at 500M.</p>
+        <p class="eyebrow">Accumulo cluster · 2,000,000,000 triples · 8 tablet servers on 4 ARM64 nodes</p>
+        <h2 id="cluster-title">Scaling 500M → 1B → 2B triples on 8 ARM64 tablet servers.</h2>
+        <p>Bulk-loaded with Spark onto eight 2 GiB Accumulo tablet servers (CephFS) with full-text, covering S2 geo, entity indexes and value-range histograms. Selective latency stayed flat across a 4× jump in data size, while <code>O66</code>–<code>O67</code> eliminated every multi-million-row timeout at 2B.</p>
       </div>
       <div class="race">
         <article class="race-card">
-          <div><h3>Compact on disk</h3><p class="sub">all 10 tables, including 3 secondary indexes</p></div>
-          <p class="verdict"><em class="num">143.7 B</em> / triple</p>
-          <p class="sub">143.7 GB total at 1B (down from 145.8 B/triple at 500M) — about 144 TB per copy at 10¹².</p>
+          <div><h3>Linear on disk at 2B</h3><p class="sub">all 10 tables, including covering S2 geo, text &amp; entity indexes</p></div>
+          <p class="verdict"><em class="num">144.3 B</em> / triple</p>
+          <p class="sub">288.5 GB compacted for 267.2M entities (~2B triples, vs 143.7 B/t at 1B and 145.8 B/t at 500M) — ~144 TB per copy at 10¹².</p>
         </article>
         <article class="race-card">
-          <div><h3>500M → 1B selective latency</h3><p class="sub">8 anchored queries, same anchors at both sizes</p></div>
-          <p class="verdict"><em class="num">13–31 ms</em> 1-anchor</p>
-          <p class="sub">100-anchor warm p50: 61–304 ms (vs 101–323 ms at 500M). Cold p50: 190–742 ms (vs 206–886 ms).</p>
+          <div><h3>500M → 1B → 2B selective latency</h3><p class="sub">anchored lookups, value ranges &amp; approximate counts</p></div>
+          <p class="verdict"><em class="num">8.8–35 ms</em> at 2B</p>
+          <p class="sub">2B: <code>approx-class</code> 8.8 ms, <code>lookup</code> 18.0 ms, <code>range-date</code> 34.9 ms, <code>chain-limit</code> 90.0 ms. 100-anchor warm p50: 98–316 ms (flat vs 1B).</p>
         </article>
         <article class="race-card">
-          <div><h3>1B HTTP concurrency</h3><p class="sub">100-anchor selective mix, adaptive lookups</p></div>
-          <p class="verdict"><em class="num">81.9 req/s</em> at 32 clients</p>
-          <p class="sub">74.3 req/s at 80 req/s open-loop with 313 ms p95 (351 ms p99). Histograms cut range planning from &gt;1M to 317 cells.</p>
+          <div><h3>2B HTTP concurrency</h3><p class="sub"><code>tripatha.sparql</code> live against 2B <code>b2b_</code> · 16 clients</p></div>
+          <p class="verdict"><em class="num">453.5 req/s</em> · 0 errors</p>
+          <p class="sub">6,817 HTTP POSTs in 15 s (26 ms p50, 88 ms p95, 124 ms p99). Single-client HTTP: <code>geo LIMIT 100</code> 68 ms, <code>text-and LIMIT 100</code> 157 ms.</p>
         </article>
         <article class="race-card">
-          <div><h3>1B star intersections &amp; inference</h3><p class="sub">leapfrog (O39) · adaptive slices (O40) · inferred stars (O41)</p></div>
-          <p class="verdict"><em class="num">28.7×</em> inferred stars</p>
-          <p class="sub">1B inferred <code>member-country</code> fell 17.6 s → 615 ms. Concurrent 12.2k-row stars hold 1.69 req/s at 32c (+69% QPS, −44% CPU).</p>
+          <div><h3>2B covering S2 geo &amp; text (O66)</h3><p class="sub">zero <code>spo</code> lookups · 16-slice sorted merge</p></div>
+          <p class="verdict"><em class="num">&gt;16×</em> geo · <em class="num">&gt;5×</em> text</p>
+          <p class="sub"><code>geo</code> (1.94M rows): &gt;180 s → <strong>34.3 s</strong> (2 scans, 92 ranges). <code>text-and</code> (1.40M rows, 30.5M postings): &gt;180 s → <strong>35.8 s</strong> (39 ranges).</p>
         </article>
         <article class="race-card">
-          <div><h3>Stateless ScanServers (O42)</h3><p class="sub">Accumulo 2.1 <code>EVENTUAL</code> · 4 ScanServers (1/node)</p></div>
-          <p class="verdict"><em class="num">&gt;98%</em> tserver offload</p>
-          <p class="sub">M3 32c QPS rose 67.9 → 80.9 req/s (+19%) and 16c star intersections rose 1.02 → 1.42 req/s (+39%, −31% p99) with 0 errors.</p>
+          <div><h3>2B entity intersections &amp; O67</h3><p class="sub">server-side <code>EntityIntersectingIterator</code> + value-range hash join</p></div>
+          <p class="verdict"><em class="num">11.5 s</em> class-value-int</p>
+          <p class="sub"><code>class-value-int</code> (42.5k rows): &gt;180 s → <strong>11.5 s</strong> (7 scans, 21 ranges). <code>class-2</code> 890 ms, <code>class-large</code> (2.87M rows) 14.2 s.</p>
         </article>
         <article class="race-card">
-          <div><h3>HBase 100M &amp; HBase 3.0.0</h3><p class="sub">Spark HFiles (50% labels) · live O23/O26 coprocessors</p></div>
-          <p class="verdict"><em class="num">224.7 req/s</em> · 4.4× O23</p>
-          <p class="sub">100M labelled HBase Spark build: 161.8 B/triple, 26.6 ms lookup, 224.7 req/s at 16c (0 err). Live HBase 3.0.0 <code>IntersectionEndpoint</code> cuts star counts 4.37×.</p>
+          <div><h3>ScanServers (O42) &amp; HBase 3.0</h3><p class="sub">Accumulo <code>EVENTUAL</code> · HBase Spark HFiles + coprocessors</p></div>
+          <p class="verdict"><em class="num">&gt;98%</em> offload · <em class="num">224.7 req/s</em></p>
+          <p class="sub">4 ScanServers boost 1B star QPS +39% (−31% p99). 100M labelled HBase Spark build: 161.8 B/t, 224.7 req/s at 16c; HBase 3.0 O23 4.4× faster.</p>
         </article>
       </div>
-      <p class="score-note" style="margin-top: 22px; max-width: 78ch">Measured on 2026-12-16–19 on a 4-node k3s cluster (8 × Accumulo 2.1.6 tablet servers + 4 ScanServers, 4 × Spark 4.2.1 workers, 8 × HBase 2.6.6 RS, and 4 × HBase 3.0.0 RS on Java 25). <a href="https://github.com/dgreco/tripatha/blob/main/PERFORMANCE-REVIEW.md">Full 1B reports, 10¹² scaling model, ScanServer, visibility, and HBase 2.6/3.0 tables</a>.</p>
+
+      <div class="compliance-wrap" style="margin-top: 24px">
+        <table class="compliance-table" aria-label="2B Accumulo cluster benchmark scorecard">
+          <thead>
+            <tr>
+              <th>2B Query (<code>b2b_</code>, 267.2M entities)</th>
+              <th>What it exercises</th>
+              <th class="num-col">Rows</th>
+              <th class="num-col">p50</th>
+              <th class="num-col">Ranges</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td><code>approx-class</code></td><td>O8 approximate class count from <code>eval</code></td><td class="num-col">1</td><td class="num-col"><strong>8.8 ms</strong></td><td class="num-col">1</td></tr>
+            <tr><td><code>lookup</code></td><td>Single subject, all statements</td><td class="num-col">8</td><td class="num-col"><strong>18.0 ms</strong></td><td class="num-col">2</td></tr>
+            <tr><td><code>range-date</code></td><td>1-hour <code>xsd:dateTime</code> window (O14/O36)</td><td class="num-col">949</td><td class="num-col"><strong>34.9 ms</strong></td><td class="num-col">3</td></tr>
+            <tr><td><code>chain-limit</code></td><td>Unanchored 2-hop join, <code>LIMIT 10</code></td><td class="num-col">10</td><td class="num-col"><strong>90.0 ms</strong></td><td class="num-col">33</td></tr>
+            <tr><td><code>range-number</code></td><td>Numeric <code>xsd:long</code> range scan</td><td class="num-col">53,078</td><td class="num-col"><strong>538.4 ms</strong></td><td class="num-col">3</td></tr>
+            <tr><td><code>prefix</code></td><td><code>STRSTARTS</code> prefix range scan</td><td class="num-col">104,458</td><td class="num-col"><strong>703.0 ms</strong></td><td class="num-col">2</td></tr>
+            <tr><td><code>class-2</code></td><td>2-pattern star via server-side entity index (O23)</td><td class="num-col">21,437</td><td class="num-col"><strong>890.4 ms</strong></td><td class="num-col">18</td></tr>
+            <tr><td><code>text</code></td><td>Full-text search (<code>b2b_text</code>)</td><td class="num-col">13,308</td><td class="num-col"><strong>1.25 s</strong></td><td class="num-col">13,311</td></tr>
+            <tr><td><code>class-3-count</code></td><td>3-pattern star <code>COUNT(*)</code> in servers (O23)</td><td class="num-col">1</td><td class="num-col"><strong>3.17 s</strong></td><td class="num-col">19</td></tr>
+            <tr><td><code>class-value-int</code></td><td>Company star × <code>?n &gt;= 100</code> hash join (O67)</td><td class="num-col">42,522</td><td class="num-col"><strong>11.54 s</strong></td><td class="num-col">21</td></tr>
+            <tr><td><code>class-large</code></td><td>3-pattern star streaming 2.87M subjects (O23)</td><td class="num-col">2,873,386</td><td class="num-col"><strong>14.22 s</strong></td><td class="num-col">19</td></tr>
+            <tr><td><code>geo</code></td><td>2°×2° polygon via covering S2 geo index (O66b)</td><td class="num-col">1,936,277</td><td class="num-col"><strong>34.27 s</strong></td><td class="num-col">92</td></tr>
+            <tr><td><code>text-and</code></td><td>29M ∩ 1.5M postings, 16-slice covering merge (O66a/c)</td><td class="num-col">1,397,501</td><td class="num-col"><strong>35.76 s</strong></td><td class="num-col">39</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="score-note" style="margin-top: 22px; max-width: 78ch">Measured on 2026-12-27–28 on a 4-node k3s cluster (8 × Accumulo 2.1.6 tablet servers on CephFS, 4 × Spark 4.2.1 workers, Java 25; 1 warm-up + 3 timed runs per query, 180 s timeout). <a href="https://github.com/dgreco/tripatha/blob/main/docs/ARCH.md#20311-broad-text-and-geo-search-o43">Full optimization details in ARCH.md §20</a> and <a href="https://github.com/dgreco/tripatha/blob/main/PERFORMANCE-REVIEW.md">1B/2B cluster reports</a>.</p>
     </div>
   </section>
 
