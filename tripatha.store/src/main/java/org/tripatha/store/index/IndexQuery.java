@@ -26,12 +26,17 @@ public sealed interface IndexQuery {
     /**
      * Text literals that may satisfy a text query. When {@code syntheticMatch} is non-null, the
      * query is exact in the text index and the object variable is unused outside {@code text:matches},
-     * so unlabelled searches may return synthetic statements directly from the index without
-     * {@code spo} point lookups (ARCH.md 20.3.11, O66c).
+     * so covering searches may return synthetic statements directly from the index without
+     * {@code spo} point lookups (ARCH.md 20.3.11, O66c). When {@code limit >= 0}, an enclosing
+     * {@code LIMIT + OFFSET} bounds the query so {@code O66d} avoids fan-out slicing for small limits.
      */
-    record Text(TextCandidates candidates, String syntheticMatch) implements IndexQuery {
+    record Text(TextCandidates candidates, String syntheticMatch, long limit) implements IndexQuery {
         public Text(final TextCandidates candidates) {
-            this(candidates, null);
+            this(candidates, null, -1L);
+        }
+
+        public Text(final TextCandidates candidates, final String syntheticMatch) {
+            this(candidates, syntheticMatch, -1L);
         }
 
         @Override
