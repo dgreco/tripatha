@@ -112,6 +112,36 @@ public final class DatatypeMarkers {
     public record PredicateData(Set<String> datatypes, ValueHistograms.PredicateHistogram histogram) {
     }
 
+    /** Whether the store recorded complete datatype markers in its namespace table. */
+    public static boolean isComplete(final Store store, final String nsTable) {
+        final ScanSpec spec = ScanSpec.builder(Auths.NONE).column(FLAG_CF.getBytes(StandardCharsets.UTF_8), new byte[0]).build();
+        try (CellScanner scanner = store.scan(nsTable, KeyRange.row("tripatha".getBytes(StandardCharsets.UTF_8)), spec)) {
+            return scanner.hasNext();
+        }
+    }
+
+    /**
+     * All predicates in {@code evalTable} that have at least one visible marker for
+     * {@code datatypeIri} (family {@code t}). Used by {@code IndexRebuild} to scan only relevant
+     * {@code po} slices when rebuilding the geo index.
+     */
+    public static Set<String> predicatesWithDatatype(final Store store, final String evalTable,
+            final String datatypeIri, final Auths auths) {
+        final ScanSpec spec = ScanSpec.builder(auths)
+                .column(FAMILY_BYTES, datatypeIri.getBytes(StandardCharsets.UTF_8)).build();
+        final Set<String> predicates = new TreeSet<>();
+        try (StoreTrace.Reason why = StoreTrace.reason(() -> "datatype markers: predicates with " + datatypeIri);
+                CellScanner cells = store.scan(evalTable, KeyRange.all(), spec)) {
+            while (cells.hasNext()) {
+                final Cell cell = cells.next();
+                if (store.counterValue(cell.value()) > 0) {
+                    predicates.add(new String(cell.row(), StandardCharsets.UTF_8));
+                }
+            }
+        }
+        return predicates;
+    }
+
     /**
      * @return the datatypes of the objects of {@code predicate} among the statements {@code auths}
      *         may see: the qualifiers of the visible markers

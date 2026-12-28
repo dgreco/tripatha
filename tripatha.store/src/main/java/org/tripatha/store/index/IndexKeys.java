@@ -189,6 +189,32 @@ public final class IndexKeys {
         return KeyRange.prefix(utf8(predicate == null ? term + SEP : term + SEP + predicate + SEP));
     }
 
+    /**
+     * Entries of one exact term and predicate whose subject lies in {@code [fromSubject, toSubject)}
+     * in unsigned UTF-8 byte order; a null bound is open. Used to slice a sorted text merge across
+     * threads at {@code spo}'s split points (ARCH.md 20.3.11, O66a).
+     */
+    public static KeyRange termSubjectRange(final String term, final String predicate,
+            final byte[] fromSubject, final byte[] toSubject) {
+        if (predicate == null) {
+            throw new IllegalArgumentException("predicate is required for a subject-sliced term range");
+        }
+        final byte[] prefix = utf8(term + SEP + predicate + SEP);
+        if (fromSubject == null && toSubject == null) {
+            return KeyRange.prefix(prefix);
+        }
+        final byte[] start = fromSubject == null ? prefix : concatWithZero(prefix, fromSubject);
+        final byte[] end = toSubject == null ? KeyRange.prefix(prefix).end() : concatWithZero(prefix, toSubject);
+        return KeyRange.rows(start, true, end, false);
+    }
+
+    private static byte[] concatWithZero(final byte[] prefix, final byte[] subject) {
+        final byte[] out = new byte[prefix.length + subject.length + 1];
+        System.arraycopy(prefix, 0, out, 0, prefix.length);
+        System.arraycopy(subject, 0, out, prefix.length, subject.length);
+        return out;
+    }
+
     /** Every entry whose term (or cell) starts with {@code prefix}. */
     public static KeyRange prefixRange(final String prefix) {
         return KeyRange.prefix(utf8(prefix));
