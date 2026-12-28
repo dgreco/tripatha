@@ -223,8 +223,13 @@ class StreamingHashJoinIT extends RyaSailITBase {
                 }
             }
             assertEquals(20, rows.size(), "Expected 20 items matching both filters");
-            assertTrue(traceReasons.stream().anyMatch(r -> r.contains("entity prefetch (stage 1 filter)")),
-                    "Expected O59b stage-1 filter prefetch on multi-filter chain, got: " + traceReasons);
+            if (getStore().capabilities().lookupCost() <= 10) {
+                assertTrue(traceReasons.stream().anyMatch(r -> r.contains("entity prefetch (stage 1 filter)")),
+                        "Expected O59b stage-1 filter prefetch on local multi-filter chain, got: " + traceReasons);
+            } else {
+                assertTrue(traceReasons.stream().anyMatch(r -> r.contains("entity prefetch:")),
+                        "Expected single-stage entity prefetch on distributed store, got: " + traceReasons);
+            }
         } finally {
             repo.shutDown();
         }
