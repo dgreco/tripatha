@@ -673,8 +673,8 @@ footer a:hover { color: var(--fg); }
         </article>
         <article class="race-card">
           <div><h3>HBase 3.0.0 · 100M labelled</h3><p class="sub">4 RS · <code>VisibilityController</code> · <code>O23</code>/<code>O26</code>/<code>O66</code>/<code>O67</code></p></div>
-          <p class="verdict"><em class="num">13.3×</em> stars · <em class="num">1.07 s</em> geo</p>
-          <p class="sub">15.6 GB <code>gz</code> (50% labelled <code>A,B,C</code>). <code>class-3</code> 74.8 ms (13.3× vs fallback), <code>class-large</code> 596 ms (54× vs probe), <code>text-and</code> 2.19 s (15 ranges, zero <code>spo</code>).</p>
+          <p class="verdict"><em class="num">13.3×</em> stars · <em class="num">4,272 req/s</em></p>
+          <p class="sub">15.6 GB <code>gz</code> (50% labelled <code>A,B,C</code>). <code>class-3</code> 74.8 ms (13.3× vs fallback), <code>geo</code> 1.07 s, <code>text-and</code> 2.19 s (15 ranges, zero <code>spo</code>); 4,271.9 req/s at 32c (7.2 ms p50, 0 err, auth-isolated cache).</p>
         </article>
       </div>
 
@@ -928,7 +928,7 @@ footer a:hover { color: var(--fg); }
       </div>
       <div class="features">
         <div class="feature"><h3>SPARQL 1.2 and RDF 1.2 + Graph UI</h3><p>Triple terms, reified and annotated statements, and directional language literals on every backend — verified across <strong>2,105 official W3C tests</strong> (<strong>2,017/2,105, 95.8%</strong> end-to-end, beating RDF4J 6.1's baseline by +10; <strong>0 storage deltas</strong> on RDF 1.1/1.2, 33/50 manifests at 100%) — plus an interactive <strong>RDF 1.2 Graph</strong> tab in the web UI with right-click node/edge expansion.</p></div>
-        <div class="feature"><h3>Text and GeoSPARQL</h3><p><code>text:matches</code> (phrases, boolean, prefix) and <code>geof:</code> filters, sped up <strong>31–33×</strong> overall (4.0 vs 126.1 ms under O55a cost-based text cardinality: up to 160× on GeoSPARQL, 81× on hybrid text+geo, and 102× on full-text; <strong>3.97 ms</strong> with ACIDity on) with cell-level visibility labels.</p></div>
+        <div class="feature"><h3>Text and GeoSPARQL</h3><p><code>text:matches</code> (phrases, boolean, prefix) and covering S2 <code>geof:</code> filters (<code>O66b/c</code>), sped up <strong>34.1×</strong> overall (4.0 vs 136.7 ms across 40 labelled queries: up to <strong>319×</strong> on GeoSPARQL at 0.8–1.1 ms, <strong>120×</strong> on hybrid text+geo at 2.4–3.0 ms, and <strong>104×</strong> on full-text) with cell-level visibility labels.</p></div>
         <div class="feature"><h3>Inference at query time</h3><p>OWL and RDFS rewrites over an ontology loaded in memory, with nothing materialized — on a 2.91M LUBM benchmark, all 40 queries average <strong>1.85 ms</strong> geo-mean (<strong>1.86 ms</strong> with ACIDity on; 0.34–5.63 ms on 7 of 8 reasoning shapes, 138.1 ms for 300k inferred <code>COUNT</code>).</p></div>
         <div class="feature"><h3>Spark 4.2 DataSource V2 (O12)</h3><p>Read and write RDF 1.1/1.2 quads directly from Spark SQL &amp; DataFrames via <code>format("tripatha")</code> over HBase, Accumulo, or RocksDB with split-aligned parallel partitions, <code>po</code>/<code>osp</code> predicate pushdown, and server-side visibility <code>auths</code> (validated live at 134k rows/s on 8-RS HBase and 96k rows/s on 8-TS Accumulo).</p></div>
         <div class="feature"><h3>OIDC/JWT, multi-tenant &amp; Helm</h3><p>Pure-JDK OIDC/JWT bearer auth (RS256–RS512/ES256–ES512 JWKS) and named multi-tenant API keys binding callers to cell-level visibility, write stamping, cache isolation, and <code>/admin/**</code> RBAC; structured JSON audit logging; <code>POST /admin/compact</code>; SSRF-hardened <code>SERVICE</code> federation; OpenAPI 3.1 + <code>/docs</code>; SHACL; hot-backups; Grafana; and OCI Helm chart.</p></div>
