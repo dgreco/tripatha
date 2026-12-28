@@ -71,4 +71,20 @@ class IndexRebuildTest {
         assertTrue(IndexRebuild.quantiles(List.of(new IndexRebuild.Weighted(row("only"), 5)), 4).isEmpty());
         assertTrue(IndexRebuild.quantiles(List.of(), 4).isEmpty());
     }
+
+    @Test
+    void poRangesSlicePredicatesAtSplits() {
+        final byte[] pred = row("http://www.opengis.net/ont/geosparql#asWKT");
+        final byte[] before = row("http://example.org/a");
+        final byte[] mid1 = row("http://www.opengis.net/ont/geosparql#asWKT\u0000POINT(0 0)");
+        final byte[] mid2 = row("http://www.opengis.net/ont/geosparql#asWKT\u0000POINT(50 50)");
+        final byte[] after = row("http://www.w3.org/2000/01/rdf-schema#label");
+        final List<org.tripatha.store.spi.KeyRange> ranges = IndexRebuild.poRanges(
+                List.of(pred), List.of(before, mid1, mid2, after));
+        assertEquals(3, ranges.size(), "two splits inside the predicate produce three po slices");
+        assertTrue(java.util.Arrays.equals(mid1, ranges.get(0).end()));
+        assertTrue(java.util.Arrays.equals(mid1, ranges.get(1).start()));
+        assertTrue(java.util.Arrays.equals(mid2, ranges.get(1).end()));
+        assertTrue(java.util.Arrays.equals(mid2, ranges.get(2).start()));
+    }
 }

@@ -16,8 +16,10 @@
 package org.tripatha.store;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
 import java.util.Set;
@@ -110,6 +112,68 @@ public final class DatatypeMarkers {
      * (family {@code h}, ARCH.md 20.3.10, O36).
      */
     public record PredicateData(Set<String> datatypes, ValueHistograms.PredicateHistogram histogram) {
+    }
+
+    /** Whether the store recorded complete datatype markers in its namespace table. */
+    public static boolean isComplete(final Store store, final String nsTable) {
+        final ScanSpec spec = ScanSpec.builder(Auths.NONE).column(FLAG_CF.getBytes(StandardCharsets.UTF_8), new byte[0]).build();
+        try (CellScanner scanner = store.scan(nsTable, KeyRange.row("tripatha".getBytes(StandardCharsets.UTF_8)), spec)) {
+            return scanner.hasNext();
+        }
+    }
+
+    /**
+     * All predicates in {@code poTable} that have at least one visible marker for
+     * {@code datatypeIri} (family {@code t} in {@code evalTable}). Lists distinct predicates by
+     * skip-scanning {@code poTable} (one seek per predicate, never scanning {@code evalTable} by
+     * column family) and then probes only those predicate rows in {@code evalTable}.
+     */
+    public static Set<String> predicatesWithDatatype(final Store store, final String poTable, final String evalTable,
+            final String datatypeIri, final Auths auths) {
+        final List<KeyRange> predRows = new ArrayList<>();
+        final ScanSpec poSpec = ScanSpec.of(auths);
+        try (StoreTrace.Reason why = StoreTrace.reason(() -> "datatype markers: list predicates in " + poTable)) {
+            byte[] nextStart = null;
+            while (true) {
+                final KeyRange range = nextStart == null ? KeyRange.all() : KeyRange.atLeast(nextStart);
+                final byte[] row;
+                try (CellScanner cells = store.scan(poTable, range, poSpec)) {
+                    if (!cells.hasNext()) {
+                        break;
+                    }
+                    row = cells.next().row();
+                }
+                int sep = 0;
+                while (sep < row.length && row[sep] != 0) {
+                    sep++;
+                }
+                if (sep == 0) {
+                    break;
+                }
+                final byte[] pred = Arrays.copyOf(row, sep);
+                predRows.add(KeyRange.row(pred));
+                final byte[] after = new byte[sep + 1];
+                System.arraycopy(pred, 0, after, 0, sep);
+                after[sep] = 1;
+                nextStart = after;
+            }
+        }
+        if (predRows.isEmpty()) {
+            return Set.of();
+        }
+        final ScanSpec evalSpec = ScanSpec.builder(auths)
+                .column(FAMILY_BYTES, datatypeIri.getBytes(StandardCharsets.UTF_8)).build();
+        final Set<String> predicates = new TreeSet<>();
+        try (StoreTrace.Reason why = StoreTrace.reason(() -> "datatype markers: predicates with " + datatypeIri);
+                CellScanner cells = store.batchScan(evalTable, predRows, evalSpec)) {
+            while (cells.hasNext()) {
+                final Cell cell = cells.next();
+                if (store.counterValue(cell.value()) > 0) {
+                    predicates.add(new String(cell.row(), StandardCharsets.UTF_8));
+                }
+            }
+        }
+        return predicates;
     }
 
     /**

@@ -15,8 +15,10 @@
  */
 package org.tripatha.store.index;
 
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
@@ -28,6 +30,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CancellationException;
@@ -35,20 +38,25 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.LookAheadIteration;
+import org.eclipse.rdf4j.model.vocabulary.GEO;
 
 import org.slf4j.LoggerFactory;
 
 import org.tripatha.api.RdfCloudTripleStoreConfiguration;
 import org.tripatha.api.domain.RyaIRI;
 import org.tripatha.api.domain.RyaStatement;
+import org.tripatha.api.domain.RyaType;
 import org.tripatha.api.persist.RyaDAOException;
 import org.tripatha.store.RyaStoreDAO;
 import org.tripatha.store.StoreRdfConfiguration;
+import org.tripatha.store.index.geo.GeoCells;
 import org.tripatha.store.index.geo.GeoRegion;
 import org.tripatha.store.index.text.TextCandidates;
 import org.tripatha.store.spi.Auths;
@@ -143,9 +151,11 @@ public final class IndexSearcher {
         private final int lookupThreadKeys;
         private final boolean prefetchAhead;
         private final double mergeRatio;
+        private final int mergeSlices;
         private final Set<AutoCloseable> openScanners = ConcurrentHashMap.newKeySet();
         private final Map<TextCandidates, Leaf> leaves = new HashMap<>();
         private final Iterator<DocKey> candidates;
+        private final Iterator<RyaStatement> covering;
         private volatile boolean closed;
         private int resolveChunkSize = FIRST_RESOLVE_CHUNK;
         private boolean exhausted;
@@ -166,10 +176,23 @@ public final class IndexSearcher {
                     ? conf.isJoinPrefetchAhead() : store.capabilities().lookupThreads() > 1;
             this.mergeRatio = conf.get(RdfCloudTripleStoreConfiguration.CONF_JOIN_MERGE_RATIO) != null
                     ? conf.getJoinMergeRatio() : store.capabilities().lookupCost();
+            this.mergeSlices = conf.get(RdfCloudTripleStoreConfiguration.CONF_JOIN_MERGE_SLICES) != null
+                    ? conf.getJoinMergeSlices() : Math.max(conf.getJoinMergeSlices(), lookupThreads);
             if (graphs != null && graphs.isEmpty()) {
                 this.candidates = Collections.emptyIterator();
+                this.covering = null;
+                this.exhausted = true;
+            } else if (query instanceof IndexQuery.Geo g && conf.getTtl() == null) {
+                this.candidates = Collections.emptyIterator();
+                this.covering = geoCovering(g.region());
+                this.exhausted = true;
+            } else if (query instanceof IndexQuery.Text t && t.syntheticMatch() != null
+                    && conf.getTtl() == null && Auths.NONE.equals(auths)) {
+                this.candidates = Collections.emptyIterator();
+                this.covering = textCovering(t.candidates(), t.syntheticMatch());
                 this.exhausted = true;
             } else {
+                this.covering = null;
                 this.candidates = switch (query) {
                     case IndexQuery.Text t -> stream(t.candidates());
                     case IndexQuery.Geo g -> geo(g.region());
@@ -179,6 +202,9 @@ public final class IndexSearcher {
 
         @Override
         protected RyaStatement getNextElement() {
+            if (covering != null) {
+                return !closed && covering.hasNext() ? covering.next() : null;
+            }
             while (!resolved.hasNext()) {
                 if (closed) {
                     return null;
@@ -431,6 +457,92 @@ public final class IndexSearcher {
         // ---- geo ----
 
         private Iterator<DocKey> geo(final GeoRegion region) {
+            final CellScanner scanner = openGeoScanner(region);
+            return scanner == null ? Collections.emptyIterator() : distinct(docKeys(scanner, true));
+        }
+
+        /**
+         * Covering geo scan (ARCH.md 20.3.11, O66b): cells carrying an inline WKT literal value are
+         * returned directly without {@code spo} point lookups. Plain {@code POINT} geometries live
+         * in a single level-{@value GeoCells#MAX_LEVEL} cell so they need no deduplication set;
+         * multi-cell geometries deduplicate by {@code (DocKey, visibility)}. Any cell with an empty
+         * value (WKT above {@link GeoIndex#MAX_INLINE_WKT_BYTES} or a legacy entry) falls back to
+         * batched {@code spo} resolution once the geo scan finishes.
+         */
+        private Iterator<RyaStatement> geoCovering(final GeoRegion region) {
+            final CellScanner scanner = openGeoScanner(region);
+            if (scanner == null) {
+                return Collections.emptyIterator();
+            }
+            final Set<VisibleDoc> seenMulti = new HashSet<>();
+            final Set<DocKey> fallbackWanted = new LinkedHashSet<>();
+            return new Iterator<>() {
+                private RyaStatement next;
+                private Iterator<RyaStatement> fallbackResolved;
+
+                @Override
+                public boolean hasNext() {
+                    if (next != null) {
+                        return true;
+                    }
+                    while (!closed && fallbackResolved == null && scanner.hasNext()) {
+                        final Cell cell = scanner.next();
+                        final DocKey doc = IndexKeys.docKey(cell, null);
+                        if (predicate != null && !predicate.equals(doc.predicate())) {
+                            continue;
+                        }
+                        final byte[] val = cell.value();
+                        if (val.length == 0) {
+                            fallbackWanted.add(doc);
+                            continue;
+                        }
+                        if (!isSingleCellPoint(cell.row(), val)
+                                && !seenMulti.add(new VisibleDoc(doc, cell.visibility()))) {
+                            continue;
+                        }
+                        final String wkt = new String(val, StandardCharsets.UTF_8);
+                        final RyaStatement st = new RyaStatement(
+                                new RyaIRI(doc.subject()),
+                                new RyaIRI(doc.predicate()),
+                                new RyaType(GEO.WKT_LITERAL, wkt),
+                                doc.graph().isEmpty() ? null : new RyaIRI(doc.graph()));
+                        if (!doc.qualifier().isEmpty()) {
+                            st.setQualifer(doc.qualifier());
+                        }
+                        st.setColumnVisibility(cell.visibility());
+                        st.setTimestamp(cell.timestamp());
+                        next = st;
+                        return true;
+                    }
+                    if (fallbackResolved == null) {
+                        untrackAndClose(scanner);
+                        if (closed || fallbackWanted.isEmpty()) {
+                            fallbackResolved = Collections.emptyIterator();
+                        } else {
+                            fallbackResolved = resolveAll(fallbackWanted).iterator();
+                            fallbackWanted.clear();
+                        }
+                    }
+                    if (!closed && fallbackResolved.hasNext()) {
+                        next = fallbackResolved.next();
+                        return true;
+                    }
+                    return false;
+                }
+
+                @Override
+                public RyaStatement next() {
+                    if (!hasNext()) {
+                        throw new NoSuchElementException();
+                    }
+                    final RyaStatement st = next;
+                    next = null;
+                    return st;
+                }
+            };
+        }
+
+        private CellScanner openGeoScanner(final GeoRegion region) {
             final List<KeyRange> ranges = new ArrayList<>();
             for (final String cell : region.prefixes()) {
                 ranges.add(IndexKeys.prefixRange(cell));
@@ -439,17 +551,66 @@ public final class IndexSearcher {
                 ranges.add(IndexKeys.termRange(cell, predicate));
             }
             if (ranges.isEmpty()) {
-                return Collections.emptyIterator();
+                return null;
             }
-            final CellScanner scanner;
             try (StoreTrace.Reason why = StoreTrace.reason(() -> "geo index: " + region.prefixes().size()
                     + " cells covering the region, " + region.exactCells().size() + " coarser cells")) {
-                scanner = batchScanner(KeyRange.mergeOverlapping(ranges));
+                return batchScanner(KeyRange.mergeOverlapping(ranges));
             }
-            return distinct(docKeys(scanner, true));
+        }
+
+        private List<RyaStatement> resolveAll(final Set<DocKey> wanted) {
+            final Set<String> seenPairs = new HashSet<>(wanted.size() * 2);
+            final List<RyaStatement> patterns = new ArrayList<>(wanted.size());
+            for (final DocKey doc : wanted) {
+                if (seenPairs.add(doc.subject() + IndexKeys.SEP + doc.predicate())) {
+                    patterns.add(new RyaStatement(new RyaIRI(doc.subject()), new RyaIRI(doc.predicate()), null));
+                }
+            }
+            if (patterns.isEmpty() || closed) {
+                return List.of();
+            }
+            if (patterns.size() > 1) {
+                patterns.sort(BY_SUBJECT_PREDICATE);
+            }
+            final int chunks = Math.min(lookupThreads, Math.max(1, patterns.size() / lookupThreadKeys));
+            return chunks <= 1 ? resolveSlice(patterns, wanted, wanted.size()) : resolveInChunks(patterns, wanted, chunks);
         }
 
         // ---- text ----
+
+        /**
+         * Covering text scan for exact queries whose object variable is unused outside
+         * {@code text:matches} (ARCH.md 20.3.11, O66c): emits synthetic statements directly from
+         * the index's {@link DocKey} stream with zero {@code spo} point lookups.
+         */
+        private Iterator<RyaStatement> textCovering(final TextCandidates root, final String syntheticMatch) {
+            final Iterator<DocKey> docs = stream(root);
+            final RyaType syntheticObj = new RyaType(syntheticMatch);
+            return new Iterator<>() {
+                @Override
+                public boolean hasNext() {
+                    return !closed && docs.hasNext();
+                }
+
+                @Override
+                public RyaStatement next() {
+                    if (!hasNext()) {
+                        throw new NoSuchElementException();
+                    }
+                    final DocKey doc = docs.next();
+                    final RyaStatement st = new RyaStatement(
+                            new RyaIRI(doc.subject()),
+                            new RyaIRI(doc.predicate()),
+                            syntheticObj,
+                            doc.graph().isEmpty() ? null : new RyaIRI(doc.graph()));
+                    if (!doc.qualifier().isEmpty()) {
+                        st.setQualifer(doc.qualifier());
+                    }
+                    return st;
+                }
+            };
+        }
 
         private Iterator<DocKey> stream(final TextCandidates node) {
             return switch (node) {
@@ -484,8 +645,9 @@ public final class IndexSearcher {
             final TextCandidates first = operands.get(0);
             final List<TextCandidates.Word> merged = new ArrayList<>();
             final List<TextCandidates> others = new ArrayList<>();
+            double driverEst = Double.NaN;
             if (first instanceof TextCandidates.Word driverWord && !leaf(driverWord).isSmall() && mergeRatio > 0) {
-                final double driverEst = leaf(driverWord).estimate();
+                driverEst = leaf(driverWord).estimate();
                 for (int i = 1; i < operands.size(); i++) {
                     final TextCandidates op = operands.get(i);
                     if (op instanceof TextCandidates.Word w && !leaf(w).isSmall()) {
@@ -505,13 +667,27 @@ public final class IndexSearcher {
             if (merged.isEmpty()) {
                 driver = stream(first);
             } else {
-                final List<Iterator<DocKey>> streams = new ArrayList<>(merged.size() + 1);
-                streams.add(leaf(first).stream());
-                for (final TextCandidates.Word w : merged) {
-                    streams.add(leaf(w).stream());
+                final List<byte[]> bounds = predicate != null
+                        && !Boolean.TRUE.equals(conf.isPrefixRowsWithHash())
+                        && mergeSlices > 1
+                        && driverEst >= conf.getJoinMergeSingle()
+                        ? dao.subjectBoundaries(mergeSlices) : List.of();
+                if (!bounds.isEmpty()) {
+                    final List<String> words = new ArrayList<>(merged.size() + 1);
+                    words.add(((TextCandidates.Word) first).word());
+                    for (final TextCandidates.Word w : merged) {
+                        words.add(w.word());
+                    }
+                    driver = mergeSortedSliced(words, bounds);
+                } else {
+                    final List<Iterator<DocKey>> streams = new ArrayList<>(merged.size() + 1);
+                    streams.add(leaf(first).stream());
+                    for (final TextCandidates.Word w : merged) {
+                        streams.add(leaf(w).stream());
+                    }
+                    StoreTrace.note("text index", () -> "sorted merge of " + streams.size() + " words (ratio <= " + mergeRatio + ")");
+                    driver = mergeSorted(streams);
                 }
-                StoreTrace.note("text index", () -> "sorted merge of " + streams.size() + " words (ratio <= " + mergeRatio + ")");
-                driver = mergeSorted(streams);
             }
             if (others.isEmpty()) {
                 return driver;
@@ -646,6 +822,149 @@ public final class IndexSearcher {
             }
             rethrow(failure.get());
             return retain(docs, present);
+        }
+
+        /**
+         * Parallel subject-sliced sorted merge of {@code words} over {@code spo}'s split points
+         * (ARCH.md 20.3.11, O66a). Every slice's scanners are opened on the query thread so
+         * {@link StoreTrace} records them and {@link #handleClose()} can close them safely from any
+         * thread; each slice runs {@link #mergeSorted} on a worker thread and feeds chunks to a
+         * shared bounded queue.
+         */
+        private Iterator<DocKey> mergeSortedSliced(final List<String> words, final List<byte[]> bounds) {
+            final int sliceCount = bounds.size() + 1;
+            final List<List<CellScanner>> sliceScanners = new ArrayList<>(sliceCount);
+            boolean opened = false;
+            try (StoreTrace.Reason why = StoreTrace.reason(() -> "text index: sorted merge of " + words.size()
+                    + " words in " + sliceCount + " slices (ratio <= " + mergeRatio + ")")) {
+                for (int i = 0; i < sliceCount; i++) {
+                    final byte[] from = i == 0 ? null : bounds.get(i - 1);
+                    final byte[] to = i == bounds.size() ? null : bounds.get(i);
+                    final List<CellScanner> scanners = new ArrayList<>(words.size());
+                    sliceScanners.add(scanners);
+                    for (final String w : words) {
+                        scanners.add(scanner(IndexKeys.termSubjectRange(w, predicate, from, to)));
+                    }
+                }
+                opened = true;
+            } finally {
+                if (!opened) {
+                    for (final List<CellScanner> scanners : sliceScanners) {
+                        for (final CellScanner sc : scanners) {
+                            untrackAndClose(sc);
+                        }
+                    }
+                }
+            }
+            // All slices feed one shared bounded queue so every tserver stays busy concurrently
+            // during both the text merge and the spo resolution chunks that follow.
+            final ArrayBlockingQueue<List<DocKey>> queue = new ArrayBlockingQueue<>(8 * sliceCount);
+            final AtomicBoolean stopped = new AtomicBoolean();
+            final AtomicReference<Throwable> failure = new AtomicReference<>();
+            final Runnable stopQueue = () -> {
+                if (stopped.compareAndSet(false, true)) {
+                    queue.clear();
+                    queue.offer(List.of());
+                }
+            };
+            track(stopQueue::run);
+            for (final List<CellScanner> scanners : sliceScanners) {
+                try {
+                    LOOKUP_THREADS.execute(() -> runMergeSlice(scanners, queue, stopped, failure, stopQueue));
+                } catch (final RuntimeException e) {
+                    for (final CellScanner sc : scanners) {
+                        untrackAndClose(sc);
+                    }
+                    failure.compareAndSet(null, e);
+                    stopQueue.run();
+                }
+            }
+            return new Iterator<>() {
+                private int remaining = sliceCount;
+                private List<DocKey> chunk = List.of();
+                private int index;
+                private DocKey next;
+
+                @Override
+                public boolean hasNext() {
+                    if (next != null) {
+                        return true;
+                    }
+                    while (!closed && !stopped.get()) {
+                        if (index < chunk.size()) {
+                            next = chunk.get(index++);
+                            return true;
+                        }
+                        if (remaining == 0) {
+                            return false;
+                        }
+                        try {
+                            chunk = queue.take();
+                        } catch (final InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            stopQueue.run();
+                            throw new RyaDAOException("Interrupted waiting for text merge slice", e);
+                        }
+                        index = 0;
+                        if (chunk.isEmpty()) {
+                            remaining--;
+                        }
+                    }
+                    rethrow(failure.get());
+                    return false;
+                }
+
+                @Override
+                public DocKey next() {
+                    if (!hasNext()) {
+                        throw new NoSuchElementException();
+                    }
+                    final DocKey d = next;
+                    next = null;
+                    return d;
+                }
+            };
+        }
+
+        private void runMergeSlice(final List<CellScanner> scanners, final ArrayBlockingQueue<List<DocKey>> queue,
+                final AtomicBoolean stopped, final AtomicReference<Throwable> failure, final Runnable stopQueue) {
+            try {
+                final List<Iterator<DocKey>> streams = new ArrayList<>(scanners.size());
+                for (final CellScanner sc : scanners) {
+                    streams.add(withoutAdjacentRepeats(docKeys(sc, false)));
+                }
+                final Iterator<DocKey> merged = mergeSorted(streams);
+                int chunkSize = 32;
+                List<DocKey> batch = new ArrayList<>(chunkSize);
+                while (!closed && !stopped.get() && merged.hasNext()) {
+                    batch.add(merged.next());
+                    if (batch.size() >= chunkSize) {
+                        offerChunk(queue, stopped, batch);
+                        chunkSize = Math.min(1024, chunkSize * 2);
+                        batch = new ArrayList<>(chunkSize);
+                    }
+                }
+                if (!batch.isEmpty() && !closed && !stopped.get()) {
+                    offerChunk(queue, stopped, batch);
+                }
+                offerChunk(queue, stopped, List.of());
+            } catch (final Throwable t) {
+                if (!closed && !stopped.get()) {
+                    failure.compareAndSet(null, t);
+                    stopQueue.run();
+                }
+            } finally {
+                for (final CellScanner sc : scanners) {
+                    untrackAndClose(sc);
+                }
+            }
+        }
+
+        private void offerChunk(final ArrayBlockingQueue<List<DocKey>> queue, final AtomicBoolean stopped,
+                final List<DocKey> batch) throws InterruptedException {
+            while (!closed && !stopped.get() && !queue.offer(batch, 50, TimeUnit.MILLISECONDS)) {
+                // Keep checking closed/stopped so a full queue never traps a worker after close.
+            }
         }
 
         private Set<DocKey> probeSlice(final String word, final List<KeyRange> ranges) {
@@ -908,6 +1227,39 @@ public final class IndexSearcher {
                 return d;
             }
         };
+    }
+
+    private static boolean isSingleCellPoint(final byte[] row, final byte[] wkt) {
+        final int pointTokenLen = 1 + GeoCells.MAX_LEVEL;
+        if (row.length <= pointTokenLen || row[pointTokenLen] != 0 || wkt.length < 6) {
+            return false;
+        }
+        return (wkt[0] | 32) == 'p' && (wkt[1] | 32) == 'o' && (wkt[2] | 32) == 'i'
+                && (wkt[3] | 32) == 'n' && (wkt[4] | 32) == 't'
+                && (wkt[5] == '(' || wkt[5] == ' ');
+    }
+
+    private static final class VisibleDoc {
+        private final DocKey doc;
+        private final byte[] visibility;
+        private final int hash;
+
+        VisibleDoc(final DocKey doc, final byte[] visibility) {
+            this.doc = doc;
+            this.visibility = visibility;
+            this.hash = 31 * doc.hashCode() + Arrays.hashCode(visibility);
+        }
+
+        @Override
+        public int hashCode() {
+            return hash;
+        }
+
+        @Override
+        public boolean equals(final Object o) {
+            return this == o || o instanceof VisibleDoc other
+                    && hash == other.hash && doc.equals(other.doc) && Arrays.equals(visibility, other.visibility);
+        }
     }
 
     private static void awaitUninterruptibly(final CountDownLatch latch) {

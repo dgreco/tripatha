@@ -163,6 +163,12 @@ public final class IndexKeys {
 
     /** Puts (or deletes) for a statement indexed under {@code terms}. */
     public static List<RowMutation> mutations(final Collection<String> terms, final RyaStatement st, final boolean delete) {
+        return mutations(terms, st, delete, EMPTY);
+    }
+
+    /** Puts (or deletes) for a statement indexed under {@code terms}, with {@code value} on puts. */
+    public static List<RowMutation> mutations(final Collection<String> terms, final RyaStatement st,
+            final boolean delete, final byte[] value) {
         if (terms.isEmpty()) {
             return List.of();
         }
@@ -171,13 +177,14 @@ public final class IndexKeys {
         final byte[] cq = doc.qualifier().isEmpty() ? EMPTY : utf8(doc.qualifier());
         final byte[] cv = st.getColumnVisibility();
         final long ts = st.getTimestamp();
+        final byte[] val = value == null ? EMPTY : value;
         final List<RowMutation> out = new ArrayList<>(terms.size());
         for (final String term : terms) {
             final RowMutation m = new RowMutation(utf8(row(term, doc)));
             if (delete) {
                 m.delete(cf, cq, cv, ts);
             } else {
-                m.put(cf, cq, cv, ts, EMPTY);
+                m.put(cf, cq, cv, ts, val);
             }
             out.add(m);
         }
@@ -187,6 +194,32 @@ public final class IndexKeys {
     /** Every entry of one exact term (or cell), optionally only for one predicate. */
     public static KeyRange termRange(final String term, final String predicate) {
         return KeyRange.prefix(utf8(predicate == null ? term + SEP : term + SEP + predicate + SEP));
+    }
+
+    /**
+     * Entries of one exact term and predicate whose subject lies in {@code [fromSubject, toSubject)}
+     * in unsigned UTF-8 byte order; a null bound is open. Used to slice a sorted text merge across
+     * threads at {@code spo}'s split points (ARCH.md 20.3.11, O66a).
+     */
+    public static KeyRange termSubjectRange(final String term, final String predicate,
+            final byte[] fromSubject, final byte[] toSubject) {
+        if (predicate == null) {
+            throw new IllegalArgumentException("predicate is required for a subject-sliced term range");
+        }
+        final byte[] prefix = utf8(term + SEP + predicate + SEP);
+        if (fromSubject == null && toSubject == null) {
+            return KeyRange.prefix(prefix);
+        }
+        final byte[] start = fromSubject == null ? prefix : concatWithZero(prefix, fromSubject);
+        final byte[] end = toSubject == null ? KeyRange.prefix(prefix).end() : concatWithZero(prefix, toSubject);
+        return KeyRange.rows(start, true, end, false);
+    }
+
+    private static byte[] concatWithZero(final byte[] prefix, final byte[] subject) {
+        final byte[] out = new byte[prefix.length + subject.length + 1];
+        System.arraycopy(prefix, 0, out, 0, prefix.length);
+        System.arraycopy(subject, 0, out, prefix.length, subject.length);
+        return out;
     }
 
     /** Every entry whose term (or cell) starts with {@code prefix}. */

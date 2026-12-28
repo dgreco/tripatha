@@ -220,6 +220,10 @@ public final class SubjectMergeOptimizer implements QueryOptimizer {
 
     /** Maximum branches of an inferred subproperty/subclass expansion distributed into star merges. */
     private static final int MAX_INFERRED_BRANCHES = 16;
+    /** ValueRangePattern build-side bounds for O67 entity-star hash join (distributed stores only). */
+    private static final double VALUE_RANGE_HASH_MIN = 50_000.0;
+    private static final double VALUE_RANGE_HASH_MAX = 2_000_000.0;
+    private static final double VALUE_RANGE_HASH_MIN_RATIO = 15.0;
 
     private record InferredStar(List<TupleExpr> nodes, String subject, String typeVar, List<StatementPattern> branches) {
     }
@@ -234,6 +238,10 @@ public final class SubjectMergeOptimizer implements QueryOptimizer {
         } else if (driverInferred != null) {
             subject = driverInferred.subject();
         } else {
+            if (everyStarPattern && ratio >= VALUE_RANGE_HASH_MIN_RATIO
+                    && maybeRewriteValueRangeStar(top, args, ratio)) {
+                return;
+            }
             StoreTrace.planningNote("merge", () -> "Skipped, driver is not a constant predicate/object star");
             return;
         }
@@ -290,6 +298,82 @@ public final class SubjectMergeOptimizer implements QueryOptimizer {
         // the new top keeps that, or the merge would run again for every outer row.
         tree.setVariableScopeChange(top.isVariableScopeChange());
         top.replaceWith(tree);
+    }
+
+    /**
+     * When a large {@link ValueRangePattern} (50K–2M rows) drives a left-deep join followed by
+     * two or more constant-predicate/constant-object star patterns on the same subject on a
+     * distributed store with server-side entity intersection ({@code everyStarPattern}), replaces
+     * the star's {@code O(V)} random {@code spo} point lookups with a parallel
+     * {@link BushyHashJoin}: {@code SubjectMergeJoin} (entity index) probes a hash map built from
+     * the sequential {@code po} value-range scan (ARCH.md 20.3.31, O67).
+     */
+    private boolean maybeRewriteValueRangeStar(final Join top, final List<TupleExpr> args, final double ratio) {
+        if (args.size() < 3 || hasEnclosingLimit(top)) {
+            return false;
+        }
+        final TupleExpr first = args.get(0);
+        final ValueRangePattern vr = unwrapValueRange(first);
+        if (vr == null || vr.getScope() != StatementPattern.Scope.DEFAULT_CONTEXTS
+                || vr.getContextVar() != null || vr.getSubjectVar().hasValue()
+                || !vr.getPredicateVar().hasValue() || vr.getObjectVar().hasValue()) {
+            return false;
+        }
+        final double vrCard = statistics.getCardinality(vr);
+        if (!Double.isFinite(vrCard) || vrCard < VALUE_RANGE_HASH_MIN || vrCard > VALUE_RANGE_HASH_MAX) {
+            return false;
+        }
+        final String subject = vr.getSubjectVar().getName();
+        final Map<StatementPattern, Double> lengths = new IdentityHashMap<>();
+        final List<StatementPattern> merged = new ArrayList<>();
+        final List<TupleExpr> rest = new ArrayList<>();
+        double shortestStar = Double.POSITIVE_INFINITY;
+        for (int i = 1; i < args.size(); i++) {
+            final TupleExpr arg = args.get(i);
+            if (arg instanceof StatementPattern sp && isStarPattern(sp)
+                    && sp.getSubjectVar().getName().equals(subject)) {
+                final double len = statistics.getCardinality(sp);
+                lengths.put(sp, len);
+                shortestStar = Math.min(shortestStar, len);
+                merged.add(sp);
+            } else {
+                rest.add(arg);
+            }
+        }
+        if (merged.size() < 2 || shortestStar > ratio * vrCard) {
+            return false;
+        }
+        merged.sort(Comparator.comparingDouble(lengths::get));
+        StoreTrace.planningNote("merge", () -> "Hash-join " + merged.size()
+                + " entity-index star patterns on ?" + subject + " against ValueRangePattern (~"
+                + Math.round(vrCard) + " rows, O67)");
+        final SubjectMergeJoin probe = new SubjectMergeJoin(subject, merged);
+        AbstractQueryModelNode tree = new BushyHashJoin(probe, first, subject);
+        for (final TupleExpr arg : rest) {
+            tree = new Join((TupleExpr) tree, arg);
+        }
+        tree.setVariableScopeChange(top.isVariableScopeChange());
+        top.replaceWith(tree);
+        return true;
+    }
+
+    private static ValueRangePattern unwrapValueRange(final TupleExpr node) {
+        TupleExpr cur = node;
+        while (cur instanceof Filter f) {
+            cur = f.getArg();
+        }
+        return cur instanceof ValueRangePattern vr ? vr : null;
+    }
+
+    private static boolean hasEnclosingLimit(final TupleExpr node) {
+        QueryModelNode cur = node.getParentNode();
+        while (cur != null && !(cur instanceof QueryRoot)) {
+            if (cur instanceof Slice s && s.hasLimit()) {
+                return true;
+            }
+            cur = cur.getParentNode();
+        }
+        return false;
     }
 
     /**

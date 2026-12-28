@@ -107,6 +107,53 @@ public class TextPlanningIT extends IndexITBase {
     }
 
     @Test
+    public void sortedMergeSlicesAcrossSpoSplits() throws Exception {
+        final StoreRdfConfiguration conf = indexedConf();
+        conf.setJoinMergeSingle(1);
+        conf.setJoinMergeSlices(4);
+        final String spo = conf.getTableLayoutStrategy().getSpo();
+        final java.util.SortedSet<byte[]> splits = new java.util.TreeSet<>(java.util.Arrays::compareUnsigned);
+        splits.add(("urn:doc1000\u0000").getBytes(StandardCharsets.UTF_8));
+        splits.add(("urn:doc2000\u0000").getBytes(StandardCharsets.UTF_8));
+        getStore().tables().addSplits(spo, splits);
+        final boolean hasSplits = !getStore().tables().splitRows(spo, 3).isEmpty();
+        final SailRepository repo = open(conf, false);
+        final List<String> allReasons = Collections.synchronizedList(new ArrayList<>());
+        final Map<Map<String, Value>, Integer> rows;
+        try (StoreTrace.Scope scope = StoreTrace.start(event -> {
+            if (event instanceof TraceEvent.ScanStart scan && scan.reason() != null) {
+                allReasons.add(scan.reason());
+            }
+        })) {
+            rows = run(repo, QUERY, true, null);
+        }
+        assertEquals(RARE, rows.size());
+        assertEquals(rows, assertAgrees(repo, QUERY, true, null), "sliced merge matches non-indexed query");
+        assertFalse(allReasons.stream().anyMatch(r -> r.contains("text index: check ")), allReasons.toString());
+        if (hasSplits) {
+            assertTrue(allReasons.stream().anyMatch(r -> r.contains("sorted merge of 2 words in 3 slices")),
+                    allReasons.toString());
+        }
+        // O66c: ?l is unused outside exact text:matches, so unlabelled searches skip spo resolution completely.
+        assertFalse(allReasons.stream().anyMatch(r -> r.contains("from spo")), allReasons.toString());
+
+        // When ?l IS projected, spo resolution still runs and returns the real labels.
+        final String withLabel = "SELECT ?d ?l WHERE { ?d rdfs:label ?l FILTER(text:matches(?l, \"common rare\")) }";
+        final List<String> labelReasons = Collections.synchronizedList(new ArrayList<>());
+        final Map<Map<String, Value>, Integer> labelRows;
+        try (StoreTrace.Scope scope = StoreTrace.start(event -> {
+            if (event instanceof TraceEvent.ScanStart scan && scan.reason() != null) {
+                labelReasons.add(scan.reason());
+            }
+        })) {
+            labelRows = run(repo, withLabel, true, null);
+        }
+        assertEquals(RARE, labelRows.size());
+        assertEquals(labelRows, assertAgrees(repo, withLabel, true, null));
+        assertTrue(labelReasons.stream().anyMatch(r -> r.contains("from spo")), labelReasons.toString());
+    }
+
+    @Test
     public void countsFollowDeletesAndADropOfEverything() throws Exception {
         final SailRepository repo = open(indexedConf(), false);
         update(repo, "DELETE { ?d rdfs:label ?l } WHERE { ?d rdfs:label ?l FILTER(STRSTARTS(STR(?d), \"urn:doc1\")) }");

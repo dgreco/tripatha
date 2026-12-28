@@ -1969,6 +1969,26 @@ public class RdfCloudTripleStoreConnection<C extends RdfCloudTripleStoreConfigur
             return null;
         }
 
+        /** Value-range restricted streaming {@code po} hash-join scan (O63c). */
+        public CloseableIteration<org.tripatha.store.query.RyaStoreQueryEngine.MatchedObject> scanValueRangesForSubjects(
+                final IRI predicate,
+                final List<org.tripatha.api.domain.RyaValueRange> ranges,
+                final org.tripatha.store.query.RyaStoreQueryEngine.RawSubjectMatcher matcher,
+                final byte[] fromRow, final byte[] toRow) {
+            if (Boolean.TRUE.equals(conf.isPrefixRowsWithHash())
+                    || conf.getRegexSubject() != null
+                    || conf.getRegexPredicate() != null
+                    || conf.getRegexObject() != null) {
+                return null;
+            }
+            if (conf instanceof org.tripatha.store.StoreRdfConfiguration sc
+                    && ryaDAO.getQueryEngine() instanceof org.tripatha.store.query.RyaStoreQueryEngine qe) {
+                return qe.scanValueRangesForSubjects(RdfToRyaConversions.convertIRI(predicate), ranges, matcher,
+                        fromRow, toRow, sc);
+            }
+            return null;
+        }
+
         /**
          * Returns the backing list of statements if {@code (subject, predicate, object)} (all graphs)
          * is already held in a prefetched batch or the query-scoped cache, else {@code null} (O53a).

@@ -64,6 +64,7 @@ final class BatchedJoinStep implements QueryEvaluationStep {
     private final QueryEvaluationStep left;
     private final QueryEvaluationStep right;
     private final StoreStatementPatternStep directRight;
+    private final ValueRangePattern rangedRight;
     private final StatementPattern rightPattern;
     private final LookupExtractor extractor;
     private final StoreTripleSource<?> source;
@@ -74,7 +75,19 @@ final class BatchedJoinStep implements QueryEvaluationStep {
             final QueryEvaluationContext context) {
         this.left = left;
         this.right = right;
-        this.directRight = right instanceof StoreStatementPatternStep direct ? direct : null;
+        if (right instanceof StoreStatementPatternStep direct) {
+            this.directRight = direct;
+            this.rangedRight = null;
+        } else if (rightPattern instanceof ValueRangePattern ranged
+                && right instanceof org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.StatementPatternQueryEvaluationStep
+                && ranged.getContextVar() == null
+                && !ranged.getRanges().isEmpty()) {
+            this.directRight = new StoreStatementPatternStep(ranged, source, context);
+            this.rangedRight = ranged;
+        } else {
+            this.directRight = null;
+            this.rangedRight = null;
+        }
         this.rightPattern = rightPattern;
         this.extractor = new LookupExtractor(rightPattern, context);
         this.source = source;
@@ -369,7 +382,7 @@ final class BatchedJoinStep implements QueryEvaluationStep {
     private final class DirectBatchedJoinIteration extends LookAheadIteration<BindingSet> {
         private static final long STREAM_MIN_PROBES = 32_768L;
         private static final long STREAM_MIN_PRED_CARD = AdaptivePredicateCache.MAX_SEMIJOIN_CARD + 1L;
-        private static final long STREAM_MAX_PRED_CARD = 50_000_000L;
+        private static final long STREAM_MAX_PRED_CARD = 500_000_000L;
         private static final int STREAM_CHUNK_ROWS = 131_072;
 
         private final CloseableIteration<BindingSet> leftRows;
@@ -556,7 +569,7 @@ final class BatchedJoinStep implements QueryEvaluationStep {
                             continue;
                         }
                     }
-                    final CloseableIteration<BindingSet> nextRight = directRight.evaluate(leftRow);
+                    final CloseableIteration<BindingSet> nextRight = right.evaluate(leftRow);
                     fallback.set(nextRight);
                     if (closed) {
                         closeFallback();
@@ -602,7 +615,7 @@ final class BatchedJoinStep implements QueryEvaluationStep {
                     }
                     // Shape changed (e.g. a previously bound variable became unbound): fall back to batching.
                     adaptiveStreaming = false;
-                    final CloseableIteration<BindingSet> nextRight = directRight.evaluate(leftRow);
+                    final CloseableIteration<BindingSet> nextRight = right.evaluate(leftRow);
                     fallback.set(nextRight);
                     if (closed) {
                         closeFallback();
@@ -664,13 +677,21 @@ final class BatchedJoinStep implements QueryEvaluationStep {
                     streamTrigger = testTrigger;
                 } else {
                     final long pCard = source.predicateCount(constPred);
-                    if (pCard < STREAM_MIN_PRED_CARD || pCard > STREAM_MAX_PRED_CARD) {
+                    final long scanCard;
+                    if (rangedRight != null) {
+                        final double est = rangedRight.estimate(pCard > 0L ? pCard : 1_000_000L);
+                        scanCard = pCard > 0L ? Math.min(pCard, Math.max(1L, Math.round(est)))
+                                : Math.max(1L, Math.round(est));
+                    } else {
+                        scanCard = pCard;
+                    }
+                    if (scanCard < STREAM_MIN_PRED_CARD || scanCard > STREAM_MAX_PRED_CARD) {
                         streamTrigger = Long.MAX_VALUE;
                         return false;
                     }
                     final int cost = Math.max(4, source.lookupCost());
                     final long ratio = cost <= 10 ? 2L : Math.max(2L, cost / 2L);
-                    streamTrigger = Math.max(STREAM_MIN_PROBES, pCard / ratio);
+                    streamTrigger = Math.max(STREAM_MIN_PROBES, scanCard / ratio);
                 }
             }
             if (cumulativeProbes < streamTrigger) {
@@ -751,7 +772,9 @@ final class BatchedJoinStep implements QueryEvaluationStep {
             final int wanted = Math.max(1, source.mergeSlices());
             final List<byte[]> bounds = wanted > 1 ? source.predicateBoundaries(pred, wanted) : List.of();
             if (bounds.isEmpty()) {
-                return source.scanPredicateForSubjects(pred, leftMap::get);
+                return rangedRight != null
+                        ? source.scanValueRangesForSubjects(pred, rangedRight.getRanges(), leftMap::get, null, null)
+                        : source.scanPredicateForSubjects(pred, leftMap::get);
             }
             final int count = bounds.size() + 1;
             final List<CloseableIteration<RyaStoreQueryEngine.MatchedObject>> scans = new ArrayList<>(count);
@@ -760,8 +783,9 @@ final class BatchedJoinStep implements QueryEvaluationStep {
                 for (int i = 0; i < count; i++) {
                     final byte[] from = i == 0 ? null : bounds.get(i - 1);
                     final byte[] to = i == count - 1 ? null : bounds.get(i);
-                    final CloseableIteration<RyaStoreQueryEngine.MatchedObject> slice =
-                            source.scanPredicateForSubjects(pred, leftMap::get, from, to);
+                    final CloseableIteration<RyaStoreQueryEngine.MatchedObject> slice = rangedRight != null
+                            ? source.scanValueRangesForSubjects(pred, rangedRight.getRanges(), leftMap::get, from, to)
+                            : source.scanPredicateForSubjects(pred, leftMap::get, from, to);
                     if (slice == null) {
                         return null;
                     }

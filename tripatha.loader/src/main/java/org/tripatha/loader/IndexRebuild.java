@@ -42,6 +42,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.tripatha.api.RdfCloudTripleStoreConfiguration;
+import org.tripatha.api.RdfCloudTripleStoreConstants;
 import org.tripatha.api.RdfCloudTripleStoreConstants.TABLE_LAYOUT;
 import org.tripatha.api.domain.RyaStatement;
 import org.tripatha.api.layout.TableLayoutStrategy;
@@ -49,6 +50,7 @@ import org.tripatha.api.resolver.RyaTripleContext;
 import org.tripatha.api.resolver.triple.TripleRow;
 import org.tripatha.loader.bulk.SpillBuffer;
 import org.tripatha.loader.bulk.Spills;
+import org.tripatha.store.DatatypeMarkers;
 import org.tripatha.store.RyaStoreDAO;
 import org.tripatha.store.StoreRdfConfiguration;
 import org.tripatha.store.index.EntityIndex;
@@ -58,6 +60,7 @@ import org.tripatha.store.index.RebuildLog;
 import org.tripatha.store.index.SecondaryIndex;
 import org.tripatha.store.index.TextCounts;
 import org.tripatha.store.index.TextIndex;
+import org.eclipse.rdf4j.model.vocabulary.GEO;
 import org.tripatha.store.spi.Auths;
 import org.tripatha.store.spi.BulkImport;
 import org.tripatha.store.spi.Cell;
@@ -230,23 +233,117 @@ public final class IndexRebuild {
         return "p" + o.part() + "of" + o.parts();
     }
 
-    /** The split rows of spo, fixed the first time: they change as tables split. */
-    private List<byte[]> plan() throws IOException {
+    private record SourcePlan(String table, TABLE_LAYOUT layout, List<KeyRange> ranges, String fingerprintPart) {
+    }
+
+    /**
+     * Plans the source table and split-aligned key ranges to scan during {@code sort}, persisted
+     * in {@code rebuild-plan.properties} so {@code --resume} and multi-part jobs agree.
+     *
+     * <p>When rebuilding only {@code GEO} (on stores with complete {@link DatatypeMarkers}) or
+     * predicate-restricted {@code TEXT} on a non-hashed layout, scans only the matching predicate
+     * slices of {@code po} instead of the entire {@code spo} table.
+     */
+    private SourcePlan plan(final StoreRdfConfiguration conf, final Map<IndexType, SecondaryIndex> building)
+            throws IOException {
         final Path file = work.resolve("rebuild-plan.properties");
         final Properties p = BulkFiles.load(file);
-        if (p.getProperty("spo") == null) {
-            final List<String> rows = new ArrayList<>();
-            for (final byte[] row : store.tables().splitRows(tables.getSpo(), Integer.MAX_VALUE)) {
-                rows.add(HexFormat.of().formatHex(row));
+        if (p.getProperty("source") == null && p.getProperty("spo") == null) {
+            final Set<String> poPreds = poPredicates(conf, building);
+            if (poPreds != null) {
+                p.setProperty("source", "po");
+                final List<String> splitHex = new ArrayList<>();
+                for (final byte[] row : store.tables().splitRows(tables.getPo(), Integer.MAX_VALUE)) {
+                    splitHex.add(HexFormat.of().formatHex(row));
+                }
+                p.setProperty("po", String.join(",", splitHex));
+                final List<String> predHex = new ArrayList<>();
+                for (final String pred : poPreds) {
+                    predHex.add(HexFormat.of().formatHex(pred.getBytes(StandardCharsets.UTF_8)));
+                }
+                p.setProperty("po.predicates", String.join(",", predHex));
+                BulkFiles.save(file, p);
+            } else {
+                p.setProperty("source", "spo");
+                final List<String> rows = new ArrayList<>();
+                for (final byte[] row : store.tables().splitRows(tables.getSpo(), Integer.MAX_VALUE)) {
+                    rows.add(HexFormat.of().formatHex(row));
+                }
+                p.setProperty("spo", String.join(",", rows));
+                BulkFiles.save(file, p);
             }
-            p.setProperty("spo", String.join(",", rows));
-            BulkFiles.save(file, p);
         }
+        if ("po".equals(p.getProperty("source"))) {
+            final List<byte[]> splits = parseHexList(p.getProperty("po", ""));
+            final List<byte[]> preds = parseHexList(p.getProperty("po.predicates", ""));
+            final List<KeyRange> ranges = poRanges(preds, splits);
+            return new SourcePlan(tables.getPo(), TABLE_LAYOUT.PO, ranges, "po|" + ranges.size());
+        }
+        final List<byte[]> splits = parseHexList(p.getProperty("spo", ""));
+        final List<KeyRange> ranges = new ArrayList<>(splits.size() + 1);
+        for (int i = 0; i <= splits.size(); i++) {
+            final byte[] from = i == 0 ? null : splits.get(i - 1);
+            final byte[] to = i == splits.size() ? null : splits.get(i);
+            ranges.add(from == null && to == null ? KeyRange.all() : KeyRange.rows(from, true, to, false));
+        }
+        return new SourcePlan(tables.getSpo(), TABLE_LAYOUT.SPO, ranges, Integer.toString(splits.size()));
+    }
+
+    private Set<String> poPredicates(final StoreRdfConfiguration conf, final Map<IndexType, SecondaryIndex> building) {
+        if (Boolean.TRUE.equals(conf.isPrefixRowsWithHash()) || !store.tables().exists(tables.getPo())) {
+            return null;
+        }
+        if (building.keySet().equals(Set.of(IndexType.GEO))) {
+            if (DatatypeMarkers.isComplete(store, tables.getNs())) {
+                return DatatypeMarkers.predicatesWithDatatype(store, tables.getPo(), tables.getEval(),
+                        GEO.WKT_LITERAL.stringValue(), Auths.ALL_HELD);
+            }
+            return null;
+        }
+        if (building.keySet().equals(Set.of(IndexType.TEXT))
+                && building.get(IndexType.TEXT) instanceof TextIndex text && !text.predicates().isEmpty()) {
+            return new TreeSet<>(text.predicates());
+        }
+        return null;
+    }
+
+    private static List<byte[]> parseHexList(final String csv) {
         final List<byte[]> rows = new ArrayList<>();
-        for (final String row : p.getProperty("spo").isEmpty() ? new String[0] : p.getProperty("spo").split(",")) {
-            rows.add(HexFormat.of().parseHex(row));
+        if (csv != null && !csv.isEmpty()) {
+            for (final String hex : csv.split(",")) {
+                if (!hex.isEmpty()) {
+                    rows.add(HexFormat.of().parseHex(hex));
+                }
+            }
         }
         return rows;
+    }
+
+    /** Slices each predicate's {@code po} range {@code [pred 00, pred 00 FF)} at {@code po} split points. */
+    static List<KeyRange> poRanges(final List<byte[]> predicates, final List<byte[]> splits) {
+        final List<KeyRange> ranges = new ArrayList<>();
+        for (final byte[] pred : predicates) {
+            final byte[] start = new byte[pred.length + 1];
+            System.arraycopy(pred, 0, start, 0, pred.length);
+            start[pred.length] = RdfCloudTripleStoreConstants.DELIM_BYTE;
+            final byte[] end = new byte[pred.length + 2];
+            System.arraycopy(pred, 0, end, 0, pred.length);
+            end[pred.length] = RdfCloudTripleStoreConstants.DELIM_BYTE;
+            end[pred.length + 1] = (byte) 0xFF;
+            byte[] cur = start;
+            for (final byte[] split : splits) {
+                if (Arrays.compareUnsigned(split, cur) <= 0) {
+                    continue;
+                }
+                if (Arrays.compareUnsigned(split, end) >= 0) {
+                    break;
+                }
+                ranges.add(KeyRange.rows(cur, true, split, false));
+                cur = split;
+            }
+            ranges.add(KeyRange.rows(cur, true, end, false));
+        }
+        return ranges;
     }
 
     private final Object commitLock = new Object();
@@ -257,14 +354,14 @@ public final class IndexRebuild {
     /** @param counted the text index, when the job counts its postings; null otherwise */
     private boolean sort(final StoreRdfConfiguration conf, final Map<IndexType, SecondaryIndex> building, final TextIndex counted,
             final long time) throws Exception {
-        final List<byte[]> splits = plan();
+        final SourcePlan source = plan(conf, building);
         final List<Integer> mine = new ArrayList<>();
-        for (int i = 0; i <= splits.size(); i++) {
+        for (int i = 0; i < source.ranges().size(); i++) {
             if (i % o.parts() == o.part()) {
                 mine.add(i);
             }
         }
-        final String fingerprint = "rebuild|" + o.tablePrefix() + "|" + splits.size() + "|" + describe(building)
+        final String fingerprint = "rebuild|" + o.tablePrefix() + "|" + source.fingerprintPart() + "|" + describe(building)
                 + (counted != null ? "|counts" : "");
         final Path progressFile = work.resolve("sort-" + partTag() + ".progress");
         final Progress progress = Progress.open(progressFile, fingerprint, mine.size(),
@@ -290,15 +387,18 @@ public final class IndexRebuild {
         final long t0 = System.currentTimeMillis();
         final AtomicLong cursor = new AtomicLong();
         final AtomicReference<Throwable> failure = new AtomicReference<>();
-        final long memory = Math.max(1L << 20, o.spillMemoryBytes() / o.threads());
-        out.printf(Locale.ROOT, "Sorting %d ranges of %s (part %d of %d) with %d threads, %d MB of cells each per spill%n",
-                mine.size(), tables.getSpo(), o.part(), o.parts(), o.threads(), memory >> 20);
+        final int rangeWorkers = Math.min(o.threads(), Math.max(1, mine.size()));
+        final int indexersPerRange = Math.max(1, o.threads() / rangeWorkers);
+        final long memory = Math.max(1L << 20, o.spillMemoryBytes() / (rangeWorkers * indexersPerRange));
+        out.printf(Locale.ROOT, "Sorting %d ranges of %s (part %d of %d) with %d threads%s, %d MB of cells each per spill%n",
+                mine.size(), source.table(), o.part(), o.parts(), rangeWorkers * indexersPerRange,
+                indexersPerRange > 1 ? " (" + indexersPerRange + " indexers/range)" : "", memory >> 20);
         final List<Thread> threads = new ArrayList<>();
-        for (int i = 0; i < o.threads(); i++) {
+        for (int i = 0; i < rangeWorkers; i++) {
             final int worker = i;
             final Thread th = new Thread(() -> {
                 try {
-                    sortWorker(worker, conf, building, counted, splits, mine, cursor, progress, memory, time, failure);
+                    sortWorker(worker, indexersPerRange, conf, building, counted, source, mine, cursor, progress, memory, time, failure);
                 } catch (final Throwable t) {
                     failure.compareAndSet(null, t);
                 }
@@ -326,8 +426,9 @@ public final class IndexRebuild {
         }
     }
 
-    private void sortWorker(final int worker, final StoreRdfConfiguration conf, final Map<IndexType, SecondaryIndex> building,
-            final TextIndex counted, final List<byte[]> splits, final List<Integer> mine, final AtomicLong cursor, final Progress progress, final long memory,
+    private void sortWorker(final int worker, final int indexersPerRange, final StoreRdfConfiguration conf,
+            final Map<IndexType, SecondaryIndex> building, final TextIndex counted, final SourcePlan source,
+            final List<Integer> mine, final AtomicLong cursor, final Progress progress, final long memory,
             final long time, final AtomicReference<Throwable> failure) throws Exception {
         final RyaTripleContext context = RyaTripleContext.getInstance(conf);
         final SpillBuffer buffer = new SpillBuffer(time);
@@ -341,41 +442,151 @@ public final class IndexRebuild {
                 continue;
             }
             final int range = mine.get((int) k);
-            final byte[] from = range == 0 ? null : splits.get(range - 1);
-            final byte[] to = range == splits.size() ? null : splits.get(range);
-            final KeyRange rows = from == null && to == null ? KeyRange.all() : KeyRange.rows(from, true, to, false);
+            final KeyRange rows = source.ranges().get(range);
             final Sample sample = new Sample(range);
             final Map<String, List<String>> written = new LinkedHashMap<>();
-            long statements = 0;
-            try (CellScanner cells = store.scan(tables.getSpo(), rows, ScanSpec.of(Auths.ALL_HELD))) {
-                while (cells.hasNext() && failure.get() == null) {
-                    final Cell c = cells.next();
-                    final RyaStatement st = context.deserializeTriple(TABLE_LAYOUT.SPO,
-                            new TripleRow(c.row(), c.family(), c.qualifier(), c.timestamp(), c.visibility(), c.value()));
-                    for (final Map.Entry<IndexType, SecondaryIndex> e : building.entrySet()) {
-                        final String table = e.getKey().table(tables);
-                        for (final RowMutation m : e.getValue().puts(st)) {
-                            buffer.accept(table, m);
-                            sample.add(table, m);
+            final long statements;
+            if (indexersPerRange > 1) {
+                statements = sortRangeParallel(worker, indexersPerRange, conf, building, counted, source, rows,
+                        range, sample, written, memory, time, failure);
+            } else {
+                long count = 0;
+                try (CellScanner cells = store.scan(source.table(), rows, ScanSpec.of(Auths.ALL_HELD))) {
+                    while (cells.hasNext() && failure.get() == null) {
+                        final Cell c = cells.next();
+                        indexCell(c, context, source, building, counted, buffer, sample);
+                        count++;
+                        if (buffer.bytes() >= memory) {
+                            spillTo(buffer, worker, spill++, written);
                         }
-                    }
-                    if (counted != null) {
-                        // Summed in the buffer, then by the merge: one cell per word, predicate and label.
-                        for (final RowMutation m : TextCounts.deltas(counted, st, 1)) {
-                            buffer.accept(tables.getTextCount(), m);
-                        }
-                    }
-                    statements++;
-                    if (buffer.bytes() >= memory) {
-                        spillTo(buffer, worker, spill++, written);
                     }
                 }
+                if (failure.get() == null) {
+                    spillTo(buffer, worker, spill++, written);
+                }
+                statements = count;
             }
             if (failure.get() != null) {
                 break;
             }
-            spillTo(buffer, worker, spill++, written);
             commit(worker, (int) k, sample, written, progress, statements);
+        }
+    }
+
+    private void indexCell(final Cell c, final RyaTripleContext context, final SourcePlan source,
+            final Map<IndexType, SecondaryIndex> building, final TextIndex counted,
+            final SpillBuffer buffer, final Sample sample) throws Exception {
+        final RyaStatement st = context.deserializeTriple(source.layout(),
+                new TripleRow(c.row(), c.family(), c.qualifier(), c.timestamp(), c.visibility(), c.value()));
+        for (final Map.Entry<IndexType, SecondaryIndex> e : building.entrySet()) {
+            final String table = e.getKey().table(tables);
+            for (final RowMutation m : e.getValue().puts(st)) {
+                buffer.accept(table, m);
+                sample.add(table, m);
+            }
+        }
+        if (counted != null) {
+            // Summed in the buffer, then by the merge: one cell per word, predicate and label.
+            for (final RowMutation m : TextCounts.deltas(counted, st, 1)) {
+                buffer.accept(tables.getTextCount(), m);
+            }
+        }
+    }
+
+    /**
+     * Decouples scanning a single large range (e.g. a single-tablet {@code po} predicate) from
+     * CPU-heavy indexing ({@code GeoCells.store} / {@code TextAnalyzer}) across {@code indexers}
+     * worker threads, preserving exact {@link Progress} and {@link Sample} semantics.
+     */
+    private long sortRangeParallel(final int worker, final int indexers, final StoreRdfConfiguration conf,
+            final Map<IndexType, SecondaryIndex> building, final TextIndex counted, final SourcePlan source,
+            final KeyRange rows, final int range, final Sample sample, final Map<String, List<String>> written,
+            final long memory, final long time, final AtomicReference<Throwable> failure) throws Exception {
+        final java.util.concurrent.ArrayBlockingQueue<List<Cell>> queue =
+                new java.util.concurrent.ArrayBlockingQueue<>(indexers * 4);
+        final List<Thread> threads = new ArrayList<>(indexers);
+        final List<Map<String, List<String>>> partWritten = new ArrayList<>(indexers);
+        final List<Sample> partSamples = new ArrayList<>(indexers);
+        for (int idx = 0; idx < indexers; idx++) {
+            final int id = idx;
+            final Map<String, List<String>> localWritten = new LinkedHashMap<>();
+            final Sample localSample = new Sample(range * 31 + id + 1);
+            partWritten.add(localWritten);
+            partSamples.add(localSample);
+            final Thread th = new Thread(() -> {
+                try {
+                    final RyaTripleContext ctx = RyaTripleContext.getInstance(conf);
+                    final SpillBuffer buf = new SpillBuffer(time);
+                    int localSpill = 0;
+                    final int workerTag = worker * 1000 + id;
+                    while (failure.get() == null) {
+                        final List<Cell> batch = queue.take();
+                        if (batch.isEmpty()) {
+                            break;
+                        }
+                        for (final Cell c : batch) {
+                            if (failure.get() != null) {
+                                break;
+                            }
+                            indexCell(c, ctx, source, building, counted, buf, localSample);
+                            if (buf.bytes() >= memory) {
+                                spillTo(buf, workerTag, localSpill++, localWritten);
+                            }
+                        }
+                    }
+                    if (failure.get() == null) {
+                        spillTo(buf, workerTag, localSpill++, localWritten);
+                    }
+                } catch (final Throwable t) {
+                    failure.compareAndSet(null, t);
+                }
+            }, "tripatha-rebuild-" + worker + "-idx-" + id);
+            threads.add(th);
+            th.start();
+        }
+        long statements = 0;
+        try (CellScanner cells = store.scan(source.table(), rows, ScanSpec.of(Auths.ALL_HELD))) {
+            List<Cell> batch = new ArrayList<>(256);
+            while (cells.hasNext() && failure.get() == null) {
+                batch.add(cells.next());
+                statements++;
+                if (batch.size() >= 256) {
+                    putBatch(queue, batch, failure);
+                    batch = new ArrayList<>(256);
+                }
+            }
+            if (!batch.isEmpty() && failure.get() == null) {
+                putBatch(queue, batch, failure);
+            }
+        } catch (final Throwable t) {
+            failure.compareAndSet(null, t);
+        } finally {
+            for (int i = 0; i < indexers; i++) {
+                while (!queue.offer(List.of(), 50, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                    if (failure.get() != null) {
+                        queue.clear();
+                    }
+                }
+            }
+            for (final Thread th : threads) {
+                th.join();
+            }
+        }
+        if (failure.get() == null) {
+            for (final Map<String, List<String>> pw : partWritten) {
+                pw.forEach((t, files) -> written.computeIfAbsent(t, k -> new ArrayList<>()).addAll(files));
+            }
+            for (final Sample ps : partSamples) {
+                sample.merge(ps);
+            }
+        }
+        return statements;
+    }
+
+    private static void putBatch(final java.util.concurrent.ArrayBlockingQueue<List<Cell>> queue,
+            final List<Cell> batch, final AtomicReference<Throwable> failure) throws InterruptedException {
+        while (failure.get() == null && !queue.offer(batch, 50, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+            // Re-check failure so a dead consumer never traps the scanner thread.
         }
     }
 
@@ -482,6 +693,30 @@ public final class IndexRebuild {
                     final long j = (long) (random.nextDouble() * size[0]);
                     if (j < SAMPLE) {
                         kept.set((int) j, m.row());
+                    }
+                }
+            }
+        }
+
+        void merge(final Sample other) {
+            for (final Map.Entry<String, long[]> e : other.sizes.entrySet()) {
+                final String table = e.getKey();
+                final long[] os = e.getValue();
+                final long[] size = sizes.computeIfAbsent(table, t -> new long[2]);
+                final long before = size[0];
+                size[0] += os[0];
+                size[1] += os[1];
+                final List<byte[]> kept = rows.computeIfAbsent(table, t -> new ArrayList<>());
+                final List<byte[]> otherRows = other.rows.getOrDefault(table, List.of());
+                for (int i = 0; i < otherRows.size(); i++) {
+                    if (kept.size() < SAMPLE) {
+                        kept.add(otherRows.get(i));
+                    } else {
+                        final long seen = before + i + 1;
+                        final long j = (long) (random.nextDouble() * seen);
+                        if (j < SAMPLE) {
+                            kept.set((int) j, otherRows.get(i));
+                        }
                     }
                 }
             }

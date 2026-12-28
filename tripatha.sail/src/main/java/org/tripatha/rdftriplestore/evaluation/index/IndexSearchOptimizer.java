@@ -29,6 +29,7 @@ import org.eclipse.rdf4j.model.vocabulary.GEOF;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.algebra.And;
+import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.eclipse.rdf4j.query.algebra.Difference;
@@ -36,8 +37,11 @@ import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
+import org.eclipse.rdf4j.query.algebra.Group;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
+import org.eclipse.rdf4j.query.algebra.Projection;
+import org.eclipse.rdf4j.query.algebra.ProjectionElem;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Union;
@@ -121,14 +125,14 @@ public class IndexSearchOptimizer implements QueryOptimizer {
             public void meet(final Filter filter) {
                 // A chain of filters (from FILTER(a && b) once split) is handled once, from its top.
                 if (!(filter.getParentNode() instanceof Filter)) {
-                    rewrite(filter);
+                    rewrite(filter, tupleExpr, bindings);
                 }
                 super.meet(filter);
             }
         });
     }
 
-    private void rewrite(final Filter top) {
+    private void rewrite(final Filter top, final TupleExpr root, final BindingSet bindings) {
         final Map<String, Lookups> byVariable = new LinkedHashMap<>();
         TupleExpr below = top;
         while (below instanceof Filter f) {
@@ -146,11 +150,78 @@ public class IndexSearchOptimizer implements QueryOptimizer {
             findTargets(below, e.getKey(), targets);
             for (final StatementPattern sp : targets) {
                 if (sp.getObjectVar().getName().equals(e.getKey()) && accepts(sp, query.get())) {
-                    final long estimate = estimateCardinality(sp, query.get());
-                    sp.replaceWith(new IndexedStatementPattern(sp, query.get(), estimate));
+                    IndexQuery q = query.get();
+                    if (q instanceof IndexQuery.Text text && targets.size() == 1
+                            && e.getValue().allTextExact()
+                            && !bindings.hasBinding(e.getKey())
+                            && isUnusedOutsideTextMatches(root, e.getKey(), e.getValue().texts.size())) {
+                        q = new IndexQuery.Text(text.candidates(), TextCandidates.syntheticMatch(text.candidates()));
+                    }
+                    final long estimate = estimateCardinality(sp, q);
+                    sp.replaceWith(new IndexedStatementPattern(sp, q, estimate));
                 }
             }
         }
+    }
+
+    /**
+     * Whether {@code varName} is bounded by a {@link Projection} in {@code root} and referenced
+     * nowhere except the target statement pattern's object and its {@code expectedFilterUses}
+     * {@code text:matches} filter arguments (ARCH.md 20.3.11, O66c).
+     */
+    private static boolean isUnusedOutsideTextMatches(final TupleExpr root, final String varName,
+            final int expectedFilterUses) {
+        final int[] varUses = new int[1];
+        final boolean[] sawProjection = new boolean[1];
+        final boolean[] usedElsewhere = new boolean[1];
+        root.visit(new AbstractSimpleQueryModelVisitor<RuntimeException>() {
+            @Override
+            public void meet(final Projection node) {
+                sawProjection[0] = true;
+                super.meet(node);
+            }
+
+            @Override
+            public void meet(final ProjectionElem node) {
+                if (varName.equals(node.getName()) || varName.equals(node.getProjectionAlias().orElse(null))) {
+                    usedElsewhere[0] = true;
+                }
+                super.meet(node);
+            }
+
+            @Override
+            public void meet(final Group node) {
+                if (node.getGroupBindingNames().contains(varName)) {
+                    usedElsewhere[0] = true;
+                }
+                super.meet(node);
+            }
+
+            @Override
+            public void meet(final ExtensionElem node) {
+                if (varName.equals(node.getName())) {
+                    usedElsewhere[0] = true;
+                }
+                super.meet(node);
+            }
+
+            @Override
+            public void meet(final BindingSetAssignment node) {
+                if (node.getBindingNames().contains(varName)) {
+                    usedElsewhere[0] = true;
+                }
+                super.meet(node);
+            }
+
+            @Override
+            public void meet(final Var node) {
+                if (!node.hasValue() && varName.equals(node.getName())) {
+                    varUses[0]++;
+                }
+                super.meet(node);
+            }
+        });
+        return sawProjection[0] && !usedElsewhere[0] && varUses[0] == 1 + expectedFilterUses;
     }
 
     private long estimateCardinality(final StatementPattern sp, final IndexQuery query) {
@@ -194,6 +265,10 @@ public class IndexSearchOptimizer implements QueryOptimizer {
     private static final class Lookups {
         private final List<TextQuery> texts = new ArrayList<>();
         private GeoRegion geo;
+
+        boolean allTextExact() {
+            return geo == null && TextCandidates.isExact(texts);
+        }
 
         /** Text and geo on one variable can't both hold (a literal is one or the other): text wins. */
         Optional<IndexQuery> query(final IndexCatalog catalog) {

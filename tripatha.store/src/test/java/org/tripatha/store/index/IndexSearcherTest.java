@@ -16,12 +16,16 @@
 package org.tripatha.store.index;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
 
 import org.junit.jupiter.api.Test;
+import org.tripatha.store.spi.KeyRange;
 
 class IndexSearcherTest {
 
@@ -67,5 +71,33 @@ class IndexSearcherTest {
                 List.of(d1).iterator(), List.of(d2).iterator()))));
         assertEquals(List.of(d1), drain(IndexSearcher.mergeSorted(List.of(
                 List.of(d1).iterator(), List.of(d1).iterator()))));
+    }
+
+    @Test
+    void termSubjectRangePartitionsSubjectsWithoutGapsOrOverlap() {
+        final String term = "alpha";
+        final String pred = "urn:p";
+        final byte[] b1 = "urn:s2".getBytes(StandardCharsets.UTF_8);
+        final byte[] b2 = "urn:s20".getBytes(StandardCharsets.UTF_8);
+        final List<KeyRange> slices = List.of(
+                IndexKeys.termSubjectRange(term, pred, null, b1),
+                IndexKeys.termSubjectRange(term, pred, b1, b2),
+                IndexKeys.termSubjectRange(term, pred, b2, null));
+        final List<String> subjects = List.of("urn:s1", "urn:s2", "urn:s20", "urn:s21", "urn:s3");
+        for (final String s : subjects) {
+            final byte[] row = IndexKeys.row(term, doc(pred, s, "0123456789abcdef", "")).getBytes(StandardCharsets.UTF_8);
+            int hits = 0;
+            for (final KeyRange r : slices) {
+                final boolean geStart = r.start() == null || Arrays.compareUnsigned(row, r.start()) >= 0;
+                final boolean ltEnd = r.end() == null || Arrays.compareUnsigned(row, r.end()) < 0;
+                if (geStart && ltEnd) {
+                    hits++;
+                }
+            }
+            assertEquals(1, hits, "subject " + s + " must fall in exactly one slice");
+        }
+        // Adjacent slices meet exactly at the same boundary row (end exclusive == next start inclusive).
+        assertTrue(Arrays.equals(slices.get(0).end(), slices.get(1).start()));
+        assertTrue(Arrays.equals(slices.get(1).end(), slices.get(2).start()));
     }
 }
