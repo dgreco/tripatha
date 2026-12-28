@@ -155,6 +155,50 @@ class SplitPlannerTest {
         }
     }
 
+    @Test
+    void hotPredicatesInPoGetInternalSplits() {
+        final List<byte[]> poRows = new ArrayList<>();
+        // 2% hotA (rows 0..199) and 2% hotB (rows 200..399) both fall before the first 1/17 quantile (~589),
+        // so neither gets a global split; 95.8% huge gets all global splits; 0.2% tiny stays below 1%.
+        for (int i = 0; i < 200; i++) {
+            poRows.add(b(String.format("urn:hotA\u0000obj%05d\u0000s%05d", i, i)));
+            poRows.add(b(String.format("urn:hotB\u0000obj%05d\u0000s%05d", i, i)));
+        }
+        for (int i = 0; i < 9580; i++) {
+            poRows.add(b(String.format("urn:huge\u0000obj%05d\u0000s%05d", i, i)));
+        }
+        for (int i = 0; i < 20; i++) {
+            poRows.add(b(String.format("urn:tiny\u0000obj%05d\u0000s%05d", i, i)));
+        }
+        final int baseSplits = 16;
+        final SortedSet<Text> points = SplitPlanner.quantiles(poRows, baseSplits);
+        final int before = points.size();
+        assertEquals(0, countInternalSplits(points, "urn:hotA"));
+        assertEquals(0, countInternalSplits(points, "urn:hotB"));
+        final int hugeBefore = countInternalSplits(points, "urn:huge");
+        assertTrue(hugeBefore > 0);
+        SplitPlanner.subSplitHotPredicates(poRows, points, baseSplits);
+        assertTrue(points.size() > before, "expected internal splits for hot predicates");
+        assertTrue(points.size() <= before + Math.max(4, baseSplits / 2), "extra splits must respect budget");
+        assertEquals(2, countInternalSplits(points, "urn:hotA"), "hotA should get min(3, 16/8)=2 internal splits");
+        assertEquals(2, countInternalSplits(points, "urn:hotB"), "hotB should get min(3, 16/8)=2 internal splits");
+        assertEquals(hugeBefore, countInternalSplits(points, "urn:huge"), "already-split predicate is untouched");
+        assertEquals(0, countInternalSplits(points, "urn:tiny"), "tiny (<1%) must not be sub-split");
+    }
+
+    private static int countInternalSplits(final SortedSet<Text> points, final String predicate) {
+        final byte[] start = b(predicate + "\u0000");
+        final byte[] stop = b(predicate + "\u0001");
+        int count = 0;
+        for (final Text p : points) {
+            final byte[] pb = Arrays.copyOf(p.getBytes(), p.getLength());
+            if (Arrays.compareUnsigned(pb, start) > 0 && Arrays.compareUnsigned(pb, stop) < 0) {
+                count++;
+            }
+        }
+        return count;
+    }
+
     /** The tablet a row lands in: tablet i holds rows in (split[i-1], split[i]]. */
     private static int tablet(final List<Text> splits, final Text row) {
         int t = 0;

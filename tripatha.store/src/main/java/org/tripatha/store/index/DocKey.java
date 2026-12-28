@@ -27,5 +27,9 @@ package org.tripatha.store.index;
  * @param graph graph IRI, or empty for the default graph
  * @param qualifier spo qualifier, or empty
  */
-public record DocKey(String predicate, String subject, String objectHash, String graph, String qualifier) {
+public record DocKey(String predicate, String subject, String objectHash, String graph, String qualifier, String visibility) {
+    public DocKey(final String predicate, final String subject, final String objectHash,
+            final String graph, final String qualifier) {
+        this(predicate, subject, objectHash, graph, qualifier, "");
+    }
 }

@@ -16,9 +16,13 @@
 package org.tripatha.rdftriplestore.evaluation.index;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import org.eclipse.rdf4j.model.Value;
@@ -29,6 +33,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import org.tripatha.store.StoreRdfConfiguration;
+import org.tripatha.store.trace.StoreTrace;
+import org.tripatha.store.trace.TraceEvent;
 import org.tripatha.api.domain.RyaIRI;
 import org.tripatha.api.domain.RyaStatement;
 import org.tripatha.api.domain.RyaType;
@@ -38,6 +44,7 @@ import org.tripatha.rdftriplestore.RdfCloudTripleStore;
 /** Index searches never return a statement the reader may not see. */
 class IndexVisibilityIT extends IndexITBase {
     private static final String TEXT = "SELECT ?d WHERE { ?d rdfs:label ?l FILTER(text:matches(?l, \"fox\")) }";
+    private static final String TEXT_AND = "SELECT ?d WHERE { ?d rdfs:label ?l FILTER(text:matches(?l, \"shared fox\")) }";
     private static final String GEO_QUERY = "SELECT ?d WHERE { ?d geo:asWKT ?w FILTER(geof:sfWithin(?w, "
             + "\"POLYGON((0 0, 10 0, 10 10, 0 10, 0 0))\"^^geo:wktLiteral)) }";
 
@@ -79,6 +86,20 @@ class IndexVisibilityIT extends IndexITBase {
         assertEquals(Map.of("urn:public", 1, "urn:shared", 1, "urn:secret", 1), docs(assertAgrees(repo, TEXT, true, "A")));
         assertEquals(Map.of("urn:public", 1, "urn:shared", 2, "urn:secret", 1),
                 docs(assertAgrees(repo, TEXT, true, "A,B")), "one row per visible cell");
+        assertEquals(Map.of("urn:shared", 2), docs(assertAgrees(repo, TEXT_AND, true, "A,B")));
+        assertEquals(Map.of("urn:shared", 1), docs(assertAgrees(repo, TEXT_AND, true, "A")));
+        // O66c: labelled covering text also skips spo resolution while preserving per-visibility bag counts.
+        for (final String q : List.of(TEXT, TEXT_AND)) {
+            final List<String> reasons = Collections.synchronizedList(new ArrayList<>());
+            try (StoreTrace.Scope scope = StoreTrace.start(event -> {
+                if (event instanceof TraceEvent.ScanStart scan && scan.reason() != null) {
+                    reasons.add(scan.reason());
+                }
+            })) {
+                run(repo, q, true, "A,B");
+            }
+            assertFalse(reasons.stream().anyMatch(r -> r.contains("from spo")), q + ": " + reasons);
+        }
         assertEquals(Map.of("urn:p-public", 1), docs(assertAgrees(repo, GEO_QUERY, true, "B")));
         assertEquals(Map.of("urn:p-public", 1, "urn:p-secret", 1), docs(assertAgrees(repo, GEO_QUERY, true, "A")));
     }
