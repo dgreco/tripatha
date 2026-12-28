@@ -1243,10 +1243,12 @@ public final class JoinBench {
         /** The loader's connection options that name an existing store, instead of a test cluster. */
         static final List<String> STORE_OPTIONS = List.of("--accumulo-properties", "--hbase-properties", "--hbase-site", "--hbase-conf",
                 "--hbase-user", "--rocksdb-path", "--backend");
+        /** Dataset/visibility options forwarded to {@link LoaderOptions} without marking the store external. */
+        static final List<String> DATASET_OPTIONS = List.of("--labels", "--labelled-fraction", "--auths");
 
         /** Whether the store is an existing one, reached with the loader's connection options. */
         boolean external() {
-            return !store.isEmpty();
+            return store.stream().anyMatch(STORE_OPTIONS::contains);
         }
 
         static final String USAGE = """
@@ -1394,7 +1396,7 @@ public final class JoinBench {
                     case "--anchors" -> anchors = Math.max(1, Integer.parseInt(v));
                     case "--anchor-range" -> anchorRange = Math.max(1, Long.parseLong(v.replace("_", "")));
                     default -> {
-                        if (!STORE_OPTIONS.contains(a)) {
+                        if (!STORE_OPTIONS.contains(a) && !DATASET_OPTIONS.contains(a)) {
                             throw new IllegalArgumentException("unknown option " + a);
                         }
                         store.add(a);
