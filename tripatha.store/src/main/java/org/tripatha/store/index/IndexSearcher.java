@@ -186,6 +186,11 @@ public final class IndexSearcher {
                 this.candidates = Collections.emptyIterator();
                 this.covering = geoCovering(g.region());
                 this.exhausted = true;
+            } else if (query instanceof IndexQuery.Text t && t.syntheticMatch() != null
+                    && conf.getTtl() == null && Auths.NONE.equals(auths)) {
+                this.candidates = Collections.emptyIterator();
+                this.covering = textCovering(t.candidates(), t.syntheticMatch());
+                this.exhausted = true;
             } else {
                 this.covering = null;
                 this.candidates = switch (query) {
@@ -573,6 +578,39 @@ public final class IndexSearcher {
         }
 
         // ---- text ----
+
+        /**
+         * Covering text scan for exact queries whose object variable is unused outside
+         * {@code text:matches} (ARCH.md 20.3.11, O66c): emits synthetic statements directly from
+         * the index's {@link DocKey} stream with zero {@code spo} point lookups.
+         */
+        private Iterator<RyaStatement> textCovering(final TextCandidates root, final String syntheticMatch) {
+            final Iterator<DocKey> docs = stream(root);
+            final RyaType syntheticObj = new RyaType(syntheticMatch);
+            return new Iterator<>() {
+                @Override
+                public boolean hasNext() {
+                    return !closed && docs.hasNext();
+                }
+
+                @Override
+                public RyaStatement next() {
+                    if (!hasNext()) {
+                        throw new NoSuchElementException();
+                    }
+                    final DocKey doc = docs.next();
+                    final RyaStatement st = new RyaStatement(
+                            new RyaIRI(doc.subject()),
+                            new RyaIRI(doc.predicate()),
+                            syntheticObj,
+                            doc.graph().isEmpty() ? null : new RyaIRI(doc.graph()));
+                    if (!doc.qualifier().isEmpty()) {
+                        st.setQualifer(doc.qualifier());
+                    }
+                    return st;
+                }
+            };
+        }
 
         private Iterator<DocKey> stream(final TextCandidates node) {
             return switch (node) {

@@ -134,6 +134,23 @@ public class TextPlanningIT extends IndexITBase {
             assertTrue(allReasons.stream().anyMatch(r -> r.contains("sorted merge of 2 words in 3 slices")),
                     allReasons.toString());
         }
+        // O66c: ?l is unused outside exact text:matches, so unlabelled searches skip spo resolution completely.
+        assertFalse(allReasons.stream().anyMatch(r -> r.contains("from spo")), allReasons.toString());
+
+        // When ?l IS projected, spo resolution still runs and returns the real labels.
+        final String withLabel = "SELECT ?d ?l WHERE { ?d rdfs:label ?l FILTER(text:matches(?l, \"common rare\")) }";
+        final List<String> labelReasons = Collections.synchronizedList(new ArrayList<>());
+        final Map<Map<String, Value>, Integer> labelRows;
+        try (StoreTrace.Scope scope = StoreTrace.start(event -> {
+            if (event instanceof TraceEvent.ScanStart scan && scan.reason() != null) {
+                labelReasons.add(scan.reason());
+            }
+        })) {
+            labelRows = run(repo, withLabel, true, null);
+        }
+        assertEquals(RARE, labelRows.size());
+        assertEquals(labelRows, assertAgrees(repo, withLabel, true, null));
+        assertTrue(labelReasons.stream().anyMatch(r -> r.contains("from spo")), labelReasons.toString());
     }
 
     @Test
