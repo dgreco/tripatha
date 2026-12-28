@@ -55,6 +55,10 @@ import org.tripatha.loader.gen.SplitMix64;
 public final class SplitPlanner {
     private static final Logger log = LoggerFactory.getLogger(SplitPlanner.class);
     private static final long SPLIT_SALT = 0x5EED_5917L;
+    /** Minimum share of {@code po} rows for a predicate to qualify for hot-predicate sub-splitting. */
+    static final double HOT_PREDICATE_SHARE = 0.01;
+    /** Maximum internal splits added to a single hot predicate in {@code po} (up to 4 tablets). */
+    static final int HOT_PREDICATE_MAX_SPLITS = 3;
 
     private SplitPlanner() {
     }
@@ -85,14 +89,78 @@ public final class SplitPlanner {
         final long n = generator.config().entities();
         final int entities = (int) Math.min(n, Math.max(5_000, Math.min(50_000, 300L * (most + 1))));
         final Sample sample = sample(generator, conf, counters, entities);
+        final TableLayoutStrategy tables = conf.getTableLayoutStrategy();
+        final String poTable = tables.getPo();
+        final boolean hashed = Boolean.TRUE.equals(conf.isPrefixRowsWithHash());
         final Map<String, SortedSet<Text>> plan = new LinkedHashMap<>();
         for (final Map.Entry<String, List<byte[]>> e : sample.rows().entrySet()) {
-            final SortedSet<Text> points = quantiles(e.getValue(), splits.getOrDefault(e.getKey(), 0));
+            final int wanted = splits.getOrDefault(e.getKey(), 0);
+            final SortedSet<Text> points = quantiles(e.getValue(), wanted);
+            if (!hashed && e.getKey().equals(poTable) && wanted >= 4) {
+                subSplitHotPredicates(e.getValue(), points, wanted);
+            }
             if (!points.isEmpty()) {
                 plan.put(e.getKey(), points);
             }
         }
         return plan;
+    }
+
+    /**
+     * Adds internal splits inside unhashed {@code po} predicates that hold at least
+     * {@value #HOT_PREDICATE_SHARE} of the table's rows yet received no global quantile split
+     * (for example {@code geo:asWKT} at ~1.85% of 2B triples), so {@code PredicateSliceStep}
+     * (O7b), {@code O63b}, and {@code IndexRebuild} {@code po}-scans can parallelize across tablets.
+     */
+    static void subSplitHotPredicates(final List<byte[]> poRows, final SortedSet<Text> points, final int baseSplits) {
+        if (poRows.size() < 4 || baseSplits < 4) {
+            return;
+        }
+        final int minRows = Math.max(4, (int) Math.ceil(poRows.size() * HOT_PREDICATE_SHARE));
+        final Map<String, List<byte[]>> byPred = new LinkedHashMap<>();
+        for (final byte[] row : poRows) {
+            int sep = 0;
+            while (sep < row.length && row[sep] != 0) {
+                sep++;
+            }
+            if (sep > 0 && sep < row.length) {
+                final String pred = new String(row, 0, sep, java.nio.charset.StandardCharsets.UTF_8);
+                byPred.computeIfAbsent(pred, k -> new ArrayList<>()).add(row);
+            }
+        }
+        final List<Map.Entry<String, List<byte[]>>> hot = new ArrayList<>();
+        for (final Map.Entry<String, List<byte[]>> e : byPred.entrySet()) {
+            if (e.getValue().size() >= minRows) {
+                hot.add(e);
+            }
+        }
+        // Largest hot predicates first; cap total extra splits at max(4, baseSplits / 2) to preserve balance.
+        hot.sort((a, b) -> Integer.compare(b.getValue().size(), a.getValue().size()));
+        final int perPred = Math.min(HOT_PREDICATE_MAX_SPLITS, Math.max(1, baseSplits / 8));
+        int budget = Math.max(4, baseSplits / 2);
+        for (final Map.Entry<String, List<byte[]>> e : hot) {
+            if (budget <= 0) {
+                break;
+            }
+            final byte[] predBytes = e.getKey().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            final byte[] start = Arrays.copyOf(predBytes, predBytes.length + 1); // pred 0x00
+            final byte[] stop = Arrays.copyOf(predBytes, predBytes.length + 1);
+            stop[predBytes.length] = 1; // pred 0x01
+            boolean hasInternal = false;
+            for (final Text p : points) {
+                final byte[] pb = Arrays.copyOf(p.getBytes(), p.getLength());
+                if (Arrays.compareUnsigned(pb, start) > 0 && Arrays.compareUnsigned(pb, stop) < 0) {
+                    hasInternal = true;
+                    break;
+                }
+            }
+            if (!hasInternal) {
+                final int add = Math.min(perPred, budget);
+                final SortedSet<Text> sub = quantiles(e.getValue(), add);
+                points.addAll(sub);
+                budget -= sub.size();
+            }
+        }
     }
 
     /**

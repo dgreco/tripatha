@@ -154,6 +154,7 @@ public final class IndexSearcher {
         private final int mergeSlices;
         private final Set<AutoCloseable> openScanners = ConcurrentHashMap.newKeySet();
         private final Map<TextCandidates, Leaf> leaves = new HashMap<>();
+        private final boolean preserveVisibility;
         private final Iterator<DocKey> candidates;
         private final Iterator<RyaStatement> covering;
         private volatile boolean closed;
@@ -179,19 +180,23 @@ public final class IndexSearcher {
             this.mergeSlices = conf.get(RdfCloudTripleStoreConfiguration.CONF_JOIN_MERGE_SLICES) != null
                     ? conf.getJoinMergeSlices() : Math.max(conf.getJoinMergeSlices(), lookupThreads);
             if (graphs != null && graphs.isEmpty()) {
+                this.preserveVisibility = false;
                 this.candidates = Collections.emptyIterator();
                 this.covering = null;
                 this.exhausted = true;
             } else if (query instanceof IndexQuery.Geo g && conf.getTtl() == null) {
+                this.preserveVisibility = false;
                 this.candidates = Collections.emptyIterator();
                 this.covering = geoCovering(g.region());
                 this.exhausted = true;
             } else if (query instanceof IndexQuery.Text t && t.syntheticMatch() != null
-                    && conf.getTtl() == null && Auths.NONE.equals(auths)) {
+                    && conf.getTtl() == null) {
+                this.preserveVisibility = !Auths.NONE.equals(auths);
                 this.candidates = Collections.emptyIterator();
                 this.covering = textCovering(t.candidates(), t.syntheticMatch());
                 this.exhausted = true;
             } else {
+                this.preserveVisibility = false;
                 this.covering = null;
                 this.candidates = switch (query) {
                     case IndexQuery.Text t -> stream(t.candidates());
@@ -607,6 +612,9 @@ public final class IndexSearcher {
                     if (!doc.qualifier().isEmpty()) {
                         st.setQualifer(doc.qualifier());
                     }
+                    if (!doc.visibility().isEmpty()) {
+                        st.setColumnVisibility(doc.visibility().getBytes(StandardCharsets.ISO_8859_1));
+                    }
                     return st;
                 }
             };
@@ -975,7 +983,7 @@ public final class IndexSearcher {
             try (why) {
                 scanner = track(store.batchScan(table, ranges, spec().threads(lookupThreads).build()));
                 while (!closed && scanner.hasNext()) {
-                    present.add(IndexKeys.docKey(scanner.next()));
+                    present.add(IndexKeys.docKey(scanner.next(), null, preserveVisibility));
                 }
             } catch (final RyaDAOException e) {
                 throw e;
@@ -1123,7 +1131,7 @@ public final class IndexSearcher {
                 @Override
                 public boolean hasNext() {
                     while (next == null && !closed && entries.hasNext()) {
-                        final DocKey d = IndexKeys.docKey(entries.next(), known);
+                        final DocKey d = IndexKeys.docKey(entries.next(), known, preserveVisibility);
                         if (!checkPredicate || predicate == null || predicate.equals(d.predicate())) {
                             next = d;
                         }

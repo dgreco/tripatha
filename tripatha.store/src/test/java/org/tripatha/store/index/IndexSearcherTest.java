@@ -100,4 +100,19 @@ class IndexSearcherTest {
         assertTrue(Arrays.equals(slices.get(0).end(), slices.get(1).start()));
         assertTrue(Arrays.equals(slices.get(1).end(), slices.get(2).start()));
     }
+
+    @Test
+    void mergeSortedPreservesDistinctVisibilitiesForSameDocument() {
+        final DocKey pub = new DocKey("urn:p", "urn:s1", "0000000000000001", "", "", "");
+        final DocKey labA = new DocKey("urn:p", "urn:s1", "0000000000000001", "", "", "A");
+        final DocKey labB = new DocKey("urn:p", "urn:s1", "0000000000000001", "", "", "B");
+        assertTrue(IndexKeys.compareDocKey(pub, labA) < 0);
+        assertTrue(IndexKeys.compareDocKey(labA, labB) < 0);
+        assertEquals(List.of(pub, labA, labB), drain(IndexSearcher.mergeSorted(List.of(
+                List.of(pub, labA, labB).iterator(),
+                List.of(pub, labA, labB).iterator()))));
+        assertEquals(List.of(labA), drain(IndexSearcher.mergeSorted(List.of(
+                List.of(pub, labA).iterator(),
+                List.of(labA, labB).iterator()))));
+    }
 }
