@@ -2493,6 +2493,7 @@ Each optimization has a short tag, such as `O26`, by which the code, the commit 
 | 20.3.28 | Raw UTF-8 subject-bytes open-addressing `AdaptivePredicateCache` (`RawSubjectSet`) | O62 | [12.4](#124-evaluation-of-the-plan) |
 | 20.3.29 | Bounded-memory streaming `PO` hash-join fallback for high-probe large predicates (`BatchedJoinStep`, `RyaStoreQueryEngine.scanPredicateForSubjects`) | O63, O63b | [12.4](#124-evaluation-of-the-plan) |
 | 20.3.30 | Adjacent-range SST fast-stepping in `RocksScan` (`O64`) and 0-key / N-key / `SAMPLE` `FastGroupStep` (`O65`) | O64, O65 | [12.4](#124-evaluation-of-the-plan) |
+| 20.3.31 | Parallel value-range × entity-index star hash join (`SubjectMergeOptimizer`, `BushyHashJoinStep`) | O67 | [12.3](#123-the-optimizer-pipeline), [13.7](#137-the-entity-index) |
 | **20.4** | **Stars: merged, then intersected in the servers** | | |
 | 20.4.1 | Merge joins | O22 | [13.6](#136-merge-joins-a-stars-constant-patterns-intersected) |
 | 20.4.2 | Slices, and subjects only | O24 | [13.6](#136-merge-joins-a-stars-constant-patterns-intersected) |
@@ -3034,7 +3035,7 @@ These measurements show similar times across the refactor. The broad range read 
 | `text-and` | 7,028 | 114.9 | **37.0** | **−68 % (3.1×)** | 112.5 → **12.9** (−89 %) |
 | `geo` | 13,432 | 133.1 | **63.2** | **−53 % (2.1×)** | 131.9 → **14.4** (−89 %) |
 
-With `query.join.mergeratio=35` (Accumulo's default `lookupCost`) on 10M RocksDB, `text-and` switches to sorted merge (`14,447 → 7,035` ranges, zero point probes), while at RocksDB's `lookupCost=8` the 20:1 ratio stays on parallel probing (`37.0` vs `91.2 ms`).
+With `query.join.mergeratio=35` (Accumulo's default `lookupCost`) on 10M RocksDB, `text-and` switches to sorted merge (`14,447 → 7,035` ranges, zero point probes), while at RocksDB's `lookupCost=8` the 20:1 ratio stays on parallel probing (`37.0` vs `91.2 ms`). Adding `O66b` (covering `geo/3;s2`) and `O66c` (covering unused-object text) on 10M RocksDB further cut `geo` (`13,432` rows) **`63.2 → 24.0 ms`** (**2.63×**, `2` scans, `92` ranges) and `text-and` (`7,028` rows) **`37.0 → 22.1 ms`** (**1.67×**).
 
 **Measured (10M 8-RS HBase 2.6.6 cluster `hbo43_`, 2 warm-ups + 5 timed runs, [Phase 8.20](../PERFORMANCE-REVIEW.md#phase-820-atomic-table-pre-splitting-on-hbaseaccumulo-accumulo-summingcombiner-creation-fix-and-broad-textgeo-search-optimizations-o43)):**
 - `geo` (13,432 rows): **`3,085.5 ms` (Phase 8.19) → `535.7 ms` (−82.6 %, 5.8× faster)**; query CPU **`232.4 → 15.3 ms` (15.2× less)**; JVM CPU `685.8 → 259.7 ms`. Even against the `single` variant (`1,291.4 ms`, already carrying `PreparedGeoFunction` + 16K sorted batches), parallel chunks + prefetch-ahead cut latency 2.4×.
@@ -3399,6 +3400,16 @@ With `query.join.mergeratio=35` (Accumulo's default `lookupCost`) on 10M RocksDB
 
 - **`RocksScan` adjacent-range fast-stepping (`O64`):** When `RocksScan` advances monotonically between sorted non-overlapping ranges (e.g. `EntityPrefetchStep` chains probing multiple predicates of the same subject in `spo`), it steps up to `NEXT_BEFORE_SEEK = 4` `iterator.next()` calls inside the current 4 KB SST data block before falling back to a full LSM-tree `iterator.seek(lower)`, and uses a single-boolean `hasSimpleFilterCheck` fast path in `accepts()` when no family/column/timestamp/regex/suffix filters are active.
 - **`FastGroupStep` 0-key, N-key, and `SAMPLE` (`O65`):** Extends `FastGroupStep` beyond 1–2 keys to handle `0`-key global aggregates (`SUM`/`AVG`/`MIN`/`MAX`/`COUNT` without `GROUP BY`, zero `HashMap` lookups, exact SPARQL 1.1 empty-input semantics), `3+`-key `GROUP BY` via `ArrayKey`, and `SAMPLE(?v)`. Verified by `TopKAndFastGroupTest.fastGroupZeroKeyMultiKeyAndSampleParity`, `W3cSparqlComplianceIT`, `BatchedJoinIT`, `EntityPrefetchIT`, and `tripatha.rocksdb` (27/27).
+
+#### 20.3.31 Parallel value-range × entity-index star hash join (O67)
+
+**The problem.** When a large `ValueRangePattern` (`50K–2M` rows, e.g. 2B `class-value-int` `?co o:numberOfEmployees ?n FILTER(?n >= 100)` with `528,203` rows) drives a left-deep join followed by 2+ constant-predicate/constant-object star patterns on the same subject (`?co a o:Company ; o:industry <industry/0>`), `SubjectMergeOptimizer` previously skipped the join because its driver was not a constant star. `EntityPrefetchStep` then issued `2 × 528,203 = 1.05M` random `spo` point lookups into `42.9 GB` `b2b_spo`, timing out at `>180 s`.
+
+**How it works (`SubjectMergeOptimizer.maybeRewriteValueRangeStar`):** on distributed stores with server-side entity intersection (`everyStarPattern`, `ratio >= 15`) and no enclosing `LIMIT`, when a default-scope `ValueRangePattern` (or `Filter+(ValueRangePattern)`) with `50,000 <= vrCard <= 2,000,000` is followed by `>= 2` constant star patterns on the same subject whose shortest star satisfies `shortestStar <= ratio * vrCard`, `SubjectMergeOptimizer` rewrites the subtree into `BushyHashJoin(left = SubjectMergeJoin(subject, stars), right = valueRangeArg, subject)`. `BushyHashJoinStep` builds the hash map from the sequential `po` value-range scan concurrently while `SubjectMergeJoin` streams the server-side `b2b_entity` intersection, eliminating all `spo` point lookups. When `shortestStar > ratio * vrCard` (e.g. 2B `class-value`, where `shortestStar = 11.7M > 35 × 185K`), the guard keeps `EntityPrefetchStep` (`30.5 s` vs `35.2 s`).
+
+**Measured (2B 8-tserver Accumulo 2.1.6 cluster `b2b_`, 1 warm-up + 3 timed runs):**
+- `class-value-int` (`42,522` rows): **`>180 s` timeout (`>1.05M` `spo` ranges) → `11.5 s` p50** (`11.6 s` p90, `1.4 s` query CPU, **`7` scans**, **`21` ranges**, `2.49M` cells, zero `spo` lookups — **>16× faster**).
+- **Verified:** `SubjectMergeOptimizerTest.hashJoinsLargeValueRangeWithEntityIndexStar`, `StreamingHashJoinIT` across RocksDB, Accumulo, and HBase.
 
 ### 20.4 Stars: merged, then intersected in the servers
 

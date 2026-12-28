@@ -271,6 +271,76 @@ public class SubjectMergeOptimizerTest {
         assertInstanceOf(SubjectMergeJoin.class, flatUnion.getRightArg());
     }
 
+    @Test
+    public void hashJoinsLargeValueRangeWithEntityIndexStar() {
+        final IRI numPred = VF.createIRI("urn:num");
+        final StatementPattern vrSp = new StatementPattern(new Var("x"), new Var("c-num", numPred), new Var("n"));
+        final ValueRangePattern vr = new ValueRangePattern(vrSp,
+                List.of(new org.tripatha.api.domain.RyaValueRange(
+                        org.eclipse.rdf4j.model.vocabulary.XSD.INTEGER, (byte) 5,
+                        new byte[]{'1'}, new byte[]{'9'}, "100..999")),
+                "n >= 100", new RangeEstimate.Histogram(500_000.0, 1_000_000L));
+        final StatementPattern s1 = star(A);
+        final StatementPattern s2 = star(B);
+
+        // shortestStar (1_500_000) <= ratio (35) * vrCard (500_000): rewrites to BushyHashJoin(SubjectMergeJoin, vr).
+        final RdfCloudTripleStoreEvaluationStatistics<StoreRdfConfiguration> stats = fixedPoStats(Map.of(A, 1_500_000.0, B, 10_000_000.0));
+        final QueryRoot root = new QueryRoot(new Join(new Join(vr.clone(), s1.clone()), s2.clone()));
+        new SubjectMergeOptimizer(stats, conf(35), true, true).optimize(root, null, null);
+        final BushyHashJoin bhj = assertInstanceOf(BushyHashJoin.class, root.getArg());
+        assertEquals("x", bhj.getJoinVar());
+        final SubjectMergeJoin probe = assertInstanceOf(SubjectMergeJoin.class, bhj.getLeftArg());
+        assertEquals(2, probe.getPatterns().size());
+        assertInstanceOf(ValueRangePattern.class, bhj.getRightArg());
+
+        // shortestStar (20_000_000) > ratio (35) * vrCard (500_000): stays on EntityPrefetchStep.
+        final RdfCloudTripleStoreEvaluationStatistics<StoreRdfConfiguration> broadStats = fixedPoStats(Map.of(A, 20_000_000.0, B, 50_000_000.0));
+        final QueryRoot broadRoot = new QueryRoot(new Join(new Join(vr.clone(), s1.clone()), s2.clone()));
+        new SubjectMergeOptimizer(broadStats, conf(35), true, true).optimize(broadRoot, null, null);
+        assertInstanceOf(Join.class, broadRoot.getArg());
+    }
+
+    private static RdfCloudTripleStoreEvaluationStatistics<StoreRdfConfiguration> fixedPoStats(final Map<IRI, Double> poCounts) {
+        final StoreRdfConfiguration conf = new StoreRdfConfiguration();
+        return new RdfCloudTripleStoreEvaluationStatistics<>(conf, new RdfEvalStatsDAO<>() {
+            @Override
+            public void init() {
+            }
+
+            @Override
+            public boolean isInitialized() {
+                return true;
+            }
+
+            @Override
+            public void destroy() {
+            }
+
+            @Override
+            public double getCardinality(final StoreRdfConfiguration c, final CARDINALITY_OF card, final List<Value> val) {
+                if (card == CARDINALITY_OF.PREDICATEOBJECT && val.size() == 2) {
+                    return poCounts.getOrDefault(val.get(1), 1.0);
+                }
+                return 10_000_000.0;
+            }
+
+            @Override
+            public double getCardinality(final StoreRdfConfiguration c, final CARDINALITY_OF card,
+                    final List<Value> val, final Resource context) {
+                return getCardinality(c, card, val);
+            }
+
+            @Override
+            public void setConf(final StoreRdfConfiguration c) {
+            }
+
+            @Override
+            public StoreRdfConfiguration getConf() {
+                return conf;
+            }
+        });
+    }
+
     // ------------------------------------------------------------------ helpers
 
     private static StatementPattern star(final IRI object) {
