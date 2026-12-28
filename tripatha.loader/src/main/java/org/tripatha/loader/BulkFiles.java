@@ -76,7 +76,7 @@ final class BulkFiles {
      */
     void merge(final BulkImport bulk, final Map<String, List<String>> byTable, final List<String> tables,
             final Predicate<String> counterTable, final BulkBuild.LeftOut leftOut, final long importTime) throws Exception {
-        final Path manifest = work.resolve("merge.properties");
+        final Path manifest = mergeManifest();
         final Properties done = load(manifest);
         final Path planFile = work.resolve("merge-plan.properties");
         final Properties plan = load(planFile);
@@ -168,8 +168,8 @@ final class BulkFiles {
 
     /** Imports every merged file not imported yet, table by table. */
     void importFiles(final BulkImport bulk, final List<String> tables) throws Exception {
-        final Properties merged = load(work.resolve("merge.properties"));
-        final Path manifest = work.resolve("import.properties");
+        final Properties merged = load(mergeManifest());
+        final Path manifest = importManifest();
         final Properties imported = load(manifest);
         final long t0 = System.currentTimeMillis();
         int files = 0;
@@ -205,6 +205,14 @@ final class BulkFiles {
         }
         final long millis = Math.max(1, System.currentTimeMillis() - t0);
         out.printf(Locale.ROOT, "Import: %,d files in %s.%n", files, duration(millis));
+    }
+
+    Path mergeManifest() {
+        return work.resolve(parts > 1 ? "merge-p" + part + "of" + parts + ".properties" : "merge.properties");
+    }
+
+    Path importManifest() {
+        return work.resolve(parts > 1 ? "import-p" + part + "of" + parts + ".properties" : "import.properties");
     }
 
     static String duration(final long millis) {
