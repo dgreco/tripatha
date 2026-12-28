@@ -112,33 +112,67 @@ final class HBaseBatchScan implements CellScanner {
             return units;
         }
         final List<byte[]> starts = startKeys(store.regions(table));
-        for (int i = 0; i < starts.size(); i++) {
-            final byte[] rs = starts.get(i);
-            final byte[] re = i + 1 < starts.size() ? starts.get(i + 1) : new byte[0];
-            final List<MultiRowRangeFilter.RowRange> inRegion = new ArrayList<>();
-            boolean everyRow = false;
-            for (final KeyRange r : rows) {
-                everyRow |= r.start() == null && r.end() == null;
+        final int regionCount = starts.size();
+        @SuppressWarnings("unchecked")
+        final List<MultiRowRangeFilter.RowRange>[] perRegion = new List[regionCount];
+        final boolean[] everyRow = new boolean[regionCount];
+        for (final KeyRange r : rows) {
+            final byte[] rStart = HBaseCodec.bound(r.start());
+            final byte[] rEnd = HBaseCodec.bound(r.end());
+            final MultiRowRangeFilter.RowRange rr = new MultiRowRangeFilter.RowRange(
+                    orEmpty(rStart), r.startInclusive(), orEmpty(rEnd), r.end() == null || r.endInclusive());
+            final boolean full = r.start() == null && r.end() == null;
+            int idx = firstRegion(starts, rStart);
+            for (int i = idx; i < regionCount; i++) {
+                final byte[] rs = starts.get(i);
+                if (i > idx && rEnd != null) {
+                    final int c = Arrays.compareUnsigned(rEnd, rs);
+                    if (c < 0 || (c == 0 && !r.endInclusive())) {
+                        break;
+                    }
+                }
+                final byte[] re = i + 1 < regionCount ? starts.get(i + 1) : new byte[0];
                 if (intersects(r, rs, re)) {
-                    inRegion.add(new MultiRowRangeFilter.RowRange(orEmpty(HBaseCodec.bound(r.start())), r.startInclusive(),
-                            orEmpty(HBaseCodec.bound(r.end())), r.end() == null || r.endInclusive()));
+                    everyRow[i] |= full;
+                    List<MultiRowRangeFilter.RowRange> list = perRegion[i];
+                    if (list == null) {
+                        list = new ArrayList<>();
+                        perRegion[i] = list;
+                    }
+                    list.add(rr);
                 }
             }
-            if (inRegion.isEmpty()) {
+        }
+        for (int i = 0; i < regionCount; i++) {
+            final List<MultiRowRangeFilter.RowRange> inRegion = perRegion[i];
+            if (inRegion == null || inRegion.isEmpty()) {
                 continue;
             }
-            final boolean unfiltered = everyRow;
+            final byte[] rs = starts.get(i);
+            final byte[] re = i + 1 < regionCount ? starts.get(i + 1) : new byte[0];
+            final boolean unfiltered = everyRow[i];
             units.add((t, out) -> {
                 final MultiRowRangeFilter ranges1 = new MultiRowRangeFilter(inRegion);
                 final Scan scan = new Scan().addFamily(HBaseCodec.FAMILY);
-                // Explicit bounds: the region, narrowed to the ranges it holds.
-                final byte[] lo = ranges1.getRowRanges().get(0).getStartRow();
-                final byte[] start = rs.length == 0 || (lo.length > 0 && Arrays.compareUnsigned(lo, rs) > 0) ? lo : rs;
-                if (start.length > 0) {
-                    scan.withStartRow(start, true);
+                final List<MultiRowRangeFilter.RowRange> sorted = ranges1.getRowRanges();
+                // Explicit bounds: the region, narrowed to [firstRange.start, lastRange.stop].
+                final MultiRowRangeFilter.RowRange first = sorted.get(0);
+                final byte[] lo = first.getStartRow();
+                if (lo.length > 0 && (rs.length == 0 || Arrays.compareUnsigned(lo, rs) > 0)) {
+                    scan.withStartRow(lo, first.isStartRowInclusive());
+                } else if (rs.length > 0) {
+                    scan.withStartRow(rs, true);
                 }
-                if (re.length > 0) {
+                final MultiRowRangeFilter.RowRange last = sorted.get(sorted.size() - 1);
+                final byte[] hi = last.getStopRow();
+                if (hi.length > 0 && (re.length == 0 || Arrays.compareUnsigned(hi, re) < 0)) {
+                    scan.withStopRow(hi, last.isStopRowInclusive());
+                } else if (re.length > 0) {
                     scan.withStopRow(re, false);
+                }
+                // MultiRowRangeFilter seeks randomly across HFile blocks; PREAD avoids wasted STREAM read-ahead.
+                if (!unfiltered) {
+                    scan.setReadType(Scan.ReadType.PREAD);
                 }
                 store.configure(scan, spec, unfiltered ? null : ranges1);
                 scan.setTimeRange(HBaseStore.minTs(spec), HBaseStore.maxTs(spec));
@@ -151,6 +185,24 @@ final class HBaseBatchScan implements CellScanner {
             });
         }
         return units;
+    }
+
+    /** Index of the region containing {@code key} (0 when {@code key} is null/empty). */
+    private static int firstRegion(final List<byte[]> starts, final byte[] key) {
+        if (key == null || key.length == 0 || starts.size() <= 1) {
+            return 0;
+        }
+        int lo = 0;
+        int hi = starts.size() - 1;
+        while (lo < hi) {
+            final int mid = (lo + hi + 1) >>> 1;
+            if (Arrays.compareUnsigned(starts.get(mid), key) <= 0) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        return lo;
     }
 
     /**
