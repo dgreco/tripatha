@@ -1113,7 +1113,7 @@ public final class HBaseStore implements Store {
                         // The regions still refer to their parents' files: rewrite them, then try again.
                         admin.majorCompact(name);
                         Thread.sleep(500);
-                        while (admin.getCompactionState(name) != org.apache.hadoop.hbase.client.CompactionState.NONE
+                        while (compactionState(admin, name) != org.apache.hadoop.hbase.client.CompactionState.NONE
                                 && System.nanoTime() < deadline) {
                             Thread.sleep(250);
                         }
@@ -1233,7 +1233,7 @@ public final class HBaseStore implements Store {
                             throw new RyaDAOException("Timed out waiting for major compaction of " + table);
                         }
                         Thread.sleep(250);
-                        idle = admin.getCompactionState(name) == org.apache.hadoop.hbase.client.CompactionState.NONE
+                        idle = compactionState(admin, name) == org.apache.hadoop.hbase.client.CompactionState.NONE
                                 ? idle + 1 : 0;
                     }
                 }
@@ -1243,6 +1243,37 @@ public final class HBaseStore implements Store {
             } catch (final IOException e) {
                 throw new RyaDAOException(e);
             }
+        }
+
+        /**
+         * Polls compaction state while tolerating transient {@code RegionMovedException}s when
+         * the HBase balancer moves a region mid-compaction.
+         */
+        private static org.apache.hadoop.hbase.client.CompactionState compactionState(final Admin admin,
+                final TableName name) throws IOException {
+            try {
+                return admin.getCompactionState(name);
+            } catch (final IOException e) {
+                if (isRegionMoved(e)) {
+                    log.debug("{}: transient RegionMovedException while polling compaction state; retrying",
+                            name.getNameAsString());
+                    return org.apache.hadoop.hbase.client.CompactionState.MAJOR;
+                }
+                throw e;
+            }
+        }
+
+        private static boolean isRegionMoved(final Throwable e) {
+            for (Throwable t = e; t != null; t = t.getCause()) {
+                if (t instanceof org.apache.hadoop.hbase.exceptions.RegionMovedException) {
+                    return true;
+                }
+                final String msg = t.getMessage();
+                if (msg != null && (msg.contains("RegionMovedException") || msg.contains("region is not on "))) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         @Override
