@@ -130,7 +130,7 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
         final StoreTripleSource<?> source = (StoreTripleSource<?>) tripleSource;
         final QueryEvaluationStep left = precompile(node.getLeftArg(), context);
         node.setAlgorithm("RyaBatchedJoin");
-        final JoinWindow window = JoinWindow.forJoin(node, source.getConf().getJoinBatchSize());
+        final JoinWindow window = JoinWindow.forJoin(node, joinBatchSize(source));
         StoreTrace.planningNote("join", () -> "RyaBatchedJoin for " + PlannerTrace.pattern(rightPattern)
                 + ", window " + window.first() + " to " + window.maximum()
                 + ", up to " + source.getConf().getJoinLookupThreads() + " lookup threads, "
@@ -240,12 +240,26 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
         final StoreTripleSource<?> source = (StoreTripleSource<?>) tripleSource;
         final QueryEvaluationStep arg = precompile(node.getArg(), context);
         final QueryValueEvaluationStep condition = precompile(cond, context);
-        final JoinWindow window = JoinWindow.forJoin(node, source.getConf().getJoinBatchSize());
+        final JoinWindow window = JoinWindow.forJoin(node, joinBatchSize(source));
         StoreTrace.planningNote("filter", () -> "RyaBatchedExists (" + (negated ? "NOT EXISTS" : "EXISTS")
                 + ") for " + PlannerTrace.pattern(driver) + ", window " + window.first() + " to " + window.maximum()
                 + ", up to " + source.getConf().getJoinLookupThreads() + " lookup threads");
         final boolean singlePattern = exists.getSubQuery() == driver;
         return new BatchedExistsFilterStep(arg, condition, driver, source, window, singlePattern, negated, context);
+    }
+
+    /**
+     * Default join batch ceiling (O68b): 4,000 on distributed backends ({@code lookupCost >= 20},
+     * HBase/Accumulo) so large fan-outs cut region/tablet RPC waves 4× while keeping the first
+     * doubling window at 64 for low-LIMIT latency; 1,000 on local stores (RocksDB). An explicit
+     * {@code query.join.batchsize} always wins.
+     */
+    private static int joinBatchSize(final StoreTripleSource<?> source) {
+        final var conf = source.getConf();
+        if (conf.get(org.tripatha.api.RdfCloudTripleStoreConfiguration.CONF_JOIN_BATCH_SIZE) != null) {
+            return conf.getJoinBatchSize();
+        }
+        return source.lookupCost() >= 20 ? 4000 : conf.getJoinBatchSize();
     }
 
     private StatementPattern batchableExistsDriver(final Exists exists, final TupleExpr outer) {
@@ -330,7 +344,7 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
             return null;
         }
         final StoreTripleSource<?> source = (StoreTripleSource<?>) tripleSource;
-        final JoinWindow window = JoinWindow.forJoin(top, source.getConf().getJoinBatchSize());
+        final JoinWindow window = JoinWindow.forJoin(top, joinBatchSize(source));
         final boolean stage = storeStatistics && source.getConf().isJoinCostBasedPrefetch()
                 && source.getConf().isUseCompositeCardinality() && stageFirst(candidate, window.maximum());
         if (stage && candidate.links().size() == 2 && top instanceof Join join) {
