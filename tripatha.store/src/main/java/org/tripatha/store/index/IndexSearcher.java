@@ -155,6 +155,7 @@ public final class IndexSearcher {
         private final Set<AutoCloseable> openScanners = ConcurrentHashMap.newKeySet();
         private final Map<TextCandidates, Leaf> leaves = new HashMap<>();
         private final boolean preserveVisibility;
+        private final long textLimit;
         private final Iterator<DocKey> candidates;
         private final Iterator<RyaStatement> covering;
         private volatile boolean closed;
@@ -179,6 +180,7 @@ public final class IndexSearcher {
                     ? conf.getJoinMergeRatio() : store.capabilities().lookupCost();
             this.mergeSlices = conf.get(RdfCloudTripleStoreConfiguration.CONF_JOIN_MERGE_SLICES) != null
                     ? conf.getJoinMergeSlices() : Math.max(conf.getJoinMergeSlices(), lookupThreads);
+            this.textLimit = query instanceof IndexQuery.Text t ? t.limit() : -1L;
             if (graphs != null && graphs.isEmpty()) {
                 this.preserveVisibility = false;
                 this.candidates = Collections.emptyIterator();
@@ -675,9 +677,13 @@ public final class IndexSearcher {
             if (merged.isEmpty()) {
                 driver = stream(first);
             } else {
+                // O66d: for small enclosing LIMITs, a single sorted-merge stream stops at the exact
+                // LIMIT match instead of opening 16 parallel slice scanners across all servers.
+                final boolean sliceForLimit = textLimit < 0 || textLimit > conf.getJoinMergeSingle();
                 final List<byte[]> bounds = predicate != null
                         && !Boolean.TRUE.equals(conf.isPrefixRowsWithHash())
                         && mergeSlices > 1
+                        && sliceForLimit
                         && driverEst >= conf.getJoinMergeSingle()
                         ? dao.subjectBoundaries(mergeSlices) : List.of();
                 if (!bounds.isEmpty()) {

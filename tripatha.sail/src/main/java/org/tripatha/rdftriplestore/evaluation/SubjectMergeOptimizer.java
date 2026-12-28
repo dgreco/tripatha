@@ -291,7 +291,36 @@ public final class SubjectMergeOptimizer implements QueryOptimizer {
         }
         merged.sort(Comparator.comparingDouble(lengths::get));
         AbstractQueryModelNode tree = new SubjectMergeJoin(subject, merged);
+        // O67b: when a large entity-index star (50K..2M) drives a sequential ValueRangePattern on
+        // the same subject whose po scan is cheaper than O(star) random spo lookups, stream the
+        // ValueRangePattern on the probe (left) side against the star hash map on the build (right) side.
+        TupleExpr hashedVr = null;
+        if (everyStarPattern && ratio >= VALUE_RANGE_HASH_MIN_RATIO && !hasEnclosingLimit(top)
+                && shortest >= VALUE_RANGE_HASH_MIN && shortest <= VALUE_RANGE_HASH_MAX) {
+            for (final TupleExpr arg : rest) {
+                final ValueRangePattern vr = unwrapValueRange(arg);
+                if (vr != null && vr.getScope() == StatementPattern.Scope.DEFAULT_CONTEXTS
+                        && vr.getContextVar() == null && !vr.getSubjectVar().hasValue()
+                        && vr.getSubjectVar().getName().equals(subject)
+                        && vr.getPredicateVar().hasValue() && !vr.getObjectVar().hasValue()) {
+                    final double vrCard = statistics.getCardinality(vr);
+                    if (Double.isFinite(vrCard) && vrCard > shortest && vrCard <= ratio * shortest) {
+                        hashedVr = arg;
+                        final long vrEst = Math.round(vrCard);
+                        final long starEst = Math.round(shortest);
+                        StoreTrace.planningNote("merge", () -> "Hash-join ValueRangePattern (~" + vrEst
+                                + " rows) probing " + merged.size() + " entity-index star patterns (~"
+                                + starEst + " rows) on ?" + subject + " (O67b)");
+                        tree = new BushyHashJoin(arg, (TupleExpr) tree, subject);
+                        break;
+                    }
+                }
+            }
+        }
         for (final TupleExpr arg : rest) {
+            if (arg == hashedVr) {
+                continue;
+            }
             tree = new Join((TupleExpr) tree, arg);
         }
         // A group with a scope of its own is evaluated once and joined with the rows around it:
