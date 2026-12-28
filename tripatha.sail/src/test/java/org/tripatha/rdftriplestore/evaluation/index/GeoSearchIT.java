@@ -16,7 +16,11 @@
 package org.tripatha.rdftriplestore.evaluation.index;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -26,6 +30,8 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.tripatha.store.trace.StoreTrace;
+import org.tripatha.store.trace.TraceEvent;
 
 /** Geo filters return the same rows with the index as without it, and use it when they can. */
 class GeoSearchIT extends IndexITBase {
@@ -131,5 +137,51 @@ class GeoSearchIT extends IndexITBase {
         }
         // Points farther than a distance: every point but two, so no index.
         assertAgrees(repo, where("geof:distance(?w, " + ROME + ", uom:metre) > 30000"), false);
+    }
+
+    @Test
+    void coveringGeoSkipsSpoAndFallsBackForLargeWkt() {
+        // Inline WKT (<= 1024 B): zero spo lookups when querying geo:asWKT directly.
+        final String directQuery = "SELECT ?g ?w WHERE { ?g geo:asWKT ?w FILTER(geof:sfWithin(?w, " + ROME_BOX + ")) }";
+        final List<String> inlineReasons = Collections.synchronizedList(new ArrayList<>());
+        final Map<Map<String, Value>, Integer> inlineRows;
+        try (StoreTrace.Scope scope = StoreTrace.start(e -> {
+            if (e instanceof TraceEvent.ScanStart s && s.reason() != null) {
+                inlineReasons.add(s.reason());
+            }
+        })) {
+            inlineRows = run(repo, directQuery, true, null);
+        }
+        assertEquals(assertAgrees(repo, directQuery, true), inlineRows);
+        assertTrue(inlineReasons.stream().anyMatch(r -> r.contains("geo index:")), inlineReasons.toString());
+        assertFalse(inlineReasons.stream().anyMatch(r -> r.contains("from spo")), inlineReasons.toString());
+
+        // Large polygon (> 1024 B): stored with empty value in geo and resolved from spo.
+        final StringBuilder poly = new StringBuilder("POLYGON((");
+        final int vertices = 80;
+        for (int i = 0; i <= vertices; i++) {
+            final double angle = 2.0 * Math.PI * (i % vertices) / vertices;
+            final double lon = 12.50 + 0.05 * Math.cos(angle);
+            final double lat = 41.90 + 0.05 * Math.sin(angle);
+            if (i > 0) {
+                poly.append(", ");
+            }
+            poly.append(String.format(java.util.Locale.ROOT, "%.6f %.6f", lon, lat));
+        }
+        poly.append("))");
+        assertTrue(poly.length() > org.tripatha.store.index.GeoIndex.MAX_INLINE_WKT_BYTES);
+        update(repo, "INSERT DATA { <urn:big-g> geo:asWKT \"" + poly + "\"^^geo:wktLiteral . }");
+        final List<String> fallbackReasons = Collections.synchronizedList(new ArrayList<>());
+        final Map<Map<String, Value>, Integer> fallbackRows;
+        try (StoreTrace.Scope scope = StoreTrace.start(e -> {
+            if (e instanceof TraceEvent.ScanStart s && s.reason() != null) {
+                fallbackReasons.add(s.reason());
+            }
+        })) {
+            fallbackRows = run(repo, directQuery, true, null);
+        }
+        assertEquals(assertAgrees(repo, directQuery, true), fallbackRows);
+        assertTrue(fallbackRows.keySet().stream().anyMatch(r -> r.get("g").stringValue().equals("urn:big-g")));
+        assertTrue(fallbackReasons.stream().anyMatch(r -> r.contains("from spo")), fallbackReasons.toString());
     }
 }
