@@ -125,6 +125,20 @@ jobs:
           # tripatha.org's front page: the landing page in website/ (a self-contained page). The custom domain is a
           # setting of the repository's Pages, not a CNAME file, which a workflow's deploy ignores.
           cp -R website/. site/
+          git fetch --tags --quiet
+          LATEST_TAG=$(git tag -l 'v*' --sort=-v:refname | head -n 1)
+          if [ -n "$LATEST_TAG" ]; then
+            python3 - "$LATEST_TAG" <<'PY'
+          import re, sys
+          from pathlib import Path
+          tag = sys.argv[1]
+          p = Path("site/index.html")
+          html = p.read_text(encoding="utf-8")
+          updated = re.sub(r'(<span data-latest-release[^>]*>)[^<]*(</span>)', rf'\g<1>{tag}\g<2>', html)
+          p.write_text(updated, encoding="utf-8")
+          PY
+            echo "Stamped website release version: $LATEST_TAG"
+          fi
 
       - name: Upload the Pages site
         if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
