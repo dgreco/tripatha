@@ -295,7 +295,7 @@ public final class IndexRebuild {
         }
         if (building.keySet().equals(Set.of(IndexType.GEO))) {
             if (DatatypeMarkers.isComplete(store, tables.getNs())) {
-                return DatatypeMarkers.predicatesWithDatatype(store, tables.getEval(),
+                return DatatypeMarkers.predicatesWithDatatype(store, tables.getPo(), tables.getEval(),
                         GEO.WKT_LITERAL.stringValue(), Auths.ALL_HELD);
             }
             return null;

@@ -15,8 +15,10 @@
  */
 package org.tripatha.store.index;
 
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
@@ -43,15 +45,18 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.LookAheadIteration;
+import org.eclipse.rdf4j.model.vocabulary.GEO;
 
 import org.slf4j.LoggerFactory;
 
 import org.tripatha.api.RdfCloudTripleStoreConfiguration;
 import org.tripatha.api.domain.RyaIRI;
 import org.tripatha.api.domain.RyaStatement;
+import org.tripatha.api.domain.RyaType;
 import org.tripatha.api.persist.RyaDAOException;
 import org.tripatha.store.RyaStoreDAO;
 import org.tripatha.store.StoreRdfConfiguration;
+import org.tripatha.store.index.geo.GeoCells;
 import org.tripatha.store.index.geo.GeoRegion;
 import org.tripatha.store.index.text.TextCandidates;
 import org.tripatha.store.spi.Auths;
@@ -150,6 +155,7 @@ public final class IndexSearcher {
         private final Set<AutoCloseable> openScanners = ConcurrentHashMap.newKeySet();
         private final Map<TextCandidates, Leaf> leaves = new HashMap<>();
         private final Iterator<DocKey> candidates;
+        private final Iterator<RyaStatement> covering;
         private volatile boolean closed;
         private int resolveChunkSize = FIRST_RESOLVE_CHUNK;
         private boolean exhausted;
@@ -174,8 +180,14 @@ public final class IndexSearcher {
                     ? conf.getJoinMergeSlices() : Math.max(conf.getJoinMergeSlices(), lookupThreads);
             if (graphs != null && graphs.isEmpty()) {
                 this.candidates = Collections.emptyIterator();
+                this.covering = null;
+                this.exhausted = true;
+            } else if (query instanceof IndexQuery.Geo g && conf.getTtl() == null) {
+                this.candidates = Collections.emptyIterator();
+                this.covering = geoCovering(g.region());
                 this.exhausted = true;
             } else {
+                this.covering = null;
                 this.candidates = switch (query) {
                     case IndexQuery.Text t -> stream(t.candidates());
                     case IndexQuery.Geo g -> geo(g.region());
@@ -185,6 +197,9 @@ public final class IndexSearcher {
 
         @Override
         protected RyaStatement getNextElement() {
+            if (covering != null) {
+                return !closed && covering.hasNext() ? covering.next() : null;
+            }
             while (!resolved.hasNext()) {
                 if (closed) {
                     return null;
@@ -437,6 +452,92 @@ public final class IndexSearcher {
         // ---- geo ----
 
         private Iterator<DocKey> geo(final GeoRegion region) {
+            final CellScanner scanner = openGeoScanner(region);
+            return scanner == null ? Collections.emptyIterator() : distinct(docKeys(scanner, true));
+        }
+
+        /**
+         * Covering geo scan (ARCH.md 20.3.11, O66b): cells carrying an inline WKT literal value are
+         * returned directly without {@code spo} point lookups. Plain {@code POINT} geometries live
+         * in a single level-{@value GeoCells#MAX_LEVEL} cell so they need no deduplication set;
+         * multi-cell geometries deduplicate by {@code (DocKey, visibility)}. Any cell with an empty
+         * value (WKT above {@link GeoIndex#MAX_INLINE_WKT_BYTES} or a legacy entry) falls back to
+         * batched {@code spo} resolution once the geo scan finishes.
+         */
+        private Iterator<RyaStatement> geoCovering(final GeoRegion region) {
+            final CellScanner scanner = openGeoScanner(region);
+            if (scanner == null) {
+                return Collections.emptyIterator();
+            }
+            final Set<VisibleDoc> seenMulti = new HashSet<>();
+            final Set<DocKey> fallbackWanted = new LinkedHashSet<>();
+            return new Iterator<>() {
+                private RyaStatement next;
+                private Iterator<RyaStatement> fallbackResolved;
+
+                @Override
+                public boolean hasNext() {
+                    if (next != null) {
+                        return true;
+                    }
+                    while (!closed && fallbackResolved == null && scanner.hasNext()) {
+                        final Cell cell = scanner.next();
+                        final DocKey doc = IndexKeys.docKey(cell, null);
+                        if (predicate != null && !predicate.equals(doc.predicate())) {
+                            continue;
+                        }
+                        final byte[] val = cell.value();
+                        if (val.length == 0) {
+                            fallbackWanted.add(doc);
+                            continue;
+                        }
+                        if (!isSingleCellPoint(cell.row(), val)
+                                && !seenMulti.add(new VisibleDoc(doc, cell.visibility()))) {
+                            continue;
+                        }
+                        final String wkt = new String(val, StandardCharsets.UTF_8);
+                        final RyaStatement st = new RyaStatement(
+                                new RyaIRI(doc.subject()),
+                                new RyaIRI(doc.predicate()),
+                                new RyaType(GEO.WKT_LITERAL, wkt),
+                                doc.graph().isEmpty() ? null : new RyaIRI(doc.graph()));
+                        if (!doc.qualifier().isEmpty()) {
+                            st.setQualifer(doc.qualifier());
+                        }
+                        st.setColumnVisibility(cell.visibility());
+                        st.setTimestamp(cell.timestamp());
+                        next = st;
+                        return true;
+                    }
+                    if (fallbackResolved == null) {
+                        untrackAndClose(scanner);
+                        if (closed || fallbackWanted.isEmpty()) {
+                            fallbackResolved = Collections.emptyIterator();
+                        } else {
+                            fallbackResolved = resolveAll(fallbackWanted).iterator();
+                            fallbackWanted.clear();
+                        }
+                    }
+                    if (!closed && fallbackResolved.hasNext()) {
+                        next = fallbackResolved.next();
+                        return true;
+                    }
+                    return false;
+                }
+
+                @Override
+                public RyaStatement next() {
+                    if (!hasNext()) {
+                        throw new NoSuchElementException();
+                    }
+                    final RyaStatement st = next;
+                    next = null;
+                    return st;
+                }
+            };
+        }
+
+        private CellScanner openGeoScanner(final GeoRegion region) {
             final List<KeyRange> ranges = new ArrayList<>();
             for (final String cell : region.prefixes()) {
                 ranges.add(IndexKeys.prefixRange(cell));
@@ -445,14 +546,30 @@ public final class IndexSearcher {
                 ranges.add(IndexKeys.termRange(cell, predicate));
             }
             if (ranges.isEmpty()) {
-                return Collections.emptyIterator();
+                return null;
             }
-            final CellScanner scanner;
             try (StoreTrace.Reason why = StoreTrace.reason(() -> "geo index: " + region.prefixes().size()
                     + " cells covering the region, " + region.exactCells().size() + " coarser cells")) {
-                scanner = batchScanner(KeyRange.mergeOverlapping(ranges));
+                return batchScanner(KeyRange.mergeOverlapping(ranges));
             }
-            return distinct(docKeys(scanner, true));
+        }
+
+        private List<RyaStatement> resolveAll(final Set<DocKey> wanted) {
+            final Set<String> seenPairs = new HashSet<>(wanted.size() * 2);
+            final List<RyaStatement> patterns = new ArrayList<>(wanted.size());
+            for (final DocKey doc : wanted) {
+                if (seenPairs.add(doc.subject() + IndexKeys.SEP + doc.predicate())) {
+                    patterns.add(new RyaStatement(new RyaIRI(doc.subject()), new RyaIRI(doc.predicate()), null));
+                }
+            }
+            if (patterns.isEmpty() || closed) {
+                return List.of();
+            }
+            if (patterns.size() > 1) {
+                patterns.sort(BY_SUBJECT_PREDICATE);
+            }
+            final int chunks = Math.min(lookupThreads, Math.max(1, patterns.size() / lookupThreadKeys));
+            return chunks <= 1 ? resolveSlice(patterns, wanted, wanted.size()) : resolveInChunks(patterns, wanted, chunks);
         }
 
         // ---- text ----
@@ -1072,6 +1189,39 @@ public final class IndexSearcher {
                 return d;
             }
         };
+    }
+
+    private static boolean isSingleCellPoint(final byte[] row, final byte[] wkt) {
+        final int pointTokenLen = 1 + GeoCells.MAX_LEVEL;
+        if (row.length <= pointTokenLen || row[pointTokenLen] != 0 || wkt.length < 6) {
+            return false;
+        }
+        return (wkt[0] | 32) == 'p' && (wkt[1] | 32) == 'o' && (wkt[2] | 32) == 'i'
+                && (wkt[3] | 32) == 'n' && (wkt[4] | 32) == 't'
+                && (wkt[5] == '(' || wkt[5] == ' ');
+    }
+
+    private static final class VisibleDoc {
+        private final DocKey doc;
+        private final byte[] visibility;
+        private final int hash;
+
+        VisibleDoc(final DocKey doc, final byte[] visibility) {
+            this.doc = doc;
+            this.visibility = visibility;
+            this.hash = 31 * doc.hashCode() + Arrays.hashCode(visibility);
+        }
+
+        @Override
+        public int hashCode() {
+            return hash;
+        }
+
+        @Override
+        public boolean equals(final Object o) {
+            return this == o || o instanceof VisibleDoc other
+                    && hash == other.hash && doc.equals(other.doc) && Arrays.equals(visibility, other.visibility);
+        }
     }
 
     private static void awaitUninterruptibly(final CountDownLatch latch) {

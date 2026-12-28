@@ -64,7 +64,7 @@ public final class GeoCells {
     /** How much each bounding region / cell is grown, in degrees, before intersection checks. */
     public static final double EPS = 1e-9;
     /** Part of the stored index definition. */
-    public static final String DEFINITION = "geo/2;s2;k=" + K_STORE + ";lvl=" + MAX_LEVEL + ";eps=" + EPS;
+    public static final String DEFINITION = "geo/3;s2;covering;k=" + K_STORE + ";lvl=" + MAX_LEVEL + ";eps=" + EPS;
 
     private GeoCells() {
     }

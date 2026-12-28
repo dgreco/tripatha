@@ -163,6 +163,12 @@ public final class IndexKeys {
 
     /** Puts (or deletes) for a statement indexed under {@code terms}. */
     public static List<RowMutation> mutations(final Collection<String> terms, final RyaStatement st, final boolean delete) {
+        return mutations(terms, st, delete, EMPTY);
+    }
+
+    /** Puts (or deletes) for a statement indexed under {@code terms}, with {@code value} on puts. */
+    public static List<RowMutation> mutations(final Collection<String> terms, final RyaStatement st,
+            final boolean delete, final byte[] value) {
         if (terms.isEmpty()) {
             return List.of();
         }
@@ -171,13 +177,14 @@ public final class IndexKeys {
         final byte[] cq = doc.qualifier().isEmpty() ? EMPTY : utf8(doc.qualifier());
         final byte[] cv = st.getColumnVisibility();
         final long ts = st.getTimestamp();
+        final byte[] val = value == null ? EMPTY : value;
         final List<RowMutation> out = new ArrayList<>(terms.size());
         for (final String term : terms) {
             final RowMutation m = new RowMutation(utf8(row(term, doc)));
             if (delete) {
                 m.delete(cf, cq, cv, ts);
             } else {
-                m.put(cf, cq, cv, ts, EMPTY);
+                m.put(cf, cq, cv, ts, val);
             }
             out.add(m);
         }
