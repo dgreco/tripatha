@@ -657,9 +657,9 @@ footer a:hover { color: var(--fg); }
           <p class="sub">2B: <code>approx-class</code> 8.8 ms, <code>lookup</code> 18.0 ms, <code>range-date</code> 34.9 ms, <code>chain-limit</code> 90.0 ms. 100-anchor warm p50: 98–316 ms (flat vs 1B).</p>
         </article>
         <article class="race-card">
-          <div><h3>2B HTTP concurrency</h3><p class="sub"><code>tripatha.sparql</code> live against 2B <code>b2b_</code> · 16 clients</p></div>
-          <p class="verdict"><em class="num">453.5 req/s</em> · 0 errors</p>
-          <p class="sub">6,817 HTTP POSTs in 15 s (26 ms p50, 88 ms p95, 124 ms p99). Single-client HTTP: <code>geo LIMIT 100</code> 68 ms, <code>text-and LIMIT 100</code> 157 ms.</p>
+          <div><h3>2B HTTP concurrency</h3><p class="sub"><code>tripatha.sparql</code> live against 2B <code>b2b_</code> · 16–64 clients</p></div>
+          <p class="verdict"><em class="num">1,191.6 req/s</em> at 64c</p>
+          <p class="sub">17,913 HTTP POSTs in 15 s with 0 errors (41 ms p50, 119 ms p95, 192 ms p99; 453.5 req/s at 16c). Single-client: <code>geo LIMIT 100</code> 68 ms, <code>text-and LIMIT 100</code> 157 ms.</p>
         </article>
         <article class="race-card">
           <div><h3>2B covering S2 geo &amp; text (O66)</h3><p class="sub">zero <code>spo</code> lookups · 16-slice sorted merge</p></div>
