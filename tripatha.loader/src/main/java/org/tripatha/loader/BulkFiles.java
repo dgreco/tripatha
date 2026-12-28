@@ -224,14 +224,24 @@ final class BulkFiles {
     }
 
     static void save(final Path file, final Properties p) {
+        Path tmp = null;
         try {
-            final Path tmp = file.resolveSibling(file.getFileName() + ".tmp");
+            final Path dir = file.getParent() != null ? file.getParent() : Path.of(".");
+            tmp = Files.createTempFile(dir, file.getFileName() + ".", ".tmp");
             try (Writer w = Files.newBufferedWriter(tmp, StandardCharsets.UTF_8)) {
                 p.store(w, "Tripatha bulk build");
             }
             Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            tmp = null;
         } catch (final IOException e) {
             throw new java.io.UncheckedIOException(e);
+        } finally {
+            if (tmp != null) {
+                try {
+                    Files.deleteIfExists(tmp);
+                } catch (final IOException ignored) {
+                }
+            }
         }
     }
 }

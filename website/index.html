@@ -672,9 +672,9 @@ footer a:hover { color: var(--fg); }
           <p class="sub"><code>class-value-int</code> (42.5k rows): &gt;180 s → <strong>11.5 s</strong> (7 scans, 21 ranges). <code>class-2</code> 890 ms, <code>class-large</code> (2.87M rows) 14.2 s.</p>
         </article>
         <article class="race-card">
-          <div><h3>ScanServers (O42) &amp; HBase 3.0</h3><p class="sub">Accumulo <code>EVENTUAL</code> · HBase Spark HFiles + coprocessors</p></div>
-          <p class="verdict"><em class="num">&gt;98%</em> offload · <em class="num">224.7 req/s</em></p>
-          <p class="sub">4 ScanServers boost 1B star QPS +39% (−31% p99). 100M labelled HBase Spark build: 161.8 B/t, 224.7 req/s at 16c; HBase 3.0 O23 4.4× faster.</p>
+          <div><h3>HBase 3.0.0 · 100M labelled</h3><p class="sub">4 RS · <code>VisibilityController</code> · <code>O23</code>/<code>O26</code>/<code>O66</code>/<code>O67</code></p></div>
+          <p class="verdict"><em class="num">13.3×</em> stars · <em class="num">1.07 s</em> geo</p>
+          <p class="sub">15.6 GB <code>gz</code> (50% labelled <code>A,B,C</code>). <code>class-3</code> 74.8 ms (13.3× vs fallback), <code>class-large</code> 596 ms (54× vs probe), <code>text-and</code> 2.19 s (15 ranges, zero <code>spo</code>).</p>
         </article>
       </div>
 
@@ -706,7 +706,33 @@ footer a:hover { color: var(--fg); }
           </tbody>
         </table>
       </div>
-      <p class="score-note" style="margin-top: 22px; max-width: 78ch">Measured on 2026-12-27–28 on a 4-node k3s cluster (8 × Accumulo 2.1.6 tablet servers on CephFS, 4 × Spark 4.2.1 workers, Java 25; 1 warm-up + 3 timed runs per query, 180 s timeout). <a href="https://github.com/dgreco/tripatha/blob/main/docs/ARCH.md#20311-broad-text-and-geo-search-o43">Full optimization details in ARCH.md §20</a> and <a href="https://github.com/dgreco/tripatha/blob/main/PERFORMANCE-REVIEW.md">1B/2B cluster reports</a>.</p>
+
+      <div class="compliance-wrap" style="margin-top: 24px">
+        <table class="compliance-table" aria-label="100M 50%-labelled HBase 3.0.0 cluster benchmark scorecard">
+          <thead>
+            <tr>
+              <th>100M HBase 3.0.0 Query (<code>hb30_100m_</code>, 50% labelled <code>A,B,C</code>)</th>
+              <th>What it exercises (4 RS · <code>VisibilityController</code>)</th>
+              <th class="num-col">Rows</th>
+              <th class="num-col">p50</th>
+              <th class="num-col">Gain vs fallback / probe</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td><code>approx-class</code> / <code>lookup</code></td><td>O8 approximate count / single subject</td><td class="num-col">1 / 8</td><td class="num-col"><strong>5.5 / 17.2 ms</strong></td><td class="num-col">1 / 2 ranges</td></tr>
+            <tr><td><code>class-3</code></td><td>3-pattern star via <code>IntersectionEndpoint</code> (O23)</td><td class="num-col">2,041</td><td class="num-col"><strong>74.8 ms</strong></td><td class="num-col"><strong>13.3×</strong> vs fallback (994 ms)</td></tr>
+            <tr><td><code>class-3-count</code></td><td>3-pattern star <code>COUNT(*)</code> in RS (O23)</td><td class="num-col">1</td><td class="num-col"><strong>90.0 ms</strong></td><td class="num-col"><strong>10.8×</strong> vs fallback (969 ms)</td></tr>
+            <tr><td><code>sel-unused</code></td><td>Unused-object join via <code>RangeCountEndpoint</code> (O26)</td><td class="num-col">751</td><td class="num-col"><strong>92.2 ms</strong></td><td class="num-col">server-side count</td></tr>
+            <tr><td><code>class-scan</code></td><td>Whole-class streaming scan</td><td class="num-col">534,313</td><td class="num-col"><strong>271.9 ms</strong></td><td class="num-col">1.96M rows/s</td></tr>
+            <tr><td><code>class-count</code></td><td>143.8k-match star <code>COUNT(*)</code> in RS (O23)</td><td class="num-col">1</td><td class="num-col"><strong>520.0 ms</strong></td><td class="num-col"><strong>5.44×</strong> fallback · <strong>56.3×</strong> probe</td></tr>
+            <tr><td><code>class-large</code></td><td>3-pattern star streaming 143.8k matches (O23)</td><td class="num-col">143,823</td><td class="num-col"><strong>595.9 ms</strong></td><td class="num-col"><strong>4.86×</strong> fallback · <strong>54.1×</strong> probe</td></tr>
+            <tr><td><code>geo</code></td><td>Covering S2 geo index under labels (O66b · 134 MB)</td><td class="num-col">114,433</td><td class="num-col"><strong>1.07 s</strong></td><td class="num-col">92 ranges · zero <code>spo</code></td></tr>
+            <tr><td><code>text-and</code></td><td>Labelled covering text merge (O66a/c · 1.53M postings)</td><td class="num-col">69,805</td><td class="num-col"><strong>2.19 s</strong></td><td class="num-col"><strong>1.75×</strong> probe · 4,897× fewer ranges</td></tr>
+            <tr><td><code>class-value-mid</code></td><td>Parallel value-range × star hash join (O67)</td><td class="num-col">52,537</td><td class="num-col"><strong>2.51 s</strong></td><td class="num-col">7 scans · 21 ranges · zero <code>spo</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="score-note" style="margin-top: 22px; max-width: 78ch">Measured on 2026-12-27–28 on a 4-node k3s cluster (Accumulo 2.1.6: 8 tablet servers on CephFS, 4 Spark 4.2.1 workers; HBase 3.0.0: 4 RegionServers on CephFS, <code>VisibilityController</code> active, 15.6 GB <code>gz</code>; Java 25, 1 warm-up + 3 timed runs per query, 180 s timeout). <a href="https://github.com/dgreco/tripatha/blob/main/docs/ARCH.md#20311-broad-text-and-geo-search-o43">Full optimization details in ARCH.md §20</a> and <a href="https://github.com/dgreco/tripatha/blob/main/PERFORMANCE-REVIEW.md">1B/2B cluster reports</a>.</p>
     </div>
   </section>
 
