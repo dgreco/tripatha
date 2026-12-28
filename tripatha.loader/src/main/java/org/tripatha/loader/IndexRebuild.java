@@ -387,15 +387,18 @@ public final class IndexRebuild {
         final long t0 = System.currentTimeMillis();
         final AtomicLong cursor = new AtomicLong();
         final AtomicReference<Throwable> failure = new AtomicReference<>();
-        final long memory = Math.max(1L << 20, o.spillMemoryBytes() / o.threads());
-        out.printf(Locale.ROOT, "Sorting %d ranges of %s (part %d of %d) with %d threads, %d MB of cells each per spill%n",
-                mine.size(), source.table(), o.part(), o.parts(), o.threads(), memory >> 20);
+        final int rangeWorkers = Math.min(o.threads(), Math.max(1, mine.size()));
+        final int indexersPerRange = Math.max(1, o.threads() / rangeWorkers);
+        final long memory = Math.max(1L << 20, o.spillMemoryBytes() / (rangeWorkers * indexersPerRange));
+        out.printf(Locale.ROOT, "Sorting %d ranges of %s (part %d of %d) with %d threads%s, %d MB of cells each per spill%n",
+                mine.size(), source.table(), o.part(), o.parts(), rangeWorkers * indexersPerRange,
+                indexersPerRange > 1 ? " (" + indexersPerRange + " indexers/range)" : "", memory >> 20);
         final List<Thread> threads = new ArrayList<>();
-        for (int i = 0; i < o.threads(); i++) {
+        for (int i = 0; i < rangeWorkers; i++) {
             final int worker = i;
             final Thread th = new Thread(() -> {
                 try {
-                    sortWorker(worker, conf, building, counted, source, mine, cursor, progress, memory, time, failure);
+                    sortWorker(worker, indexersPerRange, conf, building, counted, source, mine, cursor, progress, memory, time, failure);
                 } catch (final Throwable t) {
                     failure.compareAndSet(null, t);
                 }
@@ -423,8 +426,9 @@ public final class IndexRebuild {
         }
     }
 
-    private void sortWorker(final int worker, final StoreRdfConfiguration conf, final Map<IndexType, SecondaryIndex> building,
-            final TextIndex counted, final SourcePlan source, final List<Integer> mine, final AtomicLong cursor, final Progress progress, final long memory,
+    private void sortWorker(final int worker, final int indexersPerRange, final StoreRdfConfiguration conf,
+            final Map<IndexType, SecondaryIndex> building, final TextIndex counted, final SourcePlan source,
+            final List<Integer> mine, final AtomicLong cursor, final Progress progress, final long memory,
             final long time, final AtomicReference<Throwable> failure) throws Exception {
         final RyaTripleContext context = RyaTripleContext.getInstance(conf);
         final SpillBuffer buffer = new SpillBuffer(time);
@@ -441,36 +445,148 @@ public final class IndexRebuild {
             final KeyRange rows = source.ranges().get(range);
             final Sample sample = new Sample(range);
             final Map<String, List<String>> written = new LinkedHashMap<>();
-            long statements = 0;
-            try (CellScanner cells = store.scan(source.table(), rows, ScanSpec.of(Auths.ALL_HELD))) {
-                while (cells.hasNext() && failure.get() == null) {
-                    final Cell c = cells.next();
-                    final RyaStatement st = context.deserializeTriple(source.layout(),
-                            new TripleRow(c.row(), c.family(), c.qualifier(), c.timestamp(), c.visibility(), c.value()));
-                    for (final Map.Entry<IndexType, SecondaryIndex> e : building.entrySet()) {
-                        final String table = e.getKey().table(tables);
-                        for (final RowMutation m : e.getValue().puts(st)) {
-                            buffer.accept(table, m);
-                            sample.add(table, m);
+            final long statements;
+            if (indexersPerRange > 1) {
+                statements = sortRangeParallel(worker, indexersPerRange, conf, building, counted, source, rows,
+                        range, sample, written, memory, time, failure);
+            } else {
+                long count = 0;
+                try (CellScanner cells = store.scan(source.table(), rows, ScanSpec.of(Auths.ALL_HELD))) {
+                    while (cells.hasNext() && failure.get() == null) {
+                        final Cell c = cells.next();
+                        indexCell(c, context, source, building, counted, buffer, sample);
+                        count++;
+                        if (buffer.bytes() >= memory) {
+                            spillTo(buffer, worker, spill++, written);
                         }
-                    }
-                    if (counted != null) {
-                        // Summed in the buffer, then by the merge: one cell per word, predicate and label.
-                        for (final RowMutation m : TextCounts.deltas(counted, st, 1)) {
-                            buffer.accept(tables.getTextCount(), m);
-                        }
-                    }
-                    statements++;
-                    if (buffer.bytes() >= memory) {
-                        spillTo(buffer, worker, spill++, written);
                     }
                 }
+                if (failure.get() == null) {
+                    spillTo(buffer, worker, spill++, written);
+                }
+                statements = count;
             }
             if (failure.get() != null) {
                 break;
             }
-            spillTo(buffer, worker, spill++, written);
             commit(worker, (int) k, sample, written, progress, statements);
+        }
+    }
+
+    private void indexCell(final Cell c, final RyaTripleContext context, final SourcePlan source,
+            final Map<IndexType, SecondaryIndex> building, final TextIndex counted,
+            final SpillBuffer buffer, final Sample sample) throws Exception {
+        final RyaStatement st = context.deserializeTriple(source.layout(),
+                new TripleRow(c.row(), c.family(), c.qualifier(), c.timestamp(), c.visibility(), c.value()));
+        for (final Map.Entry<IndexType, SecondaryIndex> e : building.entrySet()) {
+            final String table = e.getKey().table(tables);
+            for (final RowMutation m : e.getValue().puts(st)) {
+                buffer.accept(table, m);
+                sample.add(table, m);
+            }
+        }
+        if (counted != null) {
+            // Summed in the buffer, then by the merge: one cell per word, predicate and label.
+            for (final RowMutation m : TextCounts.deltas(counted, st, 1)) {
+                buffer.accept(tables.getTextCount(), m);
+            }
+        }
+    }
+
+    /**
+     * Decouples scanning a single large range (e.g. a single-tablet {@code po} predicate) from
+     * CPU-heavy indexing ({@code GeoCells.store} / {@code TextAnalyzer}) across {@code indexers}
+     * worker threads, preserving exact {@link Progress} and {@link Sample} semantics.
+     */
+    private long sortRangeParallel(final int worker, final int indexers, final StoreRdfConfiguration conf,
+            final Map<IndexType, SecondaryIndex> building, final TextIndex counted, final SourcePlan source,
+            final KeyRange rows, final int range, final Sample sample, final Map<String, List<String>> written,
+            final long memory, final long time, final AtomicReference<Throwable> failure) throws Exception {
+        final java.util.concurrent.ArrayBlockingQueue<List<Cell>> queue =
+                new java.util.concurrent.ArrayBlockingQueue<>(indexers * 4);
+        final List<Thread> threads = new ArrayList<>(indexers);
+        final List<Map<String, List<String>>> partWritten = new ArrayList<>(indexers);
+        final List<Sample> partSamples = new ArrayList<>(indexers);
+        for (int idx = 0; idx < indexers; idx++) {
+            final int id = idx;
+            final Map<String, List<String>> localWritten = new LinkedHashMap<>();
+            final Sample localSample = new Sample(range * 31 + id + 1);
+            partWritten.add(localWritten);
+            partSamples.add(localSample);
+            final Thread th = new Thread(() -> {
+                try {
+                    final RyaTripleContext ctx = RyaTripleContext.getInstance(conf);
+                    final SpillBuffer buf = new SpillBuffer(time);
+                    int localSpill = 0;
+                    final int workerTag = worker * 1000 + id;
+                    while (failure.get() == null) {
+                        final List<Cell> batch = queue.take();
+                        if (batch.isEmpty()) {
+                            break;
+                        }
+                        for (final Cell c : batch) {
+                            if (failure.get() != null) {
+                                break;
+                            }
+                            indexCell(c, ctx, source, building, counted, buf, localSample);
+                            if (buf.bytes() >= memory) {
+                                spillTo(buf, workerTag, localSpill++, localWritten);
+                            }
+                        }
+                    }
+                    if (failure.get() == null) {
+                        spillTo(buf, workerTag, localSpill++, localWritten);
+                    }
+                } catch (final Throwable t) {
+                    failure.compareAndSet(null, t);
+                }
+            }, "tripatha-rebuild-" + worker + "-idx-" + id);
+            threads.add(th);
+            th.start();
+        }
+        long statements = 0;
+        try (CellScanner cells = store.scan(source.table(), rows, ScanSpec.of(Auths.ALL_HELD))) {
+            List<Cell> batch = new ArrayList<>(256);
+            while (cells.hasNext() && failure.get() == null) {
+                batch.add(cells.next());
+                statements++;
+                if (batch.size() >= 256) {
+                    putBatch(queue, batch, failure);
+                    batch = new ArrayList<>(256);
+                }
+            }
+            if (!batch.isEmpty() && failure.get() == null) {
+                putBatch(queue, batch, failure);
+            }
+        } catch (final Throwable t) {
+            failure.compareAndSet(null, t);
+        } finally {
+            for (int i = 0; i < indexers; i++) {
+                while (!queue.offer(List.of(), 50, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                    if (failure.get() != null) {
+                        queue.clear();
+                    }
+                }
+            }
+            for (final Thread th : threads) {
+                th.join();
+            }
+        }
+        if (failure.get() == null) {
+            for (final Map<String, List<String>> pw : partWritten) {
+                pw.forEach((t, files) -> written.computeIfAbsent(t, k -> new ArrayList<>()).addAll(files));
+            }
+            for (final Sample ps : partSamples) {
+                sample.merge(ps);
+            }
+        }
+        return statements;
+    }
+
+    private static void putBatch(final java.util.concurrent.ArrayBlockingQueue<List<Cell>> queue,
+            final List<Cell> batch, final AtomicReference<Throwable> failure) throws InterruptedException {
+        while (failure.get() == null && !queue.offer(batch, 50, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+            // Re-check failure so a dead consumer never traps the scanner thread.
         }
     }
 
@@ -577,6 +693,30 @@ public final class IndexRebuild {
                     final long j = (long) (random.nextDouble() * size[0]);
                     if (j < SAMPLE) {
                         kept.set((int) j, m.row());
+                    }
+                }
+            }
+        }
+
+        void merge(final Sample other) {
+            for (final Map.Entry<String, long[]> e : other.sizes.entrySet()) {
+                final String table = e.getKey();
+                final long[] os = e.getValue();
+                final long[] size = sizes.computeIfAbsent(table, t -> new long[2]);
+                final long before = size[0];
+                size[0] += os[0];
+                size[1] += os[1];
+                final List<byte[]> kept = rows.computeIfAbsent(table, t -> new ArrayList<>());
+                final List<byte[]> otherRows = other.rows.getOrDefault(table, List.of());
+                for (int i = 0; i < otherRows.size(); i++) {
+                    if (kept.size() < SAMPLE) {
+                        kept.add(otherRows.get(i));
+                    } else {
+                        final long seen = before + i + 1;
+                        final long j = (long) (random.nextDouble() * seen);
+                        if (j < SAMPLE) {
+                            kept.set((int) j, otherRows.get(i));
+                        }
                     }
                 }
             }

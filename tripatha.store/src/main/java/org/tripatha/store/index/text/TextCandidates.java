@@ -65,6 +65,52 @@ public sealed interface TextCandidates {
         return of(queries.size() == 1 ? queries.get(0) : new TextQuery.And(queries));
     }
 
+    /**
+     * Whether every query in {@code queries} is exact in the text index (only {@link TextQuery.Term},
+     * {@link TextQuery.And} and {@link TextQuery.Or} — no phrases, prefixes or {@code NOT}).
+     */
+    static boolean isExact(final List<TextQuery> queries) {
+        if (queries.isEmpty()) {
+            return false;
+        }
+        for (final TextQuery q : queries) {
+            if (!isExact(q)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isExact(final TextQuery q) {
+        return switch (q) {
+            case TextQuery.Term ignored -> true;
+            case TextQuery.And a -> a.operands().stream().allMatch(TextCandidates::isExact);
+            case TextQuery.Or o -> o.operands().stream().allMatch(TextCandidates::isExact);
+            case TextQuery.Phrase ignored -> false;
+            case TextQuery.Prefix ignored -> false;
+            case TextQuery.Not ignored -> false;
+        };
+    }
+
+    /**
+     * A synthetic literal containing every word in {@code candidates}, guaranteed to satisfy any
+     * exact ({@code Term}/{@code And}/{@code Or}) query that produced it (ARCH.md 20.3.11, O66c).
+     */
+    static String syntheticMatch(final TextCandidates candidates) {
+        final Set<String> words = new LinkedHashSet<>();
+        collectWords(candidates, words);
+        return String.join(" ", words);
+    }
+
+    private static void collectWords(final TextCandidates c, final Set<String> out) {
+        switch (c) {
+            case Word w -> out.add(w.word());
+            case Start s -> out.add(s.prefix());
+            case AllOf a -> a.operands().forEach(o -> collectWords(o, out));
+            case AnyOf o -> o.operands().forEach(x -> collectWords(x, out));
+        }
+    }
+
     /** Whether a text whose distinct words are {@code words} is a candidate. */
     default boolean satisfiedBy(final Set<String> words) {
         return switch (this) {

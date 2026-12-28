@@ -23,8 +23,17 @@ public sealed interface IndexQuery {
 
     IndexType type();
 
-    /** Text literals that may satisfy a text query. */
-    record Text(TextCandidates candidates) implements IndexQuery {
+    /**
+     * Text literals that may satisfy a text query. When {@code syntheticMatch} is non-null, the
+     * query is exact in the text index and the object variable is unused outside {@code text:matches},
+     * so unlabelled searches may return synthetic statements directly from the index without
+     * {@code spo} point lookups (ARCH.md 20.3.11, O66c).
+     */
+    record Text(TextCandidates candidates, String syntheticMatch) implements IndexQuery {
+        public Text(final TextCandidates candidates) {
+            this(candidates, null);
+        }
+
         @Override
         public IndexType type() {
             return IndexType.TEXT;
