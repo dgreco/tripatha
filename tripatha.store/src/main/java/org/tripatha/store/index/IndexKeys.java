@@ -109,7 +109,11 @@ public final class IndexKeys {
             return c;
         }
         c = compareUnsignedUtf8(a.graph(), b.graph());
-        return c != 0 ? c : compareUnsignedUtf8(a.qualifier(), b.qualifier());
+        if (c != 0) {
+            return c;
+        }
+        c = compareUnsignedUtf8(a.qualifier(), b.qualifier());
+        return c != 0 ? c : compareUnsignedUtf8(a.visibility(), b.visibility());
     }
 
     /** Unsigned UTF-8 byte comparison without allocating when the first differing character is below U+D800. */
@@ -146,6 +150,10 @@ public final class IndexKeys {
     }
 
     static DocKey docKey(final Cell cell, final String knownPredicate) {
+        return docKey(cell, knownPredicate, false);
+    }
+
+    static DocKey docKey(final Cell cell, final String knownPredicate, final boolean includeVisibility) {
         final String row = new String(cell.row(), StandardCharsets.UTF_8);
         final int a = row.indexOf(SEP);
         final int b = row.indexOf(SEP, a + 1);
@@ -156,9 +164,11 @@ public final class IndexKeys {
         final String pred = knownPredicate != null ? knownPredicate : row.substring(a + 1, b);
         final byte[] cf = cell.family();
         final byte[] cq = cell.qualifier();
+        final byte[] cv = includeVisibility ? cell.visibility() : EMPTY;
         return new DocKey(pred, row.substring(b + 1, c), row.substring(c + 1),
                 cf.length == 0 ? "" : new String(cf, StandardCharsets.UTF_8),
-                cq.length == 0 ? "" : new String(cq, StandardCharsets.UTF_8));
+                cq.length == 0 ? "" : new String(cq, StandardCharsets.UTF_8),
+                cv.length == 0 ? "" : new String(cv, StandardCharsets.ISO_8859_1));
     }
 
     /** Puts (or deletes) for a statement indexed under {@code terms}. */
