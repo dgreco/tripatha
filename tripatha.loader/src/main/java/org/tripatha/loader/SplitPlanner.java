@@ -21,6 +21,7 @@ import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.NavigableSet;
 import java.util.SortedSet;
 import java.util.TreeSet;
 
@@ -57,8 +58,10 @@ public final class SplitPlanner {
     private static final long SPLIT_SALT = 0x5EED_5917L;
     /** Minimum share of {@code po} rows for a predicate to qualify for hot-predicate sub-splitting. */
     static final double HOT_PREDICATE_SHARE = 0.01;
-    /** Maximum internal splits added to a single hot predicate in {@code po} (up to 4 tablets). */
-    static final int HOT_PREDICATE_MAX_SPLITS = 3;
+    /** Text postings are more numerous than triples and spread over a larger vocabulary. */
+    static final double HOT_TERM_SHARE = 0.005;
+    /** Maximum internal splits per hot prefix (up to four tablets). */
+    static final int HOT_MAX_SPLITS = 3;
 
     private SplitPlanner() {
     }
@@ -89,16 +92,10 @@ public final class SplitPlanner {
         final long n = generator.config().entities();
         final int entities = (int) Math.min(n, Math.max(5_000, Math.min(50_000, 300L * (most + 1))));
         final Sample sample = sample(generator, conf, counters, entities);
-        final TableLayoutStrategy tables = conf.getTableLayoutStrategy();
-        final String poTable = tables.getPo();
-        final boolean hashed = Boolean.TRUE.equals(conf.isPrefixRowsWithHash());
         final Map<String, SortedSet<Text>> plan = new LinkedHashMap<>();
         for (final Map.Entry<String, List<byte[]>> e : sample.rows().entrySet()) {
             final int wanted = splits.getOrDefault(e.getKey(), 0);
-            final SortedSet<Text> points = quantiles(e.getValue(), wanted);
-            if (!hashed && e.getKey().equals(poTable) && wanted >= 4) {
-                subSplitHotPredicates(e.getValue(), points, wanted);
-            }
+            final SortedSet<Text> points = tableSplits(conf, e.getKey(), e.getValue(), wanted);
             if (!points.isEmpty()) {
                 plan.put(e.getKey(), points);
             }
@@ -106,61 +103,72 @@ public final class SplitPlanner {
         return plan;
     }
 
-    /**
-     * Adds internal splits inside unhashed {@code po} predicates that hold at least
-     * {@value #HOT_PREDICATE_SHARE} of the table's rows yet received no global quantile split
-     * (for example {@code geo:asWKT} at ~1.85% of 2B triples), so {@code PredicateSliceStep}
-     * (O7b), {@code O63b}, and {@code IndexRebuild} {@code po}-scans can parallelize across tablets.
-     */
-    static void subSplitHotPredicates(final List<byte[]> poRows, final SortedSet<Text> points, final int baseSplits) {
-        if (poRows.size() < 4 || baseSplits < 4) {
-            return;
+    /** Shared tablet boundaries for generated loads and Spark file input. File cuts use plain quantiles. */
+    public static SortedSet<Text> tableSplits(final StoreRdfConfiguration conf, final String table,
+            final List<byte[]> rows, final int wanted) {
+        final TableLayoutStrategy tables = conf.getTableLayoutStrategy();
+        final boolean text = table.equals(tables.getText());
+        if (wanted < 4 || Boolean.TRUE.equals(conf.isPrefixRowsWithHash()) || !(text || table.equals(tables.getPo()))) {
+            return quantiles(rows, wanted);
         }
-        final int minRows = Math.max(4, (int) Math.ceil(poRows.size() * HOT_PREDICATE_SHARE));
-        final Map<String, List<byte[]>> byPred = new LinkedHashMap<>();
-        for (final byte[] row : poRows) {
-            int sep = 0;
-            while (sep < row.length && row[sep] != 0) {
-                sep++;
+        final List<byte[]> sorted = new ArrayList<>(rows);
+        sorted.sort(Arrays::compareUnsigned);
+        final NavigableSet<Text> points = sortedQuantiles(sorted, wanted);
+        final int minRows = Math.max(4, (int) Math.ceil(rows.size() * (text ? HOT_TERM_SHARE : HOT_PREDICATE_SHARE)));
+        // Equal prefixes are contiguous. Retain only qualifying runs, even with millions of distinct words.
+        final List<List<byte[]>> hot = new ArrayList<>();
+        for (int i = 0; i < sorted.size();) {
+            final byte[] first = sorted.get(i++);
+            final int length = prefixLength(first, text ? 2 : 1);
+            if (length == 0) {
+                continue;
             }
-            if (sep > 0 && sep < row.length) {
-                final String pred = new String(row, 0, sep, java.nio.charset.StandardCharsets.UTF_8);
-                byPred.computeIfAbsent(pred, k -> new ArrayList<>()).add(row);
+            final int start = i - 1;
+            while (i < sorted.size() && startsWith(sorted.get(i), first, length)) {
+                i++;
+            }
+            if (i - start >= minRows && !Arrays.equals(first, sorted.get(i - 1))
+                    && !hasInternalSplit(points, Arrays.copyOf(first, length))) {
+                hot.add(sorted.subList(start, i));
             }
         }
-        final List<Map.Entry<String, List<byte[]>>> hot = new ArrayList<>();
-        for (final Map.Entry<String, List<byte[]>> e : byPred.entrySet()) {
-            if (e.getValue().size() >= minRows) {
-                hot.add(e);
-            }
-        }
-        // Largest hot predicates first; cap total extra splits at max(4, baseSplits / 2) to preserve balance.
-        hot.sort((a, b) -> Integer.compare(b.getValue().size(), a.getValue().size()));
-        final int perPred = Math.min(HOT_PREDICATE_MAX_SPLITS, Math.max(1, baseSplits / 8));
-        int budget = Math.max(4, baseSplits / 2);
-        for (final Map.Entry<String, List<byte[]>> e : hot) {
+        hot.sort((a, b) -> Integer.compare(b.size(), a.size()));
+        final int perPrefix = Math.min(HOT_MAX_SPLITS, Math.max(1, wanted / 8));
+        int budget = Math.max(4, wanted / 2);
+        for (final List<byte[]> group : hot) {
             if (budget <= 0) {
                 break;
             }
-            final byte[] predBytes = e.getKey().getBytes(java.nio.charset.StandardCharsets.UTF_8);
-            final byte[] start = Arrays.copyOf(predBytes, predBytes.length + 1); // pred 0x00
-            final byte[] stop = Arrays.copyOf(predBytes, predBytes.length + 1);
-            stop[predBytes.length] = 1; // pred 0x01
-            boolean hasInternal = false;
-            for (final Text p : points) {
-                final byte[] pb = Arrays.copyOf(p.getBytes(), p.getLength());
-                if (Arrays.compareUnsigned(pb, start) > 0 && Arrays.compareUnsigned(pb, stop) < 0) {
-                    hasInternal = true;
-                    break;
-                }
-            }
-            if (!hasInternal) {
-                final int add = Math.min(perPred, budget);
-                final SortedSet<Text> sub = quantiles(e.getValue(), add);
-                points.addAll(sub);
-                budget -= sub.size();
+            final SortedSet<Text> sub = sortedQuantiles(group, Math.min(perPrefix, budget));
+            points.addAll(sub);
+            budget -= sub.size();
+        }
+        return points;
+    }
+
+    private static int prefixLength(final byte[] row, int separators) {
+        for (int i = 0; i < row.length; i++) {
+            if (row[i] == 0 && --separators == 0) {
+                return i + 1;
             }
         }
+        return 0;
+    }
+
+    private static boolean startsWith(final byte[] row, final byte[] prefix, final int length) {
+        return row.length >= length && Arrays.equals(row, 0, length, prefix, 0, length);
+    }
+
+    static boolean hasInternalSplit(final NavigableSet<Text> points, final byte[] prefix) {
+        final Text next = points.higher(new Text(prefix));
+        return next != null && next.getLength() > prefix.length && startsWith(next.getBytes(), prefix, prefix.length);
+    }
+
+    static long sampleEntity(final EntityGenerator generator, final int sample, final int k) {
+        final long n = generator.config().entities();
+        final long seed = generator.config().seed() ^ SPLIT_SALT;
+        // A stride would alias with the class layout (1000 interleaved slots).
+        return sample == n ? k : Long.remainderUnsigned(SplitMix64.mix64(seed ^ k), n);
     }
 
     /**
@@ -190,12 +198,9 @@ public final class SplitPlanner {
         }
         final long n = generator.config().entities();
         final int sample = (int) Math.min(n, entities);
-        final long seed = generator.config().seed() ^ SPLIT_SALT;
         try {
             for (int k = 0; k < sample; k++) {
-                // Random, not strided: a stride would alias with the class layout (1000 interleaved slots).
-                final long entity = sample == n ? k : Long.remainderUnsigned(SplitMix64.mix64(seed ^ k), n);
-                final List<RyaStatement> statements = generator.generate(entity);
+                final List<RyaStatement> statements = generator.generate(sampleEntity(generator, sample, k));
                 final EvalStatsMutations.CounterBatch counts = new EvalStatsMutations.CounterBatch();
                 for (final RyaStatement st : statements) {
                     final Map<TABLE_LAYOUT, RowMutation> m = factory.serialize(st);
@@ -271,18 +276,22 @@ public final class SplitPlanner {
 
     /** Up to {@code n} distinct split points at the quantiles of the rows. */
     public static SortedSet<Text> quantiles(final List<byte[]> rows, final int n) {
-        final SortedSet<Text> points = new TreeSet<>();
         if (n <= 0 || rows.size() < 2) {
-            return points;
+            return new TreeSet<>();
         }
-        final byte[][] sorted = rows.toArray(new byte[0][]);
-        Arrays.sort(sorted, Arrays::compareUnsigned);
-        for (int j = 1; j <= n; j++) {
-            final int i = (int) ((long) j * sorted.length / (n + 1));
-            if (i <= 0 || i >= sorted.length) {
-                continue;
+        final List<byte[]> sorted = new ArrayList<>(rows);
+        sorted.sort(Arrays::compareUnsigned);
+        return sortedQuantiles(sorted, n);
+    }
+
+    private static NavigableSet<Text> sortedQuantiles(final List<byte[]> sorted, final int n) {
+        final NavigableSet<Text> points = new TreeSet<>();
+        final int count = Math.min(n, sorted.size() - 1);
+        for (int j = 1; j <= count; j++) {
+            final int i = (int) ((long) j * sorted.size() / (count + 1L));
+            if (i > 0) {
+                points.add(new Text(separator(sorted.get(i - 1), sorted.get(i))));
             }
-            points.add(new Text(separator(sorted[i - 1], sorted[i])));
         }
         return points;
     }

@@ -33,6 +33,7 @@ import org.tripatha.hbase.HBaseLabels;
 import org.tripatha.hbase.HBaseStoreProvider;
 import org.tripatha.store.EvalStatsMutations.CounterPolicy;
 import org.tripatha.store.StoreRdfConfiguration;
+import org.tripatha.store.index.text.TextAnalyzer;
 import org.tripatha.store.spi.Durability;
 import org.tripatha.loader.gen.EntityClass;
 import org.tripatha.loader.gen.EntityGenerator;
@@ -42,7 +43,7 @@ import org.tripatha.loader.gen.GenConfig;
 public final class LoaderOptions {
 
     public enum Command {
-        PREPARE("prepare"), LOAD("load"), BUILD("build"), REBUILD("rebuild"), COMPACT("compact"),
+        SPLIT_HOT("split-hot"), PREPARE("prepare"), LOAD("load"), BUILD("build"), REBUILD("rebuild"), COMPACT("compact"),
         DRY_RUN("dry-run"), VERIFY("verify"), DROP("drop"), CHECK("check"), LABELS("labels");
 
         private final String word;
@@ -61,7 +62,7 @@ public final class LoaderOptions {
                     return c;
                 }
             }
-            throw new IllegalArgumentException("unknown command '" + word + "' (prepare, load, build, rebuild, compact, dry-run, verify, drop, check, labels)");
+            throw new IllegalArgumentException("unknown command '" + word + "' (prepare, split-hot, load, build, rebuild, compact, dry-run, verify, drop, check, labels)");
         }
     }
 
@@ -78,7 +79,7 @@ public final class LoaderOptions {
             "commit-interval", "batch-memory-mb", "writer-threads", "max-latency", "writer-timeout", "durability",
             "max-rate", "report-interval", "progress-file", "splits", "tablet-size", "compression", "file-compression", "print", "link-mbps",
             "work-dir", "spill-memory-mb", "phase",
-            "counter-sample", "sample", "auths", "confirm");
+            "counter-sample", "sample", "auths", "confirm", "hot-predicate", "hot-term");
     /** Options that change the generated data: repeated in the commands printed by prepare. */
     private static final List<String> GENERATION = List.of("seed", "timestamp", "graphs", "default-graph-fraction", "labels",
             "labelled-fraction", "geo-scale", "polygon-fraction", "text-scale", "link-skew", "word-skew", "class-weights",
@@ -171,7 +172,8 @@ public final class LoaderOptions {
             throw new IllegalArgumentException("--table-prefix is required (there is no default, so nothing lands in a "
                     + "store by accident)");
         }
-        if ((command == Command.PREPARE || command == Command.LOAD || command == Command.VERIFY || command == Command.DRY_RUN)
+        if ((command == Command.PREPARE || command == Command.SPLIT_HOT
+                || command == Command.LOAD || command == Command.VERIFY || command == Command.DRY_RUN)
                 && !values.containsKey("entities") && !values.containsKey("triples")) {
             throw new IllegalArgumentException("give the dataset size with --triples or --entities");
         }
@@ -183,6 +185,22 @@ public final class LoaderOptions {
         }
         if (command == Command.DROP && !tablePrefix().equals(values.get("confirm"))) {
             throw new IllegalArgumentException("drop deletes every table of the prefix: confirm with --confirm " + tablePrefix());
+        }
+        if (command == Command.SPLIT_HOT) {
+            if (!backend.equals("accumulo") || tablePrefix().isBlank() || values.getOrDefault("hot-predicate", "").isBlank()) {
+                throw new IllegalArgumentException("split-hot needs Accumulo, --table-prefix and --hot-predicate");
+            }
+            if (given("hot-term") && (!textIndex() || TextAnalyzer.tokens(values.get("hot-term")).size() != 1)) {
+                throw new IllegalArgumentException("--hot-term requires --text-index and one indexed word");
+            }
+            if (given("splits") && (splits() < 1 || splits() > SplitPlanner.HOT_MAX_SPLITS)) {
+                throw new IllegalArgumentException("split-hot accepts --splits 1 to 3");
+            }
+            if (given("confirm") && !tablePrefix().equals(values.get("confirm"))) {
+                throw new IllegalArgumentException("--confirm must match --table-prefix");
+            }
+        } else if (given("hot-term") || given("hot-predicate")) {
+            throw new IllegalArgumentException("--hot-term and --hot-predicate are for split-hot only");
         }
         genConfig(); // fails early on bad generation options
     }
@@ -408,6 +426,14 @@ public final class LoaderOptions {
             }
         }
         return out;
+    }
+
+    String hotPredicate() {
+        return expand(values.get("hot-predicate"));
+    }
+
+    String hotTerm() {
+        return given("hot-term") ? TextAnalyzer.tokens(values.get("hot-term")).getFirst() : null;
     }
 
     private String expand(final String term) {
@@ -845,6 +871,7 @@ public final class LoaderOptions {
 
                 Commands:
                   dry-run   generate without a cluster: speed, bytes per triple, network ceiling, storage estimate
+                  split-hot preview splits for one predicate or text posting range on generated Accumulo data
                   prepare   once per dataset: create the tables, pre-split them, write the ontology and reference data
                   load      write the dataset (or this process's part of it); resumable with --resume
                   build     write it as sorted files and import them, bypassing the write path; resumable with --resume
@@ -909,6 +936,8 @@ public final class LoaderOptions {
                 Dry run: --print N (print the first statements)  --link-mbps 940  --counter-sample 20K
                          (entities whose counters are summed in full, to report what is stored; 0: none)
                 Verify:  --sample 1000  --auths A,B
+                Split-hot: --hot-predicate IRI [--hot-term WORD] [--splits 1..3] (default 3)
+                           Preview only unless --confirm <prefix> is supplied.
                 Drop:    --confirm <prefix>
 
                 Exit codes: 0 done, 1 failed or interrupted (resumable), 2 bad arguments or configuration.

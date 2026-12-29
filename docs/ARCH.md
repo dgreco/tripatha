@@ -2270,9 +2270,11 @@ So any process can generate any range of entities, and a rerun after a failure o
 
 `prepare` runs once, from one process, before any `load`:
 1. **One DAO `init`** creates the tables. The index tables are created together with the store, so the indexes start `READY` ([section 15.6](#156-index-lifecycle)). Several processes initializing at once could race, which is why only `prepare` does it.
-2. **`SplitPlanner` pre-splits every table**, so that writes spread over all servers from the first second ([section 20.6.3](#2063-splits-sized-for-1012-o2)):
+2. **`SplitPlanner` pre-splits every table**, so that writes spread over all servers from the first second ([section 20.6.3](#2063-tablet-sizing-and-hot-ranges-o2-o68a-o71)):
    - **The rows:** it samples 5,000 entities, serializes their rows with the same code as the DAO, takes quantiles of the rows each table would receive, and shortens each split point to the shortest prefix that still separates it from the previous row.
    - **How many:** each table's estimated size on disk (the sample's cell bytes, scaled to the dataset, over `--compression`, 7 by default) over `--tablet-size` (10 GB), and at least 4 tablets per server. `--splits N` asks for N everywhere. At 10^12 that is about 2,100 tablets per statement table.
+   - **Hot ranges (O71)**. Both the generator and Spark file input call `SplitPlanner.tableSplits`. In unhashed tables with at least four requested splits, it groups adjacent sample rows by predicate in `po` and by word and predicate in `text`. It keeps runs with at least four rows and at least 1% or 0.5% of the respective sample, skips prefixes containing a split, and spends the O68a budget largest first. The scan uses byte prefixes and retains only qualifying runs. Within-tablet file boundaries still use plain quantiles.
+   - **Existing generated Accumulo stores** can use [`split-hot`](../tripatha.loader/README.md#splitting-a-busy-range-in-an-existing-accumulo-store) to target one unsplit prefix, including less frequent terms selected from workload measurements. It verifies the dataset and indexes, regenerates keys locally and previews up to three cuts. Only explicit confirmation with the matching prefix enables `addSplits`. It checks live boundaries again before applying. No row format changes or reload are required.
    - **The backend's own threshold:** `TableAdmin.setTargetSize` makes `--tablet-size` the size at which the backend splits a tablet or region itself (Accumulo's `table.split.threshold`, HBase's `MAX_FILESIZE`), so tables don't split smaller as they grow. RocksDB doesn't split, and gets no split points.
    - **HBase splits in rounds:** each round splits every region holding planned points at its middle one, all at once, so n points take about log2(n) waits.
    - **The entity index** gets a tablet per shard.
@@ -2513,7 +2515,7 @@ Each optimization has a short tag, such as `O26`, by which the code, the commit 
 | **20.6** | **10^12 triples: loading** | | |
 | 20.6.1 | Counters summed before they are written; subject counters of 1 left out | O1 | [9.3](#93-counters-are-summed-before-they-are-written), [18.3](#183-load) |
 | 20.6.2 | HBase's counters summed by a coprocessor | | [BACKENDS-STUDY.md 3.8](../BACKENDS-STUDY.md#38-statistics-counters) |
-| 20.6.3 | Splits sized for 10^12 and hot-predicate `po` sub-splitting (`SplitPlanner`) | O2, O68a | [18.2](#182-prepare) |
+| 20.6.3 | Tablet sizing and hot predicate and term ranges (`SplitPlanner`) | O2, O68a, O71 | [18.2](#182-prepare) |
 | 20.6.4 | The bulk build | O3, O10 | [18.5](#185-build-the-bulk-build) |
 | 20.6.5 | Index rebuilds as a batch job | O5 | [18.6](#186-rebuild) |
 | 20.6.6 | The bulk build as a Spark job | O28 | [18.7](#187-the-spark-build) |
@@ -3762,7 +3764,7 @@ What a load sends, measured with the loader's `dry-run` at 10^12 with statistics
 
 **Modes:** `coprocessor` (the default) or `increment`, HBase's own increments, as a fallback. A table's descriptor decides, so every writer must be configured alike.
 
-#### 20.6.3 Splits sized for 10^12 and hot-predicate `po` sub-splitting (O2, O68a)
+#### 20.6.3 Tablet sizing and hot ranges (O2, O68a, O71)
 
 **The problem.** A new table has one tablet, so `prepare` pre-splits the tables before a load. It planned 4 tablets per server:
 - at 10^12 on 100 servers, tablets of about 50 GB, which Accumulo would then split during the load, at its 1 GB default, into some 160,000;
@@ -3775,8 +3777,19 @@ What a load sends, measured with the loader's `dry-run` at 10^12 with statistics
 - **The same size as the backend's own threshold** (`TableAdmin.setTargetSize`): Accumulo's `table.split.threshold`, HBase's `MAX_FILESIZE`. So tables don't split smaller as they grow. RocksDB doesn't split.
 - **HBase splits in rounds:** each round splits every region holding planned points at its middle one, all at once, so n points take about log2(n) waits: 40 points took 9 s on the test cluster.
 - **The progress file:** blocks are claimed in order, so it holds a watermark and the few blocks done above it, a few bytes at any size.
-- **Hot-predicate `po` sub-splitting (`O68a`):** global quantiles over `po` can leave an entire multi-million-row predicate (e.g. `geo:asWKT` at ~1.85% of 2B triples, `37M` rows) inside a single tablet, serializing `PredicateSliceStep` (`O7b`), `O63b`, and `IndexRebuild` `po`-scans onto one server. For unhashed `po` with `wanted >= 4`, `SplitPlanner.subSplitHotPredicates` adds up to `min(3, max(1, baseSplits / 8))` internal splits for each predicate holding `>= 1%` of `po` rows that received no global split, capped at `max(4, baseSplits / 2)` total extra splits (verified by `SplitPlannerTest.hotPredicatesInPoGetInternalSplits`).
+- **Hot-predicate `po` sub-splitting (`O68a`):** global quantiles over `po` can leave an entire multi-million-row predicate (e.g. `geo:asWKT` at ~1.85% of 2B triples, `37M` rows) inside a single tablet, serializing `PredicateSliceStep` (`O7b`), `O63b`, and `IndexRebuild` `po`-scans onto one server. For unhashed `po` with `wanted >= 4`, `SplitPlanner.tableSplits` adds up to `min(3, max(1, baseSplits / 8))` internal splits for each predicate holding `>= 1%` of `po` rows that received no global split, capped at `max(4, baseSplits / 2)` total extra splits (verified by `SplitPlannerTest.hotPredicatesInPoGetInternalSplits`).
 - **Sizes** take `T`, and `dry-run` reports the counter cells a load and a bulk build would store, per family.
+
+**Hot predicate and text ranges (O71).** On the 1,999,471,319-triple Accumulo store, each range below occupied one tablet. Both `b2b_po` and `b2b_text` had 32 tablets. The [existing-store preview](#182-prepare) chose three internal cuts per selected range using 20,000 generated entities and evaluated them on the next 20,000 random draws. Both terms use `rdfs:comment`. Explicit selection allows targeting a term such as `jimoord` below the automatic 0.5% threshold.
+
+| Range | Planning rows | Validation rows in one tablet | Projected rows across four tablets | Largest share |
+|---|---:|---:|---|---:|
+| `o:hasResult` | 3,589 | 3,552 | 942 / 903 / 860 / 847 | 26.5% |
+| `geo:asWKT` | 2,803 | 2,712 | 687 / 771 / 655 / 599 | 28.4% |
+| `gaick` | 2,173 | 2,159 | 559 / 533 / 562 / 505 | 26.0% |
+| `jimoord` | 110 | 115 | 37 / 27 / 27 / 24 | 32.2% |
+
+The live tables stayed unchanged. These figures estimate matching rows per tablet. They exclude other prefixes on the same tablets and give no guarantee of separate server placement or latency gains. Adding tablets costs metadata, balancing and scan setup. The small `jimoord` sample makes it the least certain estimate. On MiniAccumulo with 2,000 entities, the confirmed command split both `rdfs:label` and the `gaick` comment range across four tablets each. No tablet held more than 35% of either range. A repeat added no splits and the loader verified 300 entities. Measure a representative parallel scan before and after a single change once tablets have balanced.
 
 **The plan at 10^12** (both indexes, 50 servers): `spo`, `po` and `osp` 19 TB and 1,898 splits each; `eval` 49 TB and 4,911 (an upper bound); `text` 33 TB and 3,293; `geo` 1 TB and 101. That is about 2,100 tablets of 10 GB per statement table.
 

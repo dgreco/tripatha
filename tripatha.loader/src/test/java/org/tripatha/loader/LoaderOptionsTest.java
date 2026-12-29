@@ -44,6 +44,24 @@ class LoaderOptionsTest {
     }
 
     @Test
+    void hotSplitsRequireAnExplicitRangeAndMatchingConfirmation() {
+        final LoaderOptions preview = parse("split-hot", "--table-prefix", "x_", "--triples", "2B",
+                "--hot-predicate", "rdfs:comment", "--text-index", "--hot-term", "Gaick");
+        assertEquals("http://www.w3.org/2000/01/rdf-schema#comment", preview.hotPredicate());
+        assertEquals("gaick", preview.hotTerm());
+        assertFalse(preview.given("confirm"));
+        for (final String[] extra : List.of(new String[] {"--confirm", "other_"}, new String[] {"--splits", "4"},
+                new String[] {"--splits", "0"}, new String[] {"--hot-term", "two words", "--text-index"},
+                new String[] {"--hot-term", "word"}, new String[] {"--backend", "rocksdb", "--rocksdb-path", "db"})) {
+            final List<String> args = new ArrayList<>(List.of("split-hot", "--table-prefix", "x_", "--entities",
+                    "100", "--hot-predicate", "rdfs:comment"));
+            args.addAll(List.of(extra));
+            assertThrows(IllegalArgumentException.class, () -> parse(args.toArray(String[]::new)));
+        }
+        assertThrows(IllegalArgumentException.class, () -> parse("split-hot", "--table-prefix", "x_", "--entities", "100"));
+    }
+
+    @Test
     void defaults() {
         final LoaderOptions o = parse("load", "--table-prefix", "t_", "--entities", "1000");
         assertEquals(LoaderOptions.Command.LOAD, o.command);

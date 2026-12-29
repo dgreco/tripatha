@@ -188,6 +188,21 @@ WatDiv is the work of G. Aluç, O. Hartig, M. T. Özsu and K. Daudjee. When repo
 - **Some queries find nothing.** WatDiv picks a query's constants from its model's distributions, so some combinations don't occur in the data: at scale factor 100, every query of S3, S5 and S7 came back empty, on every engine.
 - It is built as C++14: its code uses `std::random_shuffle`, which C++17 removed.
 
+## Splitting a busy range in an existing Accumulo store
+
+Use `split-hot` for stores prepared with the Tripatha generator. Repeat the original dataset and index options so the loader can verify the fingerprint and index definitions. Choose a predicate for `po` or add a single word for `text`. Both examples only preview changes.
+
+```bash
+dataset=(--accumulo-properties "$CLIENT_PROPERTIES" --table-prefix b2b_ --triples 2B
+         --text-index --geo-index --entity-index --entity-shards 16)
+tripatha.loader/run.sh split-hot "${dataset[@]}" --hot-predicate o:hasResult
+tripatha.loader/run.sh split-hot "${dataset[@]}" --hot-predicate rdfs:comment --hot-term gaick
+```
+
+The preview shows the proposed split keys in hex and the projected distribution of matching rows. It reads store metadata and regenerates sample keys locally. Check that the dataset still reflects the workload. Concurrent updates and partial loads can make estimates inaccurate. For stores larger than 40,000 entities, the planner draws 20,000 entities for planning and another 20,000 for validation. Smaller stores use every generated entity. A plan needs at least 32 matching planning rows and a nonempty validation bucket for each proposed tablet.
+
+To apply a reviewed plan, repeat the command with `--confirm` followed by the exact table prefix. Use `--splits 1`, `2` or `3` (default) in both commands to set the maximum number of new boundaries. The command recomputes the plan, rechecks the live boundaries and skips ranges that already contain a split. An interrupted apply can leave a partial split. Inspect the tablets before doing further maintenance. Added splits persist and require no data reload. Check placement and compare representative queries after balancing, since several tablets can still share one server.
+
 ## Holding compactions during multi-part loads
 
 Add `--hold-compactions` to `prepare` on Accumulo or HBase. After the last import, run `tripatha.loader/run.sh compact` with the same connection options and `--table-prefix`. It releases Tripatha's holds and requests a major compaction on each table. Use `--no-wait` for submission only. HBase reports table activity, so an idle result cannot confirm that a particular request finished.

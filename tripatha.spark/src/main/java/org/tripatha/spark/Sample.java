@@ -82,9 +82,13 @@ final class Sample implements CellMaker.Sink {
         return bytes.getOrDefault(table, new long[1])[0] * scale;
     }
 
+    List<byte[]> sampledRows(final String table) {
+        return rows.getOrDefault(table, List.of());
+    }
+
     /** The sampled rows of a table, sorted as unsigned bytes. */
     List<byte[]> sortedRows(final String table) {
-        final List<byte[]> r = new ArrayList<>(rows.getOrDefault(table, List.of()));
+        final List<byte[]> r = new ArrayList<>(sampledRows(table));
         r.sort(Arrays::compareUnsigned);
         return r;
     }
