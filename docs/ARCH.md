@@ -1470,7 +1470,7 @@ The join then shows `algorithm: RyaBatchedJoin` in the plan. A chunk with a sing
    - **Such a group is also read on several threads** (O16, [section 20.2.4](#2024-more-lookups-in-flight-o16); `query.join.lookupthreads`; unset, `Capabilities.lookupThreads()`: 4 on RocksDB, 16 on Accumulo, 1 on HBase). Each key's cells come from its own range, so the patterns can be cut into chunks of at least `query.join.lookupthreadkeys` (256). A group keeps one pattern per range, its bound parts in the table's order, so no range is read by two chunks: keys of one range may differ in an object's type, in their graph condition (any graph, the default graph) or only in the creation time a `RyaStatement` keeps. A key asked for twice is answered once, and a chunk left empty is dropped.
      - With the endpoint's `tripatha.adaptive-lookups` (default `true`), `SparqlOperations` counts concurrent query evaluations through response streaming. At the start of each evaluation it caps this connection's lookup threads at the integer number of available processors divided by active queries, with a minimum of one. It releases the count on success, failure and cancellation. The setting does not resize a running query, change the shared store configuration or bound all JVM threads.
      - **Within each batch scanner** (O70, [section 20.2.10](#20210-adaptive-accumulo-batch-scanner-threads-o70)), `RyaStoreQueryEngine` marks ordinary and counted statement lookups in `ScanSpec` when `query.numthreads` is unset. Accumulo chooses the worker count after filtering ranges. Fewer than four ranges retain two threads. Four or more target four threads, rising to eight for at least 32 subject-first (`spo`) ranges. Other backends keep their previous thread counts. Adding the range-count iterator preserves the hint.
-     - Each `AccumuloStore` shares 48 extra workers across open adaptive scanners, enough for eight simultaneous batches to grow from two to eight. Each scanner tries to reserve the extra workers without waiting, falling back from eight to four to two as needed. Failed opens return the reservation immediately. A guarded close releases it even on cancellation or a close error. This bounds only the extra workers. An explicit `query.numthreads` (endpoint `tripatha.accumulo.scanner-threads`) skips adaptation and keeps its existing scope, including entity scans. Use `2` for the previous default.
+     - Each `AccumuloStore` shares 48 extra workers across open adaptive scanners, enough for eight simultaneous batches to grow from two to eight. Each scanner tries to reserve the extra workers without waiting, falling back from eight to four to two as needed. Failed opens return the reservation immediately. A guarded close releases it even on cancellation or a close error. This bounds only the extra workers. An explicit `query.numthreads` (endpoint `tripatha.accumulo.scanner-threads`) skips adaptation and keeps its existing scope, including entity scans. Use `2` for the previous default. For endpoints, compare fixed and adaptive settings at the expected concurrency with the O70b response checks in [section 20.2.10](#20210-adaptive-accumulo-batch-scanner-threads-o70).
      - The query thread reads the first chunk; pool threads read the others, each reading, decoding and matching into a map of its own, under the query's trace.
      - The query thread waits for every chunk before it returns or throws, so no scan outlives the call. It then merges the maps: each key's list comes from one chunk, in a single scan's order.
      - The size cap of step 5 counts every chunk's statements together.
@@ -2464,7 +2464,7 @@ Each optimization has a short tag, such as `O26`, by which the code, the commit 
 | 20.2.7 | Counted patterns: how many, not which | O26 | [13.8](#138-counted-patterns-a-matchs-number-not-its-statements) |
 | 20.2.8 | One range per subject (built, off) | O21 | [13.4](#134-keeping-the-answers-identical) |
 | 20.2.9 | Checking a required pattern before prefetch (off) | O38 | [13.5](#135-entity-prefetch-a-chain-of-joins-at-once) |
-| 20.2.10 | Adaptive Accumulo batch scanner threads | O70 | [13.4](#134-keeping-the-answers-identical) |
+| 20.2.10 | Adaptive Accumulo batch scanner threads | O70, O70b | [13.4](#134-keeping-the-answers-identical) |
 | **20.3** | **Reading only what the query needs** | | |
 | 20.3.1 | One table per pattern | | [7](#7-storage-layout), [8](#8-from-a-triple-pattern-to-a-range-scan) |
 | 20.3.2 | Statistics for the join order | | [11](#11-statistics-and-join-ordering) |
@@ -2852,6 +2852,16 @@ tripatha.loader/bench.sh --build --backend accumulo --accumulo-properties "$CLIE
   --variant previous:query.numthreads=2 --variant four:query.numthreads=4 \
   --variant eight:query.numthreads=8 --variant adaptive:
 ```
+
+**HTTP concurrency (O70b).** Three local read-only Spring Boot JVMs (12 active processors and 2,500 MiB heap each, result cache disabled) queried the same eight-server store. We ran one setting at a time, rotating both setting and client order over three rounds. Each trial used 64 warm-ups and 192 closed-loop requests, cycling through the first generated selective lookup, email, star, friends, chain, email-employer, unused and class queries. The `bench-http.py` driver checked columns and sorted TSV rows including duplicates against a common reference on every response (`--verify-results`). All 5,184 timed responses matched. Each cell gives total requests per second and pooled p95 latency in milliseconds.
+
+| Clients | Fixed 2 | Adaptive | Fixed 4 |
+|---:|---:|---:|---:|
+| 16 | 84.84 / 327 | 92.62 / 313 | 100.05 / 286 |
+| 32 | 102.70 / 542 | 105.21 / 544 | 106.80 / 568 |
+| 64 | 107.12 / 989 | 108.91 / 1,036 | 107.80 / 1,017 |
+
+At 16 clients, fixed four led in all three rounds. At 64 clients the throughput spread was under 2% and fixed two had the lowest pooled p95. An earlier two-round comparison at 64 gave 106 vs 112 requests/s for fixed two vs adaptive, both near 990 ms p95. Keep the existing worker budget. For this mix, moving from 32 to 64 clients nearly doubled p95 for little additional throughput. Test a concurrency limit near 32 before increasing scanner threads.
 
 ### 20.3 Reading only what the query needs
 

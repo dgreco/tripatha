@@ -54,19 +54,29 @@ class HttpBenchTest(unittest.TestCase):
     def test_trial_cycles_through_queries_and_excludes_warmup(self):
         endpoint = Mock()
         endpoint.measure.side_effect = lambda *args: (b"?x\na\n", time.perf_counter(), time.perf_counter())
-        args = SimpleNamespace(warmup=2, trace=False, requests=5, rate=0)
+        args = SimpleNamespace(verify_results=False, warmup=2, trace=False, requests=5, rate=0)
         ref = {"a": {"rows": 1}, "b": {"rows": 1}}
         samples, duration = bench["trial"](endpoint, {"a": b"x", "b": b"y"}, ref, 2, args)
         self.assertEqual(["a", "b", "a", "b", "a"], [row[1] for row in samples])
         self.assertEqual(7, endpoint.measure.call_count)
         self.assertGreater(duration, 0)
 
+    def test_verify_results_detects_changed_bindings_with_the_same_count(self):
+        ref = {"a": bench["signature"](b"?x\na\nb\n")}
+        for warmup in (0, 1):
+            with self.subTest(warmup=warmup):
+                endpoint = Mock()
+                endpoint.measure.return_value = (b"?x\na\na\n", 0, 0)
+                args = SimpleNamespace(verify_results=True, warmup=warmup, trace=False, requests=1, rate=0)
+                with self.assertRaisesRegex(ValueError, "Result signature changed for a"):
+                    bench["trial"](endpoint, {"a": b"x"}, ref, 1, args)
+
     def test_warmup_failure_releases_other_clients_and_closes_connections(self):
         endpoint = Mock()
         clients = [Mock(), Mock()]
         endpoint.connect.side_effect = clients
         endpoint.measure.return_value = (b"?x\n", 0, 0)
-        args = SimpleNamespace(warmup=1, trace=False, requests=2, rate=0)
+        args = SimpleNamespace(verify_results=False, warmup=1, trace=False, requests=2, rate=0)
         with self.assertRaisesRegex(ValueError, "during warm-up"):
             bench["trial"](endpoint, {"a": b"x"}, {"a": {"rows": 1}}, 2, args)
         for client in clients:
