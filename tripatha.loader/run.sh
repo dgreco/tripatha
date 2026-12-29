@@ -35,7 +35,9 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
-JAR="$HERE/target/tripatha.loader-1.1.5-SNAPSHOT.jar"
+# The loader inherits its version. Older executable jars and the Spark lib jar can coexist in target.
+version="$(awk -F '[<>]' '/<parent>/,/<\/parent>/ { if (/<version>/) { print $3; exit } }' "$HERE/pom.xml")"
+JAR="$HERE/target/tripatha.loader-$version.jar"
 
 build=false
 if [ "${1:-}" = "--build" ]; then

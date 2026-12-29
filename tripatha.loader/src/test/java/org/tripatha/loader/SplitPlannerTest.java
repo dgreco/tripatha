@@ -171,19 +171,46 @@ class SplitPlannerTest {
             poRows.add(b(String.format("urn:tiny\u0000obj%05d\u0000s%05d", i, i)));
         }
         final int baseSplits = 16;
-        final SortedSet<Text> points = SplitPlanner.quantiles(poRows, baseSplits);
+        SortedSet<Text> points = SplitPlanner.quantiles(poRows, baseSplits);
         final int before = points.size();
         assertEquals(0, countInternalSplits(points, "urn:hotA"));
         assertEquals(0, countInternalSplits(points, "urn:hotB"));
         final int hugeBefore = countInternalSplits(points, "urn:huge");
         assertTrue(hugeBefore > 0);
-        SplitPlanner.subSplitHotPredicates(poRows, points, baseSplits);
+        final StoreRdfConfiguration conf = new StoreRdfConfiguration();
+        conf.setTablePrefix("t_");
+        points = SplitPlanner.tableSplits(conf, "t_po", poRows, baseSplits);
         assertTrue(points.size() > before, "expected internal splits for hot predicates");
         assertTrue(points.size() <= before + Math.max(4, baseSplits / 2), "extra splits must respect budget");
         assertEquals(2, countInternalSplits(points, "urn:hotA"), "hotA should get min(3, 16/8)=2 internal splits");
         assertEquals(2, countInternalSplits(points, "urn:hotB"), "hotB should get min(3, 16/8)=2 internal splits");
         assertEquals(hugeBefore, countInternalSplits(points, "urn:huge"), "already-split predicate is untouched");
         assertEquals(0, countInternalSplits(points, "urn:tiny"), "tiny (<1%) must not be sub-split");
+    }
+
+    @Test
+    void textSplitsGroupByTermAndPredicateAndRespectTheBudget() {
+        final StoreRdfConfiguration conf = new StoreRdfConfiguration();
+        conf.setTablePrefix("t_");
+        final List<byte[]> rows = new ArrayList<>();
+        for (int i = 0; i < 10_000; i++) {
+            // The first four hot groups compete for two extra splits each. The two
+            // smaller groups sharing the word "a" are individually below 0.5%.
+            final String pair = i < 40 ? "a\0p" : i < 80 ? "a\0q" : i < 400 ? "b\0p" + i % 4
+                    : i < 460 ? "c\0p" : "z\0p";
+            rows.add(b(pair + "\0s" + i));
+        }
+        final SortedSet<Text> plan = SplitPlanner.tableSplits(conf, "t_text", rows, 16);
+        assertEquals(24, plan.size());
+        assertEquals(0, countInternalSplits(plan, "a"));
+        assertEquals(0, countInternalSplits(plan, "c"));
+        for (int i = 0; i < 4; i++) {
+            assertEquals(2, countInternalSplits(plan, "b\0p" + i));
+        }
+        assertEquals(SplitPlanner.quantiles(rows, 3), SplitPlanner.tableSplits(conf, "t_text", rows, 3));
+        assertEquals(SplitPlanner.quantiles(rows, 16), SplitPlanner.tableSplits(conf, "t_spo", rows, 16));
+        conf.setPrefixRowsWithHash(true);
+        assertEquals(SplitPlanner.quantiles(rows, 16), SplitPlanner.tableSplits(conf, "t_text", rows, 16));
     }
 
     private static int countInternalSplits(final SortedSet<Text> points, final String predicate) {

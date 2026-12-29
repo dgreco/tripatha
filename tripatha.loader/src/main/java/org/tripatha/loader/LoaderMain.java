@@ -87,6 +87,10 @@ public final class LoaderMain {
             }
             try (Store store = StoreFactory.open(o)) {
                 return switch (o.command) {
+                    case SPLIT_HOT -> {
+                        HotSplit.run(store, o, out);
+                        yield 0;
+                    }
                     case PREPARE -> {
                         Prepare.run(store, o, out);
                         yield 0;

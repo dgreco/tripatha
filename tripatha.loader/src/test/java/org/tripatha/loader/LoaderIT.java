@@ -186,6 +186,52 @@ class LoaderIT extends StoreITBase {
     }
 
     @Test
+    void splitHotPreviewsThenSplitsOnlyTheRequestedRange() {
+        assumeBackend("accumulo");
+        final Run init = run(env(), "prepare", dataset("--splits", "0", "--grant-auths"));
+        assertEquals(0, init.code(), init.all());
+        final Run loaded = run(env(), "load", load(0, 1));
+        assertEquals(0, loaded.code(), loaded.all());
+        final String prefix = getTablePrefix();
+        final Run mismatch = run(env(), "split-hot", dataset("--hot-predicate", "rdfs:label", "--seed", "8", "--confirm", prefix));
+        assertEquals(2, mismatch.code(), mismatch.all());
+        for (final boolean text : List.of(false, true)) {
+            final String table = prefix + (text ? "text" : "po");
+            final List<String> args = text ? dataset("--hot-predicate", "rdfs:comment", "--hot-term", "gaick")
+                    : dataset("--hot-predicate", "rdfs:label");
+            final Run preview = run(env(), "split-hot", args);
+            assertEquals(0, preview.code(), preview.all());
+            assertTrue(preview.out().contains("Proposed splits: 3"), preview.all());
+            assertEquals(0, getStore().tables().splitCount(table));
+            args.addAll(List.of("--confirm", prefix));
+            final Run apply = run(env(), "split-hot", args);
+            assertEquals(0, apply.code(), apply.all());
+            assertEquals(3, getStore().tables().splitCount(table));
+            final Run retry = run(env(), "split-hot", args);
+            assertEquals(0, retry.code(), retry.all());
+            assertTrue(retry.out().contains("already split"), retry.all());
+            assertEquals(3, getStore().tables().splitCount(table));
+            final String key = (text ? "gaick\0" : "") + "http://www.w3.org/2000/01/rdf-schema#" + (text ? "comment" : "label") + "\0";
+            final KeyRange range = KeyRange.prefix(key.getBytes(StandardCharsets.UTF_8));
+            final var cuts = new TreeSet<byte[]>(java.util.Arrays::compareUnsigned);
+            cuts.addAll(getStore().tables().splitRows(table, 4));
+            assertTrue(cuts.stream().allMatch(range::containsRow));
+            final int[] counts = new int[4];
+            try (CellScanner cells = getStore().scan(table, range, ScanSpec.of(Auths.of(AUTHS)))) {
+                while (cells.hasNext()) {
+                    counts[cuts.headSet(cells.next().row()).size()]++;
+                }
+            }
+            final int total = java.util.Arrays.stream(counts).sum();
+            assertTrue(total >= 32 && java.util.Arrays.stream(counts).max().orElseThrow() <= total * 0.35,
+                    java.util.Arrays.toString(counts));
+        }
+        assertEquals(0, getStore().tables().splitCount(prefix + "spo"));
+        final Run verified = run(env(), "verify", dataset("--auths", "A,B", "--sample", "300"));
+        assertEquals(0, verified.code(), verified.all());
+    }
+
+    @Test
     void compactReleasesAnExistingHoldThroughANewConnection() {
         final String table = getTablePrefix() + "spo";
         final var tables = getStore().tables();

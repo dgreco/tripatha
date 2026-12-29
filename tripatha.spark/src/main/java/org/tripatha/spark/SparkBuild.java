@@ -590,7 +590,7 @@ public final class SparkBuild {
                 final long bySize = Math.max(0, (long) Math.ceil(sample.bytes(table) / o.compression() / o.tabletSize()) - 1);
                 n = (int) Math.min(Integer.MAX_VALUE, Math.max(table.equals(t.getGeo()) ? floor / 2 : floor, bySize));
             }
-            final SortedSet<org.apache.hadoop.io.Text> points = SplitPlanner.quantiles(sample.sortedRows(table), n);
+            final SortedSet<org.apache.hadoop.io.Text> points = SplitPlanner.tableSplits(conf, table, sample.sampledRows(table), n);
             if (!points.isEmpty()) {
                 plan.put(table, points);
             }
