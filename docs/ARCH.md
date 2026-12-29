@@ -3789,7 +3789,22 @@ What a load sends, measured with the loader's `dry-run` at 10^12 with statistics
 | `gaick` | 2,173 | 2,159 | 559 / 533 / 562 / 505 | 26.0% |
 | `jimoord` | 110 | 115 | 37 / 27 / 27 / 24 | 32.2% |
 
-The live tables stayed unchanged. These figures estimate matching rows per tablet. They exclude other prefixes on the same tablets and give no guarantee of separate server placement or latency gains. Adding tablets costs metadata, balancing and scan setup. The small `jimoord` sample makes it the least certain estimate. On MiniAccumulo with 2,000 entities, the confirmed command split both `rdfs:label` and the `gaick` comment range across four tablets each. No tablet held more than 35% of either range. A repeat added no splits and the loader verified 300 entities. Measure a representative parallel scan before and after a single change once tablets have balanced.
+The preview left the live tables unchanged. These figures estimate matching rows per tablet. They exclude other prefixes on the same tablets and give no guarantee of separate server placement or latency gains. Adding tablets costs metadata, balancing and scan setup. The small `jimoord` sample makes it the least certain estimate. On MiniAccumulo with 2,000 entities, the confirmed command split both `rdfs:label` and the `gaick` comment range across four tablets each. No tablet held more than 35% of either range. A repeat added no splits and the loader verified 300 entities. Measure a representative parallel scan before and after a single change once tablets have balanced.
+
+**Live follow-up on 29 December 2026 (O71).** We applied only the three previewed `o:hasResult` boundaries. The full `b2b_po` split list gained exactly those keys, taking the table from 32 to 35 online tablets with 1,999,471,319 entries. The predicate moved from one tablet to four on three tablet servers across two hosts. Counting just this predicate in key order gave 11,916,581, 12,246,575, 12,425,067 and 11,499,939 rows. The largest share was 25.84%, close to the preview's 26.5%. The other three ranges were left alone.
+
+| Operation on 48,088,162 matching rows | One tablet | Four tablets | Speedup |
+|---|---:|---:|---:|
+| Server-side `Store.countRanges` over the predicate prefix, median | 51.380 s | 25.630 s | 2.00× |
+| SPARQL through Sail, one completed run per layout | 255.974 s | 69.763 s | 3.67× |
+
+```sparql
+SELECT ?v (COUNT(*) AS ?n) WHERE {
+  ?s <urn:tripatha-gen:o#hasResult> ?v
+} GROUP BY ?v
+```
+
+The counter used four batch scanner threads, one warm-up and three timed runs per layout. Before the split the timed runs took 51.380, 51.356 and 51.674 seconds. Afterward they took 25.618, 25.630 and 25.643 seconds. The SPARQL client used four merge slices, inference disabled and no HTTP layer. The first baseline attempt hit the 240-second client timeout. Both completed runs used a 480-second limit and included reading all results. All 13,439 object and count pairs matched after sorting. The SPARQL comparison is a single pair with uncontrolled cache state. Other query shapes and server placements may see different gains.
 
 **The plan at 10^12** (both indexes, 50 servers): `spo`, `po` and `osp` 19 TB and 1,898 splits each; `eval` 49 TB and 4,911 (an upper bound); `text` 33 TB and 3,293; `geo` 1 TB and 101. That is about 2,100 tablets of 10 GB per statement table.
 
