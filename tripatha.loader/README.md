@@ -308,7 +308,7 @@ Account for these extra executions when planning a large run.
 | File in the new run directory | Contents |
 | --- | --- |
 | `report.md`, `results.csv` | Check outcome in Markdown, p50 and p90 latency, CPU, scans, ranges and cells in both formats |
-| `strategies.csv` | Settings after applying backend defaults, including merge ratio, lookup threads and prefetch |
+| `strategies.csv` | Settings after applying backend defaults, including merge ratio, lookup threads and prefetch. The `scanner_threads` column records an explicit `query.numthreads` value or `backend` for the backend policy (adaptive on Accumulo statement lookups). |
 | `samples.csv` | Wall time, CPU, row count and execution position of every timed sample |
 | `plans.txt` | Estimates, strategy decisions, optimized trees and storage counts for the first timed input |
 | `checks.csv`, `*.rq` | Replayed query texts, input and answer digests, row counts, trace digests and pass/fail status |

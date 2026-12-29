@@ -137,6 +137,9 @@ public class RyaStoreConfiguration {
         conf.setInfer(props.inference());
         conf.setUseStats(props.stats());
         conf.setMaintainStats(props.stats());
+        if ("accumulo".equals(props.backend()) && props.accumulo().scannerThreads() != null) {
+            conf.setNumThreads(props.accumulo().scannerThreads());
+        }
         conf.setJoinBatchSize(props.joinBatchSize());
         conf.setJoinEntityPrefetch(props.entityPrefetch());
         conf.setJoinCostBasedPrefetch(props.costBasedPrefetch());

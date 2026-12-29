@@ -118,6 +118,8 @@ public record RyaProperties(
                     Assert.hasText(accumulo.user(), "tripatha.accumulo.user must be set");
                     Assert.hasText(accumulo.password(), "tripatha.accumulo.password must be set");
                 }
+                Assert.isTrue(accumulo.scannerThreads() == null || accumulo.scannerThreads() > 0,
+                        "tripatha.accumulo.scanner-threads must be positive");
                 final String consistency = accumulo.scanConsistency() == null ? "immediate" : accumulo.scanConsistency().trim();
                 Assert.isTrue("immediate".equalsIgnoreCase(consistency) || "eventual".equalsIgnoreCase(consistency),
                         "tripatha.accumulo.scan-consistency must be immediate or eventual");
@@ -155,6 +157,7 @@ public record RyaProperties(
      * Either {@code clientProperties} (path to an {@code accumulo-client.properties} file) or
      * instance, ZooKeepers, user and password, plus optional {@code scanConsistency} ({@code immediate}
      * by default, or {@code eventual} to route reads to Accumulo 2.1 ScanServers).
+     * Set {@code scannerThreads} to pin query.numthreads instead of adapting lookup batches.
      */
     public record Accumulo(
             String clientProperties,
@@ -162,7 +165,8 @@ public record RyaProperties(
             String zookeepers,
             String user,
             String password,
-            @DefaultValue("immediate") String scanConsistency) {
+            @DefaultValue("immediate") String scanConsistency,
+            Integer scannerThreads) {
     }
 
     /**

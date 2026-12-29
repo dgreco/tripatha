@@ -26,6 +26,11 @@ import java.util.regex.Pattern;
  */
 public final class ScanSpec {
 
+    /** Only ordinary batched lookups with no explicit thread count may use backend tuning. */
+    public enum Parallelism {
+        FIXED, SUBJECT_LOOKUP, OTHER_LOOKUP
+    }
+
     /** One column: a family and a qualifier. */
     public record Column(byte[] family, byte[] qualifier) {
     }
@@ -40,6 +45,7 @@ public final class ScanSpec {
     private final Long maxTimestamp;
     private final Integer batchSize;
     private final int threads;
+    private final Parallelism parallelism;
     private final List<ServerIterator> iterators;
     private final StoreSnapshot snapshot;
 
@@ -54,6 +60,7 @@ public final class ScanSpec {
         this.maxTimestamp = b.maxTimestamp;
         this.batchSize = b.batchSize;
         this.threads = b.threads;
+        this.parallelism = b.parallelism;
         this.iterators = List.copyOf(b.iterators);
         this.snapshot = b.snapshot;
     }
@@ -134,6 +141,11 @@ public final class ScanSpec {
         return threads;
     }
 
+    /** Backends without an adaptive policy always use {@link #threads()}. */
+    public Parallelism parallelism() {
+        return parallelism;
+    }
+
     /** Extra server-side iterators (backends with {@link Capabilities#scanIterators()} only). */
     public List<ServerIterator> iterators() {
         return iterators;
@@ -155,6 +167,7 @@ public final class ScanSpec {
         b.maxTimestamp = maxTimestamp;
         b.batchSize = batchSize;
         b.threads = threads;
+        b.parallelism = parallelism;
         b.iterators.addAll(iterators);
         b.snapshot = snapshot;
         return b;
@@ -172,6 +185,7 @@ public final class ScanSpec {
         private Long maxTimestamp;
         private Integer batchSize;
         private int threads = 4;
+        private Parallelism parallelism = Parallelism.FIXED;
         private final List<ServerIterator> iterators = new ArrayList<>();
         private StoreSnapshot snapshot;
 
@@ -217,6 +231,14 @@ public final class ScanSpec {
 
         public Builder threads(final int n) {
             this.threads = n;
+            this.parallelism = Parallelism.FIXED;
+            return this;
+        }
+
+        /** A subject-first batch can span more tablets than lookups under one predicate. */
+        public Builder lookupThreads(final int fallback, final boolean subjectFirst) {
+            this.threads = fallback;
+            this.parallelism = subjectFirst ? Parallelism.SUBJECT_LOOKUP : Parallelism.OTHER_LOOKUP;
             return this;
         }
 

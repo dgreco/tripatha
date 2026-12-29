@@ -23,15 +23,22 @@ import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.stream.IntStream;
 
 import org.apache.accumulo.core.client.AccumuloClient;
 import org.apache.accumulo.core.client.BatchDeleter;
 import org.apache.accumulo.core.client.BatchScanner;
 import org.apache.accumulo.core.client.Scanner;
 import org.apache.accumulo.core.client.ScannerBase;
+import org.apache.accumulo.core.client.admin.TableOperations;
 import org.junit.jupiter.api.Test;
 
+import org.tripatha.api.domain.RyaIRI;
+import org.tripatha.api.domain.RyaStatement;
+import org.tripatha.store.StoreRdfConfiguration;
+import org.tripatha.store.query.RyaStoreQueryEngine;
 import org.tripatha.store.spi.Auths;
+import org.tripatha.store.spi.CellScanner;
 import org.tripatha.store.spi.KeyRange;
 import org.tripatha.store.spi.ScanSpec;
 import org.tripatha.store.spi.TableKind;
@@ -120,6 +127,97 @@ public class AccumuloStoreTest {
         eventual.scan("rya_txlog", KeyRange.all(), ScanSpec.of(Auths.NONE)).close();
         eventual.batchScan("rya_txlog", List.of(KeyRange.all()), ScanSpec.of(Auths.NONE)).close();
         assertEquals(List.of("Scanner:EVENTUAL", "BatchScanner:EVENTUAL", "BatchScanner:EVENTUAL"), calls);
+    }
+
+    /** Capture the thread count at the client boundary, including the counted lookup path. */
+    private static final class Scanners {
+        final List<Integer> threads = new ArrayList<>();
+        boolean failOpen;
+        boolean failClose;
+
+        final AccumuloStore store = AccumuloStore.wrap((AccumuloClient) Proxy.newProxyInstance(
+                AccumuloClient.class.getClassLoader(), new Class<?>[] {AccumuloClient.class},
+                (client, method, args) -> {
+                    if (method.getName().equals("tableOperations")) {
+                        return Proxy.newProxyInstance(TableOperations.class.getClassLoader(), new Class<?>[] {TableOperations.class},
+                                (ops, call, params) -> switch (call.getName()) {
+                                    case "exists", "testClassLoad" -> true;
+                                    default -> throw new AssertionError(call);
+                                });
+                    }
+                    if (!method.getName().equals("createBatchScanner")) {
+                        throw new AssertionError(method);
+                    }
+                    threads.add((Integer) args[2]);
+                    return Proxy.newProxyInstance(BatchScanner.class.getClassLoader(), new Class<?>[] {BatchScanner.class},
+                            (scanner, op, params) -> {
+                                if (op.getName().equals("iterator")) {
+                                    if (failOpen) {
+                                        throw new IllegalStateException("iterator failed");
+                                    }
+                                    return Collections.emptyIterator();
+                                }
+                                if (op.getName().equals("close") && failClose) {
+                                    throw new IllegalStateException("close failed");
+                                }
+                                return null;
+                            });
+                }));
+    }
+
+    @Test
+    public void lookupBatchesAdaptByLayoutAndSizeUnlessPinned() {
+        final Scanners scanners = new Scanners();
+        final StoreRdfConfiguration conf = new StoreRdfConfiguration();
+        final RyaStoreQueryEngine engine = new RyaStoreQueryEngine(scanners.store, conf);
+        final var pred = new RyaIRI("urn:p");
+        final var subjects = IntStream.range(0, 32)
+                .mapToObj(i -> new RyaStatement(new RyaIRI("urn:s" + i), pred, null)).toList();
+        final var objects = IntStream.range(0, 32)
+                .mapToObj(i -> new RyaStatement(null, pred, new RyaIRI("urn:o" + i))).toList();
+        engine.batchQuery(subjects.subList(0, 3), conf).close();
+        engine.batchQuery(subjects.subList(0, 4), conf).close();
+        engine.batchQuery(subjects.subList(0, 31), conf).close();
+        engine.batchQuery(subjects, conf).close();
+        engine.batchQuery(objects, conf).close();
+        engine.countBatch(subjects, conf);
+        conf.setNumThreads(2);
+        engine.batchQuery(subjects, conf).close();
+        engine.countBatch(subjects, conf);
+        conf.setNumThreads(7);
+        engine.batchQuery(objects, conf).close();
+        assertEquals(List.of(2, 4, 4, 8, 4, 8, 2, 2, 7), scanners.threads);
+    }
+
+    @Test
+    public void extraLookupWorkersAreBoundedAndReleasedOnFailuresAndRepeatedClose() {
+        final Scanners scanners = new Scanners();
+        final var ranges = IntStream.range(0, 32).mapToObj(i -> KeyRange.row(new byte[] {(byte) i})).toList();
+        final ScanSpec lookup = ScanSpec.builder(Auths.NONE).lookupThreads(2, true).build();
+        final var open = new ArrayList<CellScanner>();
+        try {
+            for (int i = 0; i < 7; i++) {
+                open.add(scanners.store.batchScan("t", ranges, lookup));
+            }
+            scanners.failOpen = true;
+            assertThrows(IllegalStateException.class, () -> scanners.store.batchScan("t", ranges, lookup));
+            scanners.failOpen = false;
+            final CellScanner broken = scanners.store.batchScan("t", ranges, lookup);
+            scanners.failClose = true;
+            assertThrows(IllegalStateException.class, broken::close);
+            scanners.failClose = false;
+            final CellScanner last = scanners.store.batchScan("t", ranges, lookup);
+            scanners.store.batchScan("t", ranges, lookup).close();
+            scanners.store.batchScan("t", ranges, lookup.toBuilder().threads(5).build()).close();
+            last.close();
+            last.close();
+            open.add(scanners.store.batchScan("t", ranges, lookup));
+            scanners.store.batchScan("t", ranges, lookup).close();
+            assertEquals(Collections.nCopies(10, 8), scanners.threads.subList(0, 10));
+            assertEquals(List.of(2, 5, 8, 2), scanners.threads.subList(10, 14));
+        } finally {
+            open.forEach(CellScanner::close);
+        }
     }
 
     @Test

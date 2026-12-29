@@ -116,6 +116,7 @@ helm install tripatha ./deploy/helm/tripatha \
 - Distributed horizontal scale across tablet servers (tested up to 1B+ triples, designed toward 10^12).
 - Configure via `--tripatha.accumulo.client-properties=/path/to/accumulo-client.properties` or explicit flags (`--tripatha.accumulo.instance`, `--tripatha.accumulo.zookeepers`, `--tripatha.accumulo.user`, and `TRIPATHA_ACCUMULO_PASSWORD` env var).
 - Optional `--tripatha.accumulo.scan-consistency=eventual` routes reads to Accumulo 2.1 ScanServers.
+- Accumulo automatically uses up to eight scanner threads for large subject lookups and up to four for other lookup batches. To pin the query scanner count, set `--tripatha.accumulo.scanner-threads=4` (or `2` for the previous default). This also works with a client properties file. The separate `tripatha.join-lookup-threads` setting controls how Tripatha divides large batches into chunks.
 - Deploy `tripatha.accumulo.iterators` onto tablet servers for server-side entity-index intersection (`O23`) and range counting (`O26`).
 
 ### 2.3 Apache HBase 2.6 / 3.0 (`--tripatha.backend=hbase`)
