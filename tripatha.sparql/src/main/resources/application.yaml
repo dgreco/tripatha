@@ -43,8 +43,8 @@ server:
 
 tripatha:
   accumulo:
-    # Path to an accumulo-client.properties file (tripatha.loader/configure.sh writes one). If set, the
-    # settings below are ignored, except the password when the file has no auth.token.
+    # A client properties file overrides instance, zookeepers and user. The password below
+    # is used when the file has no auth.token.
     client-properties:
     instance: accumulo
     zookeepers: localhost:2181
@@ -53,6 +53,8 @@ tripatha:
     password:
     # Read scan consistency: immediate (default, tablet servers) or eventual (Accumulo 2.1 ScanServers).
     scan-consistency: immediate
+    # Fixed query scanner threads (omit for adaptive lookups, set 2 for the previous default).
+    # scanner-threads: 4
   # With tripatha.backend=rocksdb: the directory of the store. One process at a time can open it.
   rocksdb:
     path:

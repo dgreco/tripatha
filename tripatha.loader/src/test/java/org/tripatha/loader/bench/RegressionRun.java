@@ -26,6 +26,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.function.Function;
 
+import org.tripatha.api.RdfCloudTripleStoreConfiguration;
 import org.tripatha.loader.bench.JoinBench.Query;
 import org.tripatha.loader.bench.JoinBench.Result;
 import org.tripatha.loader.bench.JoinBench.Settings;
@@ -83,17 +84,19 @@ final class RegressionRun {
         Files.writeString(directory.resolve("samples.csv"), "query,variant,run,position,rows,wall_ms,cpu_ms,jvm_cpu_ms\n");
         Files.writeString(directory.resolve("strategies.csv"), "variant,batch_size,entity_prefetch,cost_based_prefetch,"
                 + "merge_ratio,merge_single,merge_slices,lookup_threads,prefetch_ahead,entity_index,entity_shards,"
-                + "server_intersection,statistics,histograms,range_count_cap\n");
+                + "server_intersection,statistics,histograms,range_count_cap,scanner_threads\n");
     }
 
     /** Capture the effective backend defaults after RyaSailFactory has applied them. */
     void strategy(final Variant variant, final StoreRdfConfiguration conf) throws IOException {
         Files.writeString(directory.resolve("strategies.csv"), String.format(Locale.ROOT,
-                "%s,%d,%b,%b,%s,%d,%d,%d,%b,%b,%d,%b,%b,%b,%d%n", variant.name(), conf.getJoinBatchSize(),
+                "%s,%d,%b,%b,%s,%d,%d,%d,%b,%b,%d,%b,%b,%b,%d,%s%n", variant.name(), conf.getJoinBatchSize(),
                 conf.isJoinEntityPrefetch(), conf.isJoinCostBasedPrefetch(), conf.getJoinMergeRatio(),
                 conf.getJoinMergeSingle(), conf.getJoinMergeSlices(), conf.getJoinLookupThreads(),
                 conf.isJoinPrefetchAhead(), conf.isEntityIndex(), conf.getEntityIndexShards(), conf.isEntityIndexServers(),
-                conf.isUseStats(), conf.isValueRangeHistograms(), conf.getValueRangeCount()), StandardOpenOption.APPEND);
+                conf.isUseStats(), conf.isValueRangeHistograms(), conf.getValueRangeCount(),
+                conf.get(RdfCloudTripleStoreConfiguration.CONF_NUM_THREADS) == null ? "backend" : conf.getNumThreads()),
+                StandardOpenOption.APPEND);
     }
 
     Map<String, Double> baselineTimes() {

@@ -37,6 +37,7 @@ import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import com.google.common.base.Preconditions;
 import com.google.common.primitives.Bytes;
 
+import org.tripatha.api.RdfCloudTripleStoreConfiguration;
 import org.tripatha.api.RdfCloudTripleStoreConstants;
 import org.tripatha.api.RdfCloudTripleStoreConstants.TABLE_LAYOUT;
 import org.tripatha.api.RdfCloudTripleStoreUtils;
@@ -989,7 +990,7 @@ public class RyaStoreQueryEngine implements RyaQueryEngine<StoreRdfConfiguration
                     + (patterns == 1 ? "" : "s") + " on " + batchLayout);
             try {
                 if (ranges.size() > conf.getMaxRangesForScanner()) {
-                    final ScanSpec spec = spec(context, null, regex, null, conf, null).toBuilder().threads(numThreads(conf)).build();
+                    final ScanSpec spec = lookupSpec(context, regex, conf, layout);
                     return limit(new RyaStatementCellIterator(layout, ryaContext, store.batchScan(table, ranges, spec)), conf);
                 }
                 final ScanSpec spec = spec(context, null, regex, null, conf, null);
@@ -1073,7 +1074,7 @@ public class RyaStoreQueryEngine implements RyaQueryEngine<StoreRdfConfiguration
             }
             final TripleRowRegex regex = strategy.buildRegex(conf.getRegexSubject(), conf.getRegexPredicate(),
                     conf.getRegexObject(), null, null);
-            final ScanSpec spec = spec(context, null, regex, null, conf, null).toBuilder().threads(numThreads(conf)).build();
+            final ScanSpec spec = lookupSpec(context, regex, conf, layout);
             final TABLE_LAYOUT counted = layout;
             try (StoreTrace.Reason why = StoreTrace.reason(() -> "counted lookup of " + ranges.size() + " pattern"
                     + (ranges.size() == 1 ? "" : "s") + " on " + counted)) {
@@ -1139,6 +1140,16 @@ public class RyaStoreQueryEngine implements RyaQueryEngine<StoreRdfConfiguration
             iter.setMaxResults(maxResults);
         }
         return iter;
+    }
+
+    private static ScanSpec lookupSpec(final RyaIRI context, final TripleRowRegex regex,
+            final StoreRdfConfiguration conf, final TABLE_LAYOUT layout) {
+        final ScanSpec.Builder builder = spec(context, null, regex, null, conf, null).toBuilder();
+        final int threads = numThreads(conf);
+        if (conf.get(RdfCloudTripleStoreConfiguration.CONF_NUM_THREADS) == null) {
+            return builder.lookupThreads(threads, layout == TABLE_LAYOUT.SPO).build();
+        }
+        return builder.threads(threads).build();
     }
 
     private static int numThreads(final StoreRdfConfiguration conf) {

@@ -28,6 +28,7 @@ import java.util.Optional;
 import java.util.SortedSet;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 
@@ -381,23 +382,46 @@ public final class AccumuloStore implements Store {
         return TracedScans.open("BatchScanner", table, ranges, spec, describe(iterators), () -> batchScanner(table, ranges, spec, iterators));
     }
 
+    // O70: allow eight simultaneous subject batches to grow from two to eight workers.
+    // Extra workers are shared across queries, prefetch windows and O16 chunks on this store.
+    private final Semaphore extraLookupThreads = new Semaphore(8 * (8 - 2));
+
+    private int reserveLookupThreads(final ScanSpec spec, final int ranges) {
+        if (spec.parallelism() == ScanSpec.Parallelism.FIXED || ranges < 4) {
+            return 0;
+        }
+        if (spec.parallelism() == ScanSpec.Parallelism.SUBJECT_LOOKUP && ranges >= 32
+                && spec.threads() < 8 && extraLookupThreads.tryAcquire(8 - spec.threads())) {
+            return 8 - spec.threads();
+        }
+        return spec.threads() < 4 && extraLookupThreads.tryAcquire(4 - spec.threads()) ? 4 - spec.threads() : 0;
+    }
+
     private CellScanner batchScanner(final String table, final List<KeyRange> ranges, final ScanSpec spec,
             final List<IteratorSetting> iterators) {
+        final int extra = reserveLookupThreads(spec, ranges.size());
+        boolean opened = false;
         try {
-            final BatchScanner scanner = client.createBatchScanner(table, authorizations(spec.auths()), spec.threads());
+            final BatchScanner scanner = client.createBatchScanner(table, authorizations(spec.auths()), spec.threads() + extra);
             try {
                 if (consistencyLevel != ScannerBase.ConsistencyLevel.IMMEDIATE && !table.endsWith("txlog")) {
                     scanner.setConsistencyLevel(consistencyLevel);
                 }
                 scanner.setRanges(toRanges(ranges));
                 configure(scanner, spec, iterators);
-                return new Cells(scanner, scanner.iterator());
-            } catch (final RuntimeException e) {
+                final Cells cells = new Cells(scanner, scanner.iterator(), extra);
+                opened = true;
+                return cells;
+            } catch (final RuntimeException | Error e) {
                 scanner.close();
                 throw e;
             }
         } catch (final TableNotFoundException e) {
             throw new RyaDAOException(e);
+        } finally {
+            if (!opened && extra > 0) {
+                extraLookupThreads.release(extra);
+            }
         }
     }
 
@@ -726,7 +750,7 @@ public final class AccumuloStore implements Store {
     }
 
     /** The cells of a scanner; closing it closes the scanner. */
-    private static final class Cells implements CellScanner {
+    private final class Cells implements CellScanner {
         static final CellScanner EMPTY = new CellScanner() {
             @Override
             public boolean hasNext() {
@@ -746,7 +770,14 @@ public final class AccumuloStore implements Store {
         private final ScannerBase scanner;
         private final java.util.Iterator<Entry<Key, Value>> entries;
 
+        private final int extra;
+
         Cells(final ScannerBase scanner, final java.util.Iterator<Entry<Key, Value>> entries) {
+            this(scanner, entries, 0);
+        }
+
+        Cells(final ScannerBase scanner, final java.util.Iterator<Entry<Key, Value>> entries, final int extra) {
+            this.extra = extra;
             this.scanner = scanner;
             this.entries = entries;
         }
@@ -767,7 +798,14 @@ public final class AccumuloStore implements Store {
 
         @Override
         public void close() {
-            scanner.close();
+            // TracedScans guards the underlying close, including cross-thread cancellation.
+            try {
+                scanner.close();
+            } finally {
+                if (extra > 0) {
+                    extraLookupThreads.release(extra);
+                }
+            }
         }
     }
 

@@ -31,6 +31,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.tripatha.loader.bench.JoinBench.Query;
 import org.tripatha.loader.bench.JoinBench.Result;
 import org.tripatha.loader.bench.JoinBench.Settings;
+import org.tripatha.store.StoreRdfConfiguration;
 import org.tripatha.store.trace.StoreTrace;
 
 class RegressionRunTest {
@@ -55,6 +56,19 @@ class RegressionRunTest {
                 new String[] {"--regression", "--baseline", "one", "--max-slowdown-pct", "NaN"})) {
             assertThrows(IllegalArgumentException.class, () -> Settings.parse(args));
         }
+    }
+
+    @Test
+    void strategiesDistinguishBackendPolicyFromExplicitTwoThreads() throws IOException {
+        final var run = new RegressionRun(PAIR, root, "dataset");
+        final var conf = new StoreRdfConfiguration();
+        run.strategy(PAIR.variants().getFirst(), conf);
+        conf.setNumThreads(2);
+        run.strategy(PAIR.variants().getLast(), conf);
+        final var lines = Files.readAllLines(root.resolve("strategies.csv"));
+        assertTrue(lines.get(0).endsWith(",scanner_threads"));
+        assertTrue(lines.get(1).endsWith(",backend"));
+        assertTrue(lines.get(2).endsWith(",2"));
     }
 
     @Test

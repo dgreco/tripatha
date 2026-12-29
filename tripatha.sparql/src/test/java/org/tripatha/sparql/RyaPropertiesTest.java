@@ -83,6 +83,22 @@ class RyaPropertiesTest {
     }
 
     @Test
+    void accumuloScannerThreadsAreOptionalAndIndependentOfJoinChunks() {
+        final String client = "tripatha.accumulo.client-properties";
+        final String key = "tripatha.accumulo.scanner-threads";
+        final var wiring = new RyaStoreConfiguration();
+        final var defaults = wiring.ryaConfiguration(bind(Map.of(client, "client.properties")));
+        assertNull(defaults.get("query.numthreads"));
+        final var fixed = wiring.ryaConfiguration(bind(Map.of(client, "client.properties", key, "2",
+                "tripatha.join-lookup-threads", "7")));
+        assertEquals("2", fixed.get("query.numthreads"));
+        assertEquals(7, fixed.getJoinLookupThreads());
+        assertThrows(BindException.class, () -> bind(Map.of(client, "client.properties", key, "0")));
+        final var hbase = wiring.ryaConfiguration(bind(Map.of("tripatha.backend", "hbase", key, "8")));
+        assertNull(hbase.get("query.numthreads"));
+    }
+
+    @Test
     void rocksdbBlockCacheMbBindsAndForwardsToStoreSettings() {
         final RyaProperties defaults = bind(Map.of("tripatha.backend", "rocksdb", "tripatha.rocksdb.path", "example"));
         assertNull(defaults.rocksdb().blockCacheMb());

@@ -1469,6 +1469,8 @@ The join then shows `algorithm: RyaBatchedJoin` in the plan. A chunk with a sing
    - Subject ranges (step 4) overlap the keys they stand for, so a group read that way keeps the check.
    - **Such a group is also read on several threads** (O16, [section 20.2.4](#2024-more-lookups-in-flight-o16); `query.join.lookupthreads`; unset, `Capabilities.lookupThreads()`: 4 on RocksDB, 16 on Accumulo, 1 on HBase). Each key's cells come from its own range, so the patterns can be cut into chunks of at least `query.join.lookupthreadkeys` (256). A group keeps one pattern per range, its bound parts in the table's order, so no range is read by two chunks: keys of one range may differ in an object's type, in their graph condition (any graph, the default graph) or only in the creation time a `RyaStatement` keeps. A key asked for twice is answered once, and a chunk left empty is dropped.
      - With the endpoint's `tripatha.adaptive-lookups` (default `true`), `SparqlOperations` counts concurrent query evaluations through response streaming. At the start of each evaluation it caps this connection's lookup threads at the integer number of available processors divided by active queries, with a minimum of one. It releases the count on success, failure and cancellation. The setting does not resize a running query, change the shared store configuration or bound all JVM threads.
+     - **Within each batch scanner** (O70, [section 20.2.10](#20210-adaptive-accumulo-batch-scanner-threads-o70)), `RyaStoreQueryEngine` marks ordinary and counted statement lookups in `ScanSpec` when `query.numthreads` is unset. Accumulo chooses the worker count after filtering ranges. Fewer than four ranges retain two threads. Four or more target four threads, rising to eight for at least 32 subject-first (`spo`) ranges. Other backends keep their previous thread counts. Adding the range-count iterator preserves the hint.
+     - Each `AccumuloStore` shares 48 extra workers across open adaptive scanners, enough for eight simultaneous batches to grow from two to eight. Each scanner tries to reserve the extra workers without waiting, falling back from eight to four to two as needed. Failed opens return the reservation immediately. A guarded close releases it even on cancellation or a close error. This bounds only the extra workers. An explicit `query.numthreads` (endpoint `tripatha.accumulo.scanner-threads`) skips adaptation and keeps its existing scope, including entity scans. Use `2` for the previous default.
      - The query thread reads the first chunk; pool threads read the others, each reading, decoding and matching into a map of its own, under the query's trace.
      - The query thread waits for every chunk before it returns or throws, so no scan outlives the call. It then merges the maps: each key's list comes from one chunk, in a single scan's order.
      - The size cap of step 5 counts every chunk's statements together.
@@ -2462,6 +2464,7 @@ Each optimization has a short tag, such as `O26`, by which the code, the commit 
 | 20.2.7 | Counted patterns: how many, not which | O26 | [13.8](#138-counted-patterns-a-matchs-number-not-its-statements) |
 | 20.2.8 | One range per subject (built, off) | O21 | [13.4](#134-keeping-the-answers-identical) |
 | 20.2.9 | Checking a required pattern before prefetch (off) | O38 | [13.5](#135-entity-prefetch-a-chain-of-joins-at-once) |
+| 20.2.10 | Adaptive Accumulo batch scanner threads | O70 | [13.4](#134-keeping-the-answers-identical) |
 | **20.3** | **Reading only what the query needs** | | |
 | 20.3.1 | One table per pattern | | [7](#7-storage-layout), [8](#8-from-a-triple-pattern-to-a-range-scan) |
 | 20.3.2 | Statistics for the join order | | [11](#11-statistics-and-join-ordering) |
@@ -2810,6 +2813,45 @@ SELECT * WHERE { ?s a ex:Person ; ex:name ?n OPTIONAL { ?s ex:email ?e } }
 **Distributed measurements (2026-12-13).** On [Accumulo at 500M](../PERFORMANCE-REVIEW.md#phase-842-distributed-accumulo-join-trial), the check predicted 7,143 survivors and retained 7,149. It reduced cells read by 40% for `class-3` and 63% for `class-attrs`, but p50 rose from 8.72 to 12.65 s and 9.09 to 12.34 s respectively. The split changes how many keys can be fetched in parallel. Keep the check opt-in pending a test of lookup concurrency and prefetch ahead under load.
 
 **Lookup parallelism at 500M.** In a [separate comparison](../PERFORMANCE-REVIEW.md#phase-843-lookup-parallelism-and-merge-selection) with the check enabled, reducing the keys per thread from 256 to 64 took `class-3` from 13.20 to 8.59 s and `class-attrs` from 12.46 to 8.38 s. The scan counts rose from 201 to 912 and 256 to 946 respectively. Whether that extra concurrency helps with several clients remains open.
+
+#### 20.2.10 Adaptive Accumulo batch scanner threads (O70)
+
+A 100-subject lookup typically runs in windows of 64 and 36, both too small to split into O16 chunks. Within each window, Accumulo's two scanner threads used to contact up to eight tablet servers in successive waves. [Section 13.4](#134-keeping-the-answers-identical) describes how O70 adjusts each scanner using range count, layout and available workers. The layout is a proxy for how many servers a batch can reach. It costs no extra metadata reads. A single predicate such as `o:email` can occupy just two tablets even when subjects span all eight servers.
+
+**Measured on 29 December 2026.** The `b2b_` dataset held 1,999,471,319 triples on eight Accumulo 2.1.6 tablet servers. Java 25 JoinBench rotated four strategies across eight selective query types with 100 anchors, two warm-ups and eight timed runs per type. The anchors varied between runs. All 256 result checks matched, including duplicate bindings. The table shows p50 milliseconds for one reader.
+
+| Query | Fixed 2 (previous) | Fixed 4 | Fixed 8 | Adaptive |
+|---|---:|---:|---:|---:|
+| `sel-lookup` | 130.2 | 80.7 | 53.1 | 51.1 |
+| `sel-email` | 67.6 | 63.7 | 66.1 | 63.2 |
+| `sel-star` | 167.6 | 95.5 | 71.9 | 66.7 |
+| `sel-friends` | 353.4 | 199.9 | 144.8 | 145.8 |
+| `sel-chain` | 309.1 | 195.6 | 154.7 | 159.9 |
+| `sel-email-employer` | 260.3 | 212.6 | 168.8 | 162.5 |
+| `sel-unused` | 189.9 | 119.2 | 105.0 | 79.0 |
+| `sel-class` | 112.8 | 77.8 | 53.6 | 59.6 |
+| **Geometric mean** | **175.5** | **118.1** | **92.5** | **88.7** |
+
+A separate replay with eight concurrent Sail readers sharing one store used the same 64 inputs. After 16 warm-ups per strategy, four rounds shuffled the inputs and rotated the strategy order. All 1,024 timed requests matched the reference signatures. Timing included signature computation.
+
+| Scanner threads | Queries/s | p50 ms | p95 ms |
+|---|---:|---:|---:|
+| Fixed 2 | 43.1 | 134.3 | 302.1 |
+| Fixed 4 | 54.6 | 110.3 | 276.0 |
+| Fixed 8 | 60.8 | 105.1 | 236.8 |
+| Adaptive | 63.9 | 100.6 | 226.9 |
+
+Against fixed two, adaptive reduced the geometric mean by 49% and raised throughput by 48%. The cost is up to 48 extra client workers per store. The short trials do not establish a consistent advantage over fixed eight or predict HTTP performance at higher concurrency. An earlier attempt timed out during reference verification and was excluded.
+
+To repeat the single-reader comparison on this prepared store, use the loader's usual Accumulo client properties and password environment variable.
+
+```bash
+tripatha.loader/bench.sh --build --backend accumulo --accumulo-properties "$CLIENT_PROPERTIES" \
+  --table-prefix b2b_ --triples 2B --entity-index --entity-shards 16 \
+  --suite selective --regression --warmup 2 --runs 8 --timeout 45 \
+  --variant previous:query.numthreads=2 --variant four:query.numthreads=4 \
+  --variant eight:query.numthreads=8 --variant adaptive:
+```
 
 ### 20.3 Reading only what the query needs
 
