@@ -3791,7 +3791,7 @@ What a load sends, measured with the loader's `dry-run` at 10^12 with statistics
 
 The preview left the live tables unchanged. These figures estimate matching rows per tablet. They exclude other prefixes on the same tablets and give no guarantee of separate server placement or latency gains. Adding tablets costs metadata, balancing and scan setup. The small `jimoord` sample makes it the least certain estimate. On MiniAccumulo with 2,000 entities, the confirmed command split both `rdfs:label` and the `gaick` comment range across four tablets each. No tablet held more than 35% of either range. A repeat added no splits and the loader verified 300 entities. Measure a representative parallel scan before and after a single change once tablets have balanced.
 
-**Live follow-up on 29 December 2026 (O71).** We applied only the three previewed `o:hasResult` boundaries. The full `b2b_po` split list gained exactly those keys, taking the table from 32 to 35 online tablets with 1,999,471,319 entries. The predicate moved from one tablet to four on three tablet servers across two hosts. Counting just this predicate in key order gave 11,916,581, 12,246,575, 12,425,067 and 11,499,939 rows. The largest share was 25.84%, close to the preview's 26.5%. The other three ranges were left alone.
+**Live follow-up on 29 December 2026 (O71).** We first applied the three previewed `o:hasResult` boundaries. The full `b2b_po` split list gained exactly those keys, taking the table from 32 to 35 online tablets with 1,999,471,319 entries. The predicate moved from one tablet to four on three tablet servers across two hosts. Counting just this predicate in key order gave 11,916,581, 12,246,575, 12,425,067 and 11,499,939 rows. The largest share was 25.84%, close to the preview's 26.5%. The other three ranges remained unsplit during this trial.
 
 | Operation on 48,088,162 matching rows | One tablet | Four tablets | Speedup |
 |---|---:|---:|---:|
@@ -3805,6 +3805,38 @@ SELECT ?v (COUNT(*) AS ?n) WHERE {
 ```
 
 The counter used four batch scanner threads, one warm-up and three timed runs per layout. Before the split the timed runs took 51.380, 51.356 and 51.674 seconds. Afterward they took 25.618, 25.630 and 25.643 seconds. The SPARQL client used four merge slices, inference disabled and no HTTP layer. The first baseline attempt hit the 240-second client timeout. Both completed runs used a 480-second limit and included reading all results. All 13,439 object and count pairs matched after sorting. The SPARQL comparison is a single pair with uncontrolled cache state. Other query shapes and server placements may see different gains.
+
+**Separate geometry and text trials (O71).** On the same store, we measured `geo:asWKT` before and after splitting it, then repeated the process for `gaick` under `rdfs:comment`. Each table gained exactly its three previewed boundaries. Each range went from one tablet to four on three tablet servers across two hosts. We kept `jimoord` unchanged. The counts below cover only the selected prefix on each tablet.
+
+| Range | Entries in key order | Largest share | Table size before and after |
+|---|---|---:|---:|
+| `geo:asWKT` | 9,248,856 / 9,837,153 / 9,239,331 / 8,701,749 | 26.57% | 1,999,471,319 entries in `b2b_po` |
+| `gaick` | 7,125,136 / 7,378,193 / 7,509,926 / 7,037,119 | 25.85% | 3,955,213,954 entries in `b2b_text` |
+
+| Operation | One tablet | Four tablets | Speedup |
+|---|---:|---:|---:|
+| `asWKT` server-side count, 37,027,089 rows | 60.057 s | 27.589 s | 2.18× |
+| SPARQL geometry type counts | 246.360 s | 79.825 s | 3.09× |
+| `gaick` server-side count, 29,050,374 postings | 36.223 s | 18.016 s | 2.01× |
+| SPARQL two-word search | 36.178 s | 35.019 s | 1.03× |
+
+```sparql
+SELECT ?shape (COUNT(*) AS ?n) WHERE {
+  ?s <http://www.opengis.net/ont/geosparql#asWKT> ?v .
+  BIND(STRBEFORE(STR(?v), "(") AS ?shape)
+} GROUP BY ?shape
+```
+
+```sparql
+SELECT ?d WHERE {
+  ?d <http://www.w3.org/2000/01/rdf-schema#comment> ?c
+  FILTER(<urn:tripatha:text#matches>(?c, "gaick jimoord"))
+}
+```
+
+The geometry query grouped the full predicate by the leading WKT type. Both runs returned 33,684,188 points and 3,342,901 polygons. This is one pair of measurements with uncontrolled cache state. It measures a predicate scan and grouping, so it does not predict the speed of spatial filters on the geo index. The server-side counts and two-word search used one warm-up followed by three timed runs per layout, reported as medians. The same Sail client settings applied on both sides. Timings include consuming all bindings and exclude sorting and comparing them.
+
+All eight text searches in the paired trials, including warm-ups, returned the same 1,397,501 subject bindings with identical duplicate counts. The query took 36.006, 36.508 and 36.178 seconds before the split and 35.363, 34.972 and 35.019 seconds afterward. The warm-ups took 37.246 and 130.527 seconds respectively. During the second warm-up a thread dump showed a text merge worker waiting for an Accumulo RPC connection. A separate check from a fresh JVM returned identical bindings in 35.238 seconds. The median for the timed runs fell by only 3.2% even though the posting count time halved. Profile the two-word merge and client transfer before using this workload to justify more text splits.
 
 **The plan at 10^12** (both indexes, 50 servers): `spo`, `po` and `osp` 19 TB and 1,898 splits each; `eval` 49 TB and 4,911 (an upper bound); `text` 33 TB and 3,293; `geo` 1 TB and 101. That is about 2,100 tablets of 10 GB per statement table.
 
