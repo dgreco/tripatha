@@ -4,6 +4,7 @@ Runnable examples for embedding Tripatha, querying it from Python/TypeScript/cur
 
 | Example | Path | Description |
 |---|---|---|
+| **Java + Keycloak label authorization** | [`keycloak-labels/`](keycloak-labels/) | Start Keycloak, Tripatha and a Java 25 client with Docker Compose. Four service accounts query the same project and verify which facts they can read or write. |
 | **Remote Java 25 + RDF4J Client** | [`rdf4j-remote/`](rdf4j-remote/) | Pure RDF4J 6.1 `SPARQLRepository` remote HTTP client against standalone Tripatha (SPARQL 1.2 updates/queries, RDF 1.2 provenance, `text:matches`, `geof:distance`, `stats:approxInstances`, Bearer auth). |
 | **Embedded Java 25 + RocksDB** | [`embedded-rocksdb/`](embedded-rocksdb/) | Zero-server embedded RDF 1.2 triple store via `RocksStore` + `RyaSailFactory`, demonstrating cell-level visibility, **Level 1 buffered `rollback()` & RYW**, **Level 3 OCC (`SailConflictException`)**, and **Level 4a native RocksDB Snapshot Isolation**. |
 | **PySpark Graph Analytics (O12)** | [`python/pyspark_graph_analytics.py`](python/pyspark_graph_analytics.py) | Bidirectional Spark 4.2 DataSource V2 (`format("tripatha")`) reading visible quads, computing out-degree analytics, and writing derived quads back with visibility labels. |

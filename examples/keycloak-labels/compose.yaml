@@ -1,0 +1,63 @@
+# Copyright 2026 David Greco
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: tripatha-keycloak-labels
+
+services:
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8.4
+    command: ["start-dev", "--import-realm"]
+    volumes:
+      - ./labels-realm.json:/opt/keycloak/data/import/labels-realm.json:ro
+    healthcheck:
+      # Wait for the imported realm, using bash because the Keycloak image has no curl.
+      test:
+        - CMD
+        - bash
+        - -ec
+        - |
+          exec 3<>/dev/tcp/localhost/8080
+          printf 'GET /realms/labels/.well-known/openid-configuration HTTP/1.1\r\nHost: keycloak:8080\r\nConnection: close\r\n\r\n' >&3
+          read -r proto code rest <&3
+          test "$$code" = 200
+      interval: 3s
+      timeout: 5s
+      retries: 60
+
+  tripatha:
+    image: ghcr.io/dgreco/tripatha:1.3.8
+    command: ["--spring.config.additional-location=file:/demo/tripatha.yaml"]
+    volumes:
+      - ./tripatha.yaml:/demo/tripatha.yaml:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/ready"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+
+  demo:
+    build: .
+    depends_on:
+      keycloak:
+        condition: service_healthy
+      tripatha:
+        condition: service_healthy
+    environment:
+      TOKEN_URL: http://keycloak:8080/realms/labels/protocol/openid-connect/token
+      SPARQL_URL: http://tripatha:8080/sparql
+      # Public fixtures for this isolated demo realm only.
+      PUBLISHER_SECRET: demo-publisher
+      ENGINEERING_SECRET: demo-engineering
+      FINANCE_SECRET: demo-finance
+      CONTROLLER_SECRET: demo-controller

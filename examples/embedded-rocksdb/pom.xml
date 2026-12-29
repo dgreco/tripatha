@@ -6,12 +6,12 @@
 
     <groupId>org.example</groupId>
     <artifactId>tripatha-embedded-rocksdb-example</artifactId>
-    <version>1.0.0-SNAPSHOT</version>
+    <version>1.3.8</version>
 
     <properties>
         <maven.compiler.release>25</maven.compiler.release>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-        <tripatha.version>1.3.7</tripatha.version>
+        <tripatha.version>1.3.8</tripatha.version>
     </properties>
 
     <dependencies>
