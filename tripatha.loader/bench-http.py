@@ -115,14 +115,20 @@ def trial(endpoint, queries, reference, clients, args):
     work = iter(range(args.requests))
     lock = threading.Lock()
 
+    def verify(name, data, phase=""):
+        if args.verify_results:
+            if signature(data) != reference[name]:
+                raise ValueError(f"Result signature changed for {name}{phase}")
+        elif data.count(b"\n") != reference[name]["rows"] + 1:
+            raise ValueError(f"Row count changed for {name}{phase}")
+
     def worker(index, client):
         samples = []
         try:
             for i in range(index, args.warmup, clients):
                 name = names[i % len(names)]
                 data, _, _ = endpoint.measure(client, queries[name], args.trace)
-                if data.count(b"\n") != reference[name]["rows"] + 1:
-                    raise ValueError(f"Row count changed for {name} during warm-up")
+                verify(name, data, " during warm-up")
         except Exception:
             ready.abort()
             raise
@@ -139,8 +145,7 @@ def trial(endpoint, queries, reference, clients, args):
             if delay > 0:
                 time.sleep(delay)
             data, first, done = endpoint.measure(client, queries[name], args.trace)
-            if data.count(b"\n") != reference[name]["rows"] + 1:
-                raise ValueError(f"Row count changed for {name}")
+            verify(name, data)
             samples.append((i, name, len(data), (first - due) * 1000, (done - due) * 1000))
 
     # Establish the keep-alive connections before starting the workers. This measures
@@ -173,6 +178,8 @@ def main():
     parser.add_argument("--rate", type=float, default=0, help="Requests/s, zero for closed loop")
     parser.add_argument("--timeout", type=float, default=90, help="Per-request HTTP socket timeout in seconds")
     parser.add_argument("--trace", action="store_true", help="Subscribe to and validate every trace")
+    parser.add_argument("--verify-results", action="store_true",
+                        help="Check columns and the full multiset of rows on every response, including warm-up")
     parser.add_argument("--against", type=Path, help="Compare result signatures with a previous output directory")
     parser.add_argument("--out", type=Path, required=True, help="New directory for results")
     args = parser.parse_args()
