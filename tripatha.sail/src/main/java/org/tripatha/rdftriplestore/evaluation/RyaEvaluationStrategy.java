@@ -63,6 +63,7 @@ import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
+import org.eclipse.rdf4j.query.algebra.evaluation.NativeTripleTermSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
@@ -665,7 +666,7 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
     /** A triple term in a pattern: matched in memory when it is already bound, else read from the store. */
     @Override
     protected QueryEvaluationStep prepare(final TripleRef node, final QueryEvaluationContext context) {
-        return tripleSource instanceof StoreTripleSource<?> source ? new TripleRefStep(node, source, context)
+        return tripleSource instanceof NativeTripleTermSource source ? new TripleRefStep(node, source, context)
                 : super.prepare(node, context);
     }
 

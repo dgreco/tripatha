@@ -115,6 +115,31 @@ public class RyaTypeTest {
     }
 
     @Test
+    void iriAndAnyUriLiteralAreDistinct() {
+        final RyaIRI iri = new RyaIRI("http://www.example.com/Alice");
+        final RyaType literal = new RyaType(XMLSchema.ANYURI, "http://www.example.com/Alice");
+        Assertions.assertNotEquals(iri, literal);
+        Assertions.assertNotEquals(literal, iri);
+        Assertions.assertNotEquals(0, iri.compareTo(literal));
+        Assertions.assertEquals(-Integer.signum(iri.compareTo(literal)), Integer.signum(literal.compareTo(iri)));
+
+        final var rdfIri = org.tripatha.api.resolver.RyaToRdfConversions.convertValue(iri);
+        final var rdfLit = org.tripatha.api.resolver.RyaToRdfConversions.convertValue(literal);
+        Assertions.assertInstanceOf(org.eclipse.rdf4j.model.IRI.class, rdfIri);
+        final var lit = Assertions.assertInstanceOf(org.eclipse.rdf4j.model.Literal.class, rdfLit);
+        Assertions.assertEquals(XMLSchema.ANYURI, lit.getDatatype());
+        Assertions.assertEquals("http://www.example.com/Alice", lit.stringValue());
+
+        // Relative and empty xsd:anyURI literals are valid RDF literals and must not fail IRI validation.
+        for (final String rel : new String[] { "", "foo/bar", "../baz?x=1" }) {
+            final var relLit = Assertions.assertInstanceOf(org.eclipse.rdf4j.model.Literal.class,
+                    org.tripatha.api.resolver.RyaToRdfConversions.convertValue(new RyaType(XMLSchema.ANYURI, rel)));
+            Assertions.assertEquals(XMLSchema.ANYURI, relLit.getDatatype());
+            Assertions.assertEquals(rel, relLit.stringValue());
+        }
+    }
+
+    @Test
     void mutableValuesAndImmutableTermsUseTheSameReadContract() {
         final RyaTerm literal = new RyaType("label");
         final RyaTerm term = new RyaTripleTerm(new RyaIRI("urn:s"), new RyaIRI("urn:p"), new RyaType("label"));

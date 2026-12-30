@@ -127,7 +127,7 @@ public class RyaToRdfConversions {
             return VF.createTripleTerm(convertResource(term.getSubject()), convertIRI(term.getPredicate()),
                     convertValue(term.getObject()));
         }
-        return (ryaType instanceof RyaIRI || ryaType.getDataType().equals(XMLSchema.ANYURI)) ? toResource(ryaType.getData()) : convertLiteral(ryaType);
+        return (ryaType instanceof RyaIRI) ? toResource(ryaType.getData()) : convertLiteral(ryaType);
     }
 
     /**

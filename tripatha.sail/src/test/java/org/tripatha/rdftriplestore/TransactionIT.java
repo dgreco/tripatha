@@ -3445,4 +3445,66 @@ public class TransactionIT extends RyaSailITBase {
             repo.shutDown();
         }
     }
+
+    /**
+     * Regression test for multi-statement SPARQL 1.2 updates inside an active transaction:
+     * {@code INSERT DATA} stages writes into {@link TransactionBuffer}, so the subsequent
+     * {@code INSERT ... WHERE} evaluates over {@link TransactionBuffer.BufferedTripleSource}.
+     * That source must implement {@code NativeTripleTermSource} so non-constant {@code TripleRef}
+     * patterns ({@code <<( ?s ?p ?o )>>}) are evaluated by {@code TripleRefStep} rather than
+     * falling back to RDF4J's {@code EncodedTripleTermQueryEvaluationStep}.
+     */
+    @Test
+    public void multiStatementUpdateWithTripleTermInSameTransaction() {
+        final StoreRdfConfiguration conf = txConf("graph");
+        final SailRepository repo = new SailRepository(RyaSailFactory.createSail(getStore(), conf));
+        repo.init();
+        try (SailRepositoryConnection conn = repo.getConnection()) {
+            final String update = """
+                    INSERT DATA {
+                      GRAPH <urn:2:g> {
+                        <urn:2:a> <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( <urn:2:s> <urn:2:p> <urn:2:o> )>> .
+                        <urn:2:b> <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( <urn:2:s> <urn:2:p> <urn:2:other> )>> .
+                      }
+                    } ;
+                    INSERT { GRAPH <urn:2:h> { ?s ?p ?o } } WHERE {
+                      VALUES (?s ?p ?o) { (<urn:2:s> <urn:2:p> <urn:2:o>) (<urn:2:s> <urn:2:p> <urn:2:other>) }
+                      GRAPH <urn:2:g> { ?a <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?s ?p ?o )>> }
+                    }
+                    """;
+            conn.begin();
+            conn.prepareUpdate(org.eclipse.rdf4j.query.QueryLanguage.SPARQL, update).execute();
+            conn.commit();
+
+            final IRI gH = VF.createIRI("urn:2:h");
+            final IRI s = VF.createIRI("urn:2:s");
+            final IRI p = VF.createIRI("urn:2:p");
+            assertTrue(conn.hasStatement(s, p, VF.createIRI("urn:2:o"), false, gH));
+            assertTrue(conn.hasStatement(s, p, VF.createIRI("urn:2:other"), false, gH));
+
+            // Also verify uncommitted deletion of a triple term is invisible within the same transaction.
+            conn.begin();
+            conn.prepareUpdate(org.eclipse.rdf4j.query.QueryLanguage.SPARQL, """
+                    DELETE DATA {
+                      GRAPH <urn:2:g> {
+                        <urn:2:b> <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( <urn:2:s> <urn:2:p> <urn:2:other> )>> .
+                      }
+                    }
+                    """).execute();
+            final List<String> remaining = new java.util.ArrayList<>();
+            try (var res = conn.prepareTupleQuery("""
+                    SELECT ?o WHERE {
+                      GRAPH <urn:2:g> { ?a <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( <urn:2:s> <urn:2:p> ?o )>> }
+                    }
+                    """).evaluate()) {
+                while (res.hasNext()) {
+                    remaining.add(res.next().getValue("o").stringValue());
+                }
+            }
+            assertEquals(List.of("urn:2:o"), remaining);
+            conn.rollback();
+        } finally {
+            repo.shutDown();
+        }
+    }
 }

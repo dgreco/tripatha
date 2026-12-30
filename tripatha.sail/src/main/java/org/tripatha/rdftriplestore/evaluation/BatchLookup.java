@@ -612,9 +612,6 @@ public final class BatchLookup {
         if (value instanceof RyaIRI iri) {
             return iri.getData();
         }
-        if (org.eclipse.rdf4j.model.vocabulary.XSD.ANYURI.equals(value.getDataType())) {
-            return value.getData();
-        }
         return encode(value);
     }
 
@@ -677,8 +674,7 @@ public final class BatchLookup {
                 if (parts == null) {
                     return null;
                 }
-                projObject = org.eclipse.rdf4j.model.vocabulary.XSD.ANYURI.equals(o.getDataType())
-                        ? o.getData() : joined(parts);
+                projObject = joined(parts);
                 objData = ByteBuffer.wrap(parts[0]);
             }
             final Shape shape = new Shape(s != null, p != null, o != null, defaultGraphOnly);

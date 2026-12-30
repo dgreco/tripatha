@@ -17,6 +17,7 @@ package org.tripatha.store.trace;
 
 import java.nio.charset.StandardCharsets;
 
+import org.tripatha.api.domain.RyaIRI;
 import org.tripatha.api.domain.RyaStatement;
 import org.tripatha.api.domain.RyaRange;
 import org.tripatha.api.domain.RyaSchema;
@@ -126,7 +127,7 @@ public final class TraceText {
             return '[' + range.getData() + "]^^" + shortType(range.getDataType().stringValue());
         }
         final String data = String.valueOf(t.getData());
-        if (t.getDataType() == null || "http://www.w3.org/2001/XMLSchema#anyURI".equals(t.getDataType().stringValue())) {
+        if (t instanceof RyaIRI || t.getDataType() == null) {
             return '<' + data + '>';
         }
         if (t.getLanguage() != null) {

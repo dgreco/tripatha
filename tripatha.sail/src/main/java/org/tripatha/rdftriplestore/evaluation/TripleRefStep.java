@@ -29,6 +29,7 @@ import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TripleRef;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
+import org.eclipse.rdf4j.query.algebra.evaluation.NativeTripleTermSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
@@ -52,10 +53,10 @@ final class TripleRefStep implements QueryEvaluationStep {
     private final Var objectVar;
     private final Var termVar;
     private final boolean topLevelOnly;
-    private final StoreTripleSource<?> source;
+    private final NativeTripleTermSource source;
     private final QueryEvaluationContext context;
 
-    TripleRefStep(final TripleRef ref, final StoreTripleSource<?> source, final QueryEvaluationContext context) {
+    TripleRefStep(final TripleRef ref, final NativeTripleTermSource source, final QueryEvaluationContext context) {
         this.subjectVar = ref.getSubjectVar();
         this.predicateVar = ref.getPredicateVar();
         this.objectVar = ref.getObjectVar();
@@ -104,8 +105,9 @@ final class TripleRefStep implements QueryEvaluationStep {
         if ((subject != null && !(subject instanceof Resource)) || (predicate != null && !(predicate instanceof IRI))) {
             return new EmptyIteration<>();
         }
-        final CloseableIteration<? extends TripleTerm> terms = source.tripleTerms((Resource) subject, (IRI) predicate,
-                object, topLevelOnly);
+        final CloseableIteration<? extends TripleTerm> terms = source instanceof StoreTripleSource<?> store
+                ? store.tripleTerms((Resource) subject, (IRI) predicate, object, topLevelOnly)
+                : source.getTripleTerms((Resource) subject, (IRI) predicate, object);
         return new LookAheadIteration<>() {
             @Override
             protected BindingSet getNextElement() {
