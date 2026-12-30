@@ -27,7 +27,10 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.vocabulary.XMLSchema;
+import org.tripatha.api.domain.RyaIRI;
 import org.tripatha.api.domain.RyaStatement;
+import org.tripatha.api.domain.RyaType;
 import org.tripatha.api.resolver.RyaContext;
 import org.tripatha.api.resolver.RyaTypeResolver;
 import org.tripatha.store.spi.Auths;
@@ -93,8 +96,12 @@ public final class DatatypeMarkers {
      * so value-range scans will not miss fallback-encoded values.
      */
     static String datatype(final RyaStatement stmt, final byte[] spoRow) {
-        final IRI dt = stmt.getObject().getDataType();
+        final RyaType obj = stmt.getObject();
+        final IRI dt = obj.getDataType();
         if (dt == null) {
+            return "";
+        }
+        if (!(obj instanceof RyaIRI) && XMLSchema.ANYURI.equals(dt)) {
             return "";
         }
         if (spoRow != null && spoRow.length > 0) {

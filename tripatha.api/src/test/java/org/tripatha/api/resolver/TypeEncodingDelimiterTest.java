@@ -27,6 +27,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import java.util.stream.Stream;
 
 import org.tripatha.api.RdfCloudTripleStoreConstants;
+import org.tripatha.api.domain.RyaIRI;
 import org.tripatha.api.domain.RyaType;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -101,6 +102,7 @@ public class TypeEncodingDelimiterTest {
         final RyaType out = context.deserialize(context.serialize(in));
         assertEquals(datatype, out.getDataType(), "datatype must survive the round trip");
         assertEquals(expected, out.getData());
+        assertFalse(out instanceof RyaIRI, "typed literal must not deserialize as a RyaIRI");
     }
 
     @Test
@@ -145,6 +147,7 @@ public class TypeEncodingDelimiterTest {
                 new RyaType(XMLSchema.STRING, "bad\u0001value"),
                 new RyaType(XMLSchema.STRING, "mix\u0000\u0001\u0002end"),
                 new RyaType(CUSTOM, "custom\u0000\u0001\u0002val"),
+                new RyaType(XMLSchema.ANYURI, "urn:bad\u0000literal"),
                 new RyaType(RDF.LANGSTRING, "lang\u0000val", "en"),
                 new RyaType(XMLSchema.INTEGER, "flargh")
         }) {
@@ -157,7 +160,7 @@ public class TypeEncodingDelimiterTest {
         }
         // IRIs containing U+0000 or U+0001 are still rejected.
         assertThrows(RyaTypeResolverException.class,
-                () -> context.serializeType(new RyaType(XMLSchema.ANYURI, "urn:bad\u0000iri")));
+                () -> context.serializeType(new RyaIRI("urn:bad\u0000iri")));
     }
 
     private static void assertNoDelimiter(final byte[] bytes, final String what) {

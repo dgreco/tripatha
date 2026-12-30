@@ -55,7 +55,8 @@ public class EncodingCompatibilityTest {
     static Stream<Arguments> values() {
         return Stream.of(
                 Arguments.of("iri", new RyaIRI("http://example.org/a#b"), "687474703a2f2f6578616d706c652e6f72672f6123620102"),
-                Arguments.of("anyURI", new RyaType(XMLSchema.ANYURI, "urn:a"), "75726e3a610102"),
+                Arguments.of("anyURI-literal", new RyaType(XMLSchema.ANYURI, "urn:a"),
+                        "75726e3a6101687474703a2f2f7777772e77332e6f72672f323030312f584d4c536368656d6123616e795552490108"),
                 Arguments.of("string", new RyaType(XMLSchema.STRING, "hello world"), "68656c6c6f20776f726c640103"),
                 Arguments.of("string-empty", new RyaType(XMLSchema.STRING, ""), "0103"),
                 Arguments.of("string-unicode", new RyaType(XMLSchema.STRING, "✓ 日本 😀"), "e29c9320e697a5e69cac20f09f98800103"),

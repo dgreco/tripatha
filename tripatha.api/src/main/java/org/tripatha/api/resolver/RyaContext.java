@@ -23,8 +23,10 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import org.tripatha.api.domain.RyaIRI;
 import org.tripatha.api.domain.RyaRange;
 import org.tripatha.api.domain.RyaType;
+import org.eclipse.rdf4j.model.vocabulary.XMLSchema;
 import org.tripatha.api.resolver.impl.BooleanRyaTypeResolver;
 import org.tripatha.api.resolver.impl.ByteRyaTypeResolver;
 import org.tripatha.api.resolver.impl.CustomDatatypeResolver;
@@ -138,6 +140,11 @@ public class RyaContext {
     }
 
     public byte[][] serializeType(final RyaType ryaType) throws RyaTypeResolverException {
+        if (!(ryaType instanceof RyaIRI) && XMLSchema.ANYURI.equals(ryaType.getDataType())) {
+            // W3C RDF distinguishes xsd:anyURI typed literals from IRIs: RyaIRI keeps marker 2
+            // (URI_MARKER), while typed literals use CustomDatatypeResolver (marker 8/16).
+            return defaultResolver.serializeType(ryaType);
+        }
         final RyaTypeResolver ryaTypeResolver = retrieveResolver(ryaType.getDataType());
         if (ryaTypeResolver == null) {
             return null;

@@ -51,7 +51,8 @@ import org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor;
  * <p>A variable is guaranteed to bind only to an IRI or blank node when it appears in the subject or
  * predicate position of a positive {@link StatementPattern} in the filter's scope, or in the object
  * position of a pattern whose constant predicate's {@code DatatypeMarkers} record only
- * {@code xsd:anyURI} (which Tripatha always decodes as an IRI or blank node).
+ * {@code xsd:anyURI} (which Tripatha records exclusively for IRI and blank-node objects; typed
+ * {@code xsd:anyURI} literals use the fallback empty marker).
  */
 final class IriEqualityOptimizer implements QueryOptimizer {
     private static final String ANY_URI = XSD.ANYURI.stringValue();

@@ -19,6 +19,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -28,13 +29,17 @@ import java.util.Set;
 import java.util.function.Predicate;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
+import org.eclipse.rdf4j.common.iteration.EmptyIteration;
 import org.eclipse.rdf4j.common.iteration.LookAheadIteration;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Statement;
+import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.algebra.evaluation.NativeTripleTermSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.sail.SailException;
 import org.tripatha.api.domain.RyaIRI;
@@ -620,14 +625,77 @@ final class TransactionBuffer {
         return false;
     }
 
+    CloseableIteration<TripleTerm> overlayTripleTerms(final CloseableIteration<? extends TripleTerm> base,
+            final Resource subj, final IRI pred, final Value obj, final Predicate<TripleTerm> isVisibleInOverlay) {
+        final Resource normSubj = subj == null ? null : normalizeResource(subj);
+        final Value normObj = obj == null ? null : normalizeValue(obj);
+        final List<TripleTerm> stagedTerms = new ArrayList<>();
+        for (final Statement st : survivingAdds) {
+            Value cur = st.getObject();
+            while (cur instanceof TripleTerm tt) {
+                if (matchesTripleTerm(tt, normSubj, pred, normObj)) {
+                    stagedTerms.add(tt);
+                }
+                cur = tt.getObject();
+            }
+        }
+        final boolean filterRemoved = !baseRemovals.isEmpty();
+        final Iterator<TripleTerm> stagedIter = stagedTerms.iterator();
+        return new LookAheadIteration<>() {
+            private final Set<TripleTerm> seen = new HashSet<>();
+
+            @Override
+            protected TripleTerm getNextElement() {
+                while (base.hasNext()) {
+                    final TripleTerm tt = base.next();
+                    if (seen.contains(tt)) {
+                        continue;
+                    }
+                    if (filterRemoved && !isVisibleInOverlay.test(tt)) {
+                        continue;
+                    }
+                    seen.add(tt);
+                    return tt;
+                }
+                while (stagedIter.hasNext()) {
+                    final TripleTerm tt = stagedIter.next();
+                    if (seen.add(tt)) {
+                        return tt;
+                    }
+                }
+                return null;
+            }
+
+            @Override
+            protected void handleClose() {
+                base.close();
+            }
+        };
+    }
+
+    private static boolean matchesTripleTerm(final TripleTerm tt, final Resource s, final IRI p, final Value o) {
+        if (s != null && !Objects.equals(tt.getSubject(), s)) {
+            return false;
+        }
+        if (p != null && !Objects.equals(tt.getPredicate(), p)) {
+            return false;
+        }
+        if (o != null && !Objects.equals(tt.getObject(), o)) {
+            return false;
+        }
+        return true;
+    }
+
     /**
      * {@link TripleSource} overlay used only while a transaction has staged writes: merges
      * uncommitted adds and filters uncommitted deletes/clears so SPARQL queries and
      * {@code DELETE/INSERT WHERE} inside an open transaction see exact read-your-own-writes.
      * Deliberately does not extend {@code StoreTripleSource} so storage-bypass optimizations fall
-     * back cleanly to {@link #getStatements}.
+     * back cleanly to {@link #getStatements}, while implementing {@link NativeTripleTermSource}
+     * so RDF 1.2 triple terms are evaluated natively rather than via RDF4J's encoded reification
+     * fallback.
      */
-    static final class BufferedTripleSource implements TripleSource {
+    static final class BufferedTripleSource implements NativeTripleTermSource {
         private final TripleSource delegate;
         private final TransactionBuffer buffer;
 
@@ -640,6 +708,21 @@ final class TransactionBuffer {
         public CloseableIteration<? extends Statement> getStatements(final Resource subj, final IRI pred,
                 final Value obj, final Resource... contexts) {
             return buffer.overlay(delegate.getStatements(subj, pred, obj, contexts), subj, pred, obj, contexts);
+        }
+
+        @Override
+        public CloseableIteration<? extends TripleTerm> getTripleTerms(final Resource subj, final IRI pred,
+                final Value obj) throws QueryEvaluationException {
+            final CloseableIteration<? extends TripleTerm> base = delegate instanceof NativeTripleTermSource nts
+                    ? nts.getTripleTerms(subj, pred, obj)
+                    : new EmptyIteration<>();
+            return buffer.overlayTripleTerms(base, subj, pred, obj, this::hasVisibleStatementForTripleTerm);
+        }
+
+        private boolean hasVisibleStatementForTripleTerm(final TripleTerm term) {
+            try (CloseableIteration<? extends Statement> it = getStatements(null, null, term)) {
+                return it.hasNext();
+            }
         }
 
         @Override

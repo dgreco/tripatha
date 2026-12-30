@@ -136,6 +136,9 @@ public class RyaType implements Comparable<RyaType>, RyaTerm {
             return false;
         }
         final RyaType other = (RyaType) o;
+        if ((this instanceof RyaIRI) != (other instanceof RyaIRI)) {
+            return false;
+        }
         final EqualsBuilder builder = new EqualsBuilder()
                 .append(getData(), other.getData())
                 .append(getDataType(), other.getDataType())
@@ -150,7 +153,7 @@ public class RyaType implements Comparable<RyaType>, RyaTerm {
      */
     @Override
     public int hashCode() {
-        return Objects.hash(dataType, data, language);
+        return Objects.hash(dataType, data, language, this instanceof RyaIRI);
     }
 
     /**
@@ -171,7 +174,8 @@ public class RyaType implements Comparable<RyaType>, RyaTerm {
         final CompareToBuilder builder = new CompareToBuilder()
                 .append(getData(), o.getData())
                 .append(dataTypeStr, otherDataTypeStr)
-                .append(getLanguage(), o.getLanguage());
+                .append(getLanguage(), o.getLanguage())
+                .append(this instanceof RyaIRI, o instanceof RyaIRI);
         return builder.toComparison();
     }
 }
