@@ -117,6 +117,101 @@
 
     // ---- one trace: its stream, its state and its own elements ----
 
+    /** The headers that authenticate a request of this page: the API key of the page's header, when one is set. */
+    function authHeaders() {
+        const input = document.getElementById("tripatha-apikey");
+        const key = input ? input.value.trim() : "";
+        return key ? { "X-API-Key": key } : {};
+    }
+
+    /**
+     * Reads a server-sent event stream with fetch, since EventSource cannot send the X-API-Key
+     * header. Has the part of EventSource the trace uses: addEventListener(name, handler) with
+     * the event's data in handler's argument, close(), and onerror, which is called once (with
+     * the HTTP status when the server refused the stream) if the stream fails or ends. It never
+     * reconnects: a trace's stream is read once.
+     */
+    function openEventStream(url) {
+        const listeners = new Map();
+        const abort = new AbortController();
+        let closed = false;
+        const stream = {
+            onerror: null,
+            addEventListener: (name, handler) => listeners.set(name, handler),
+            close: () => {
+                closed = true;
+                abort.abort();
+            },
+        };
+        function fail(httpStatus) {
+            if (!closed) {
+                closed = true;
+                abort.abort();
+                if (stream.onerror) {
+                    stream.onerror(httpStatus);
+                }
+            }
+        }
+        let name = "";
+        let data = [];
+        function onLine(line) {
+            if (line === "") {
+                const handler = listeners.get(name || "message");
+                if (data.length && handler && !closed) {
+                    handler({ data: data.join("\n") });
+                }
+                name = "";
+                data = [];
+                return;
+            }
+            if (line.startsWith(":")) {
+                return;
+            }
+            const colon = line.indexOf(":");
+            const field = colon < 0 ? line : line.substring(0, colon);
+            let value = colon < 0 ? "" : line.substring(colon + 1);
+            if (value.startsWith(" ")) {
+                value = value.substring(1);
+            }
+            if (field === "event") {
+                name = value;
+            } else if (field === "data") {
+                data.push(value);
+            }
+        }
+        async function read() {
+            const headers = authHeaders();
+            headers["Accept"] = "text/event-stream";
+            const response = await fetch(url, { headers: headers, cache: "no-store", signal: abort.signal });
+            if (!response.ok || !response.body) {
+                fail(response.status);
+                return;
+            }
+            const reader = response.body.getReader();
+            const decoder = new TextDecoder();
+            let pending = "";
+            for (;;) {
+                const chunk = await reader.read();
+                if (chunk.done) {
+                    break;
+                }
+                pending += decoder.decode(chunk.value, { stream: true });
+                // A line ends at LF, CR or CRLF; a CR at the end of a chunk waits for what follows it.
+                for (;;) {
+                    const m = /\r\n|\n|\r(?!$)/.exec(pending);
+                    if (!m) {
+                        break;
+                    }
+                    onLine(pending.substring(0, m.index));
+                    pending = pending.substring(m.index + m[0].length);
+                }
+            }
+            fail(0);
+        }
+        read().catch(() => fail(0));
+        return stream;
+    }
+
     /**
      * A trace owns its status, its totals and its body, and updates them whether or not it is
      * the one in the panel. Showing another trace just swaps those three elements.
@@ -200,7 +295,7 @@
             }
             const id = currentId;
             setStatus("cancelling…", "running");
-            fetch(new URL("sparql/cancel/" + id, window.location.href).href, { method: "POST" }).catch(() => {
+            fetch(new URL("sparql/cancel/" + id, window.location.href).href, { method: "POST", headers: authHeaders() }).catch(() => {
                 // The SSE end event or HTTP abort updates the status.
             });
         }
@@ -420,7 +515,7 @@
             startClock();
             const id = newId();
             currentId = id;
-            source = new EventSource(new URL("sparql/trace/" + id, window.location.href).href);
+            source = openEventStream(new URL("sparql/trace/" + id, window.location.href).href);
             listen("note", onNote);
             listen("plan", onPlan);
             listen("scan", onScan);
@@ -437,11 +532,12 @@
                     skippedNote.textContent = plural(event.dropped, "event") + " were dropped before this page connected.";
                 }
             });
-            source.onerror = () => {
+            source.onerror = (httpStatus) => {
                 if (!ended) {
                     ended = true;
                     close();
-                    setStatus("stream lost", "failed");
+                    setStatus(httpStatus === 401 || httpStatus === 403 ? "trace refused (HTTP " + httpStatus + ")" : "stream lost",
+                        "failed");
                 }
             };
             runningChanged(trace);
