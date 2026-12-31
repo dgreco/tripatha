@@ -24,6 +24,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Set;
 
+import org.tripatha.api.domain.RyaSchema;
 import org.tripatha.rdftriplestore.RdfCloudTripleStoreConnection.StoreTripleSource;
 import org.tripatha.rdftriplestore.evaluation.index.IndexTripleSource;
 import org.tripatha.rdftriplestore.evaluation.index.IndexedStatementPattern;
@@ -35,11 +36,15 @@ import org.tripatha.rdftriplestore.utils.TransitivePropertySP;
 import org.tripatha.store.trace.StoreTrace;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
+import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.impl.BooleanLiteral;
+import org.eclipse.rdf4j.model.util.Literals;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
@@ -49,13 +54,19 @@ import org.eclipse.rdf4j.query.algebra.Exists;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Group;
+import org.eclipse.rdf4j.query.algebra.IRIFunction;
+import org.eclipse.rdf4j.query.algebra.IsBNode;
+import org.eclipse.rdf4j.query.algebra.IsURI;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
+import org.eclipse.rdf4j.query.algebra.LocalName;
+import org.eclipse.rdf4j.query.algebra.Namespace;
 import org.eclipse.rdf4j.query.algebra.Not;
 import org.eclipse.rdf4j.query.algebra.Order;
 import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.TripleRef;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
@@ -677,6 +688,98 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
         final QueryEvaluationStep arg = precompile(node.getArg(), context);
         final OrderComparator cmp = new OrderComparator(this, node, new TripathaValueComparator(), context);
         return bindings -> new OrderIterator(arg.evaluate(bindings), cmp);
+    }
+
+    private static boolean isInternalBNode(final Value value) {
+        return value instanceof IRI iri && iri.stringValue().startsWith(RyaSchema.BNODE_NAMESPACE);
+    }
+
+    private static boolean isLogicalBNode(final Value value) {
+        return value instanceof BNode || isInternalBNode(value);
+    }
+
+    /** Treats Tripatha's internal {@link RyaSchema#BNODE_NAMESPACE} IRIs as blank nodes for {@code isBlank()}. */
+    @Override
+    protected QueryValueEvaluationStep prepare(final IsBNode node, final QueryEvaluationContext context)
+            throws QueryEvaluationException {
+        final QueryValueEvaluationStep argStep = precompile(node.getArg(), context);
+        return bindings -> BooleanLiteral.valueOf(isLogicalBNode(argStep.evaluate(bindings)));
+    }
+
+    /** Excludes Tripatha's internal {@link RyaSchema#BNODE_NAMESPACE} IRIs from {@code isIRI()}/{@code isURI()}. */
+    @Override
+    protected QueryValueEvaluationStep prepare(final IsURI node, final QueryEvaluationContext context)
+            throws QueryEvaluationException {
+        final QueryValueEvaluationStep argStep = precompile(node.getArg(), context);
+        return bindings -> {
+            final Value val = argStep.evaluate(bindings);
+            return BooleanLiteral.valueOf(val instanceof IRI && !isInternalBNode(val));
+        };
+    }
+
+    /** Rejects Tripatha's internal blank-node IRIs in {@code STR()} per SPARQL 1.1 (type error on blank nodes). */
+    @Override
+    protected QueryValueEvaluationStep prepare(final Str node, final QueryEvaluationContext context)
+            throws QueryEvaluationException {
+        final QueryValueEvaluationStep argStep = precompile(node.getArg(), context);
+        return bindings -> {
+            final Value argValue = argStep.evaluate(bindings);
+            if (argValue instanceof IRI && !isInternalBNode(argValue)) {
+                return tripleSource.getValueFactory().createLiteral(argValue.toString());
+            } else if (argValue instanceof Literal literal) {
+                if (Literals.isLanguageLiteral(literal) || !XSD.STRING.equals(literal.getDatatype())) {
+                    return tripleSource.getValueFactory().createLiteral(literal.getLabel());
+                }
+                return literal;
+            }
+            throw new ValueExprEvaluationException("Cannot get string value of " + argValue);
+        };
+    }
+
+    /** Rejects Tripatha's internal blank-node IRIs in {@code IRI()}/{@code URI()} per SPARQL 1.1 (type error on blank nodes). */
+    @Override
+    protected QueryValueEvaluationStep prepare(final IRIFunction node, final QueryEvaluationContext context)
+            throws QueryEvaluationException {
+        final QueryValueEvaluationStep argStep = precompile(node.getArg(), context);
+        final QueryValueEvaluationStep fallback = super.prepare(node, context);
+        return bindings -> {
+            final Value val = argStep.evaluate(bindings);
+            if (isInternalBNode(val)) {
+                throw new ValueExprEvaluationException("Cannot convert blank node to IRI");
+            }
+            if (val instanceof IRI) {
+                return val;
+            }
+            return fallback.evaluate(bindings);
+        };
+    }
+
+    /** Rejects Tripatha's internal blank-node IRIs in {@code NAMESPACE()}. */
+    @Override
+    protected QueryValueEvaluationStep prepare(final Namespace node, final QueryEvaluationContext context)
+            throws QueryEvaluationException {
+        final QueryValueEvaluationStep argStep = precompile(node.getArg(), context);
+        return bindings -> {
+            final Value val = argStep.evaluate(bindings);
+            if (val instanceof IRI iri && !isInternalBNode(iri)) {
+                return tripleSource.getValueFactory().createIRI(iri.getNamespace());
+            }
+            throw new ValueExprEvaluationException("Not an IRI: " + val);
+        };
+    }
+
+    /** Rejects Tripatha's internal blank-node IRIs in {@code LOCALNAME()}. */
+    @Override
+    protected QueryValueEvaluationStep prepare(final LocalName node, final QueryEvaluationContext context)
+            throws QueryEvaluationException {
+        final QueryValueEvaluationStep argStep = precompile(node.getArg(), context);
+        return bindings -> {
+            final Value val = argStep.evaluate(bindings);
+            if (val instanceof IRI iri && !isInternalBNode(iri)) {
+                return tripleSource.getValueFactory().createLiteral(iri.getLocalName());
+            }
+            throw new ValueExprEvaluationException("Not an IRI: " + val);
+        };
     }
 
     /** Bounded top-K heap for {@code ORDER BY ... LIMIT K [OFFSET M]} (ARCH.md 20.3.18, O50a). */

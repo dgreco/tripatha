@@ -486,6 +486,72 @@ class W3cSparqlComplianceIT extends RyaSailITBase {
         assertEquals("0.0", r.getValue("dCast").stringValue());
     }
 
+    /**
+     * Regression test: blank nodes stored internally under {@code RyaSchema.BNODE_NAMESPACE} must
+     * evaluate as blank nodes in SPARQL expressions ({@code isBlank}, {@code isIRI}, {@code STR},
+     * {@code IRI}) and in {@code DELETE WHERE { ... FILTER(isBlank(?s)) }}.
+     */
+    @Test
+    void blankNodesEvaluateAsBlankNotIriAndDeleteWithIsBlankFilter() {
+        conn.prepareUpdate(QueryLanguage.SPARQL, """
+                PREFIX ex: <http://example.org/bnode/>
+                INSERT DATA {
+                  _:b1 ex:tag "orphan-1" ; ex:kind ex:temp .
+                  _:b2 ex:tag "orphan-2" .
+                  ex:keep ex:tag "keep-me" ; ex:ref _:b1 .
+                }
+                """).execute();
+
+        // isBlank(?s) must be true and isIRI(?s) false for blank-node subjects; STR(?s) and IRI(?s) must error.
+        final List<BindingSet> blankRows = select("""
+                PREFIX ex: <http://example.org/bnode/>
+                SELECT ?s (isBlank(?s) AS ?b) (isIRI(?s) AS ?i) (COALESCE(STR(?s), "err") AS ?strRes)
+                       (COALESCE(IRI(?s), "err") AS ?iriRes)
+                WHERE {
+                  ?s ex:tag ?t .
+                  FILTER(isBlank(?s))
+                }
+                """);
+        assertEquals(2, blankRows.size());
+        for (final BindingSet row : blankRows) {
+            assertEquals("true", row.getValue("b").stringValue());
+            assertEquals("false", row.getValue("i").stringValue());
+            assertEquals("err", row.getValue("strRes").stringValue());
+            assertEquals("err", row.getValue("iriRes").stringValue());
+        }
+
+        // isIRI(?s) must match only the named IRI subject, not blank nodes.
+        final List<BindingSet> iriRows = select("""
+                PREFIX ex: <http://example.org/bnode/>
+                SELECT ?s WHERE { ?s ex:tag ?t . FILTER(isIRI(?s)) }
+                """);
+        assertEquals(1, iriRows.size());
+        assertEquals("http://example.org/bnode/keep", iriRows.get(0).getValue("s").stringValue());
+
+        // DELETE using FILTER(isBlank(?s)) must delete all blank-node subject triples and leave ex:keep intact.
+        conn.prepareUpdate(QueryLanguage.SPARQL, """
+                PREFIX ex: <http://example.org/bnode/>
+                DELETE { ?s ?p ?o }
+                WHERE {
+                  ?s ?p ?o .
+                  FILTER(isBlank(?s))
+                }
+                """).execute();
+
+        final List<BindingSet> remainingBlanks = select("""
+                PREFIX ex: <http://example.org/bnode/>
+                SELECT ?s ?p ?o WHERE { ?s ?p ?o . FILTER(isBlank(?s)) }
+                """);
+        assertEquals(0, remainingBlanks.size(), "All blank-node subject triples should have been deleted");
+
+        final List<BindingSet> remainingNamed = select("""
+                PREFIX ex: <http://example.org/bnode/>
+                SELECT ?t WHERE { ex:keep ex:tag ?t }
+                """);
+        assertEquals(1, remainingNamed.size());
+        assertEquals("keep-me", remainingNamed.get(0).getValue("t").stringValue());
+    }
+
     private List<BindingSet> select(final String sparql) {
         final List<BindingSet> out = new ArrayList<>();
         try (TupleQueryResult res = conn.prepareTupleQuery(QueryLanguage.SPARQL, sparql).evaluate()) {
