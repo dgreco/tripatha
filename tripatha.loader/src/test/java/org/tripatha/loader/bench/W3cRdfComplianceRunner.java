@@ -105,10 +105,12 @@ public final class W3cRdfComplianceRunner {
     public static void main(final String[] args) throws Exception {
         Path root = null;
         boolean verbose = false;
+        boolean failOnStoreDelta = false;
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
                 case "--rdf-tests" -> root = Path.of(args[++i]);
                 case "--verbose" -> verbose = true;
+                case "--fail-on-store-delta" -> failOnStoreDelta = true;
                 default -> throw new IllegalArgumentException("Unknown arg: " + args[i]);
             }
         }
@@ -320,6 +322,18 @@ public final class W3cRdfComplianceRunner {
             }
 
                 printReport(scores, failures, verbose);
+                if (failOnStoreDelta) {
+                    int storeDeltas = 0;
+                    for (final SuiteScore sc : scores.values()) {
+                        if (sc.storePassed < sc.parserPassed) {
+                            storeDeltas += (sc.parserPassed - sc.storePassed);
+                        }
+                    }
+                    if (storeDeltas > 0) {
+                        System.err.println("FAIL: " + storeDeltas + " Tripatha storage round-trip delta(s) vs Rio parser.");
+                        System.exit(1);
+                    }
+                }
             } finally {
                 repo.shutDown();
             }

@@ -36,6 +36,7 @@ import org.tripatha.rdftriplestore.utils.TransitivePropertySP;
 import org.tripatha.store.trace.StoreTrace;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
+import org.eclipse.rdf4j.common.transaction.QueryEvaluationMode;
 import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
@@ -114,6 +115,7 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
             final InferenceEngine inferenceEngine, final EvaluationStatistics statistics,
             final FederatedServiceResolver serviceResolver) {
         super(tripleSource, dataset, serviceResolver, 0, statistics);
+        setQueryEvaluationMode(QueryEvaluationMode.STRICT);
         this.inferenceEngine = inferenceEngine;
         storeStatistics = statistics instanceof RdfCloudTripleStoreEvaluationStatistics<?>;
     }
@@ -856,11 +858,47 @@ public class RyaEvaluationStrategy extends DefaultEvaluationStrategy {
         return fallback;
     }
 
+    /** Rejects internal blank-node IRIs as the predicate of an inline {@code <<( ?s ?p ?o )>>} expression. */
+    @Override
+    protected QueryValueEvaluationStep prepare(final org.eclipse.rdf4j.query.algebra.ValueExprTripleRef node,
+            final QueryEvaluationContext context) throws QueryEvaluationException {
+        final QueryValueEvaluationStep predStep = precompile(node.getPredicateVar(), context);
+        final QueryValueEvaluationStep fallback = super.prepare(node, context);
+        return bs -> {
+            final Value p = predStep.evaluate(bs);
+            if (isInternalBNode(p)) {
+                throw new ValueExprEvaluationException("Triple term predicate must be an IRI, not blank node: " + p);
+            }
+            return fallback.evaluate(bs);
+        };
+    }
+
     /** Constant-shape GeoSPARQL relations reuse one prepared JTS geometry per query (O43), Unicode code-point string built-ins, and fused float/double string casts (O50b). */
     @Override
     public QueryValueEvaluationStep prepare(final FunctionCall node, final QueryEvaluationContext context)
             throws QueryEvaluationException {
         final ValueFactory vf = tripleSource.getValueFactory();
+        if (org.eclipse.rdf4j.model.vocabulary.RDF.STATEMENT.stringValue().equals(node.getURI())
+                && node.getArgs().size() == 3) {
+            final QueryValueEvaluationStep subjStep = precompile(node.getArgs().get(0), context);
+            final QueryValueEvaluationStep predStep = precompile(node.getArgs().get(1), context);
+            final QueryValueEvaluationStep objStep = precompile(node.getArgs().get(2), context);
+            return bs -> {
+                final Value s = subjStep.evaluate(bs);
+                final Value p = predStep.evaluate(bs);
+                final Value o = objStep.evaluate(bs);
+                if (!(s instanceof Resource r)) {
+                    throw new ValueExprEvaluationException("TRIPLE() subject must be IRI or blank node: " + s);
+                }
+                if (!(p instanceof IRI predIri) || isInternalBNode(predIri)) {
+                    throw new ValueExprEvaluationException("TRIPLE() predicate must be an IRI: " + p);
+                }
+                if (o == null) {
+                    throw new ValueExprEvaluationException("TRIPLE() object must be bound");
+                }
+                return vf.createTripleTerm(r, predIri, o);
+            };
+        }
         final QueryValueEvaluationStep geo = PreparedGeoFunction.prepare(node, vf, arg -> precompile(arg, context));
         if (geo != null) {
             return geo;
