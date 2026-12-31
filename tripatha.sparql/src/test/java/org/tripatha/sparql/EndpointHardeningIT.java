@@ -16,6 +16,7 @@
 package org.tripatha.sparql;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -104,5 +105,42 @@ class EndpointHardeningIT {
         assertEquals(403, http.send(HttpRequest.newBuilder(URI.create(base + "/admin/backup"))
                 .header("X-API-Key", KEY).POST(HttpRequest.BodyPublishers.noBody()).build(),
                 HttpResponse.BodyHandlers.ofString()).statusCode());
+    }
+
+    /** The query UI's trace panel reads the stream and cancels with the key in X-API-Key (tripatha-trace.js). */
+    @Test
+    void traceStreamAndCancelNeedTheApiKey() throws Exception {
+        final String base = "http://localhost:" + port;
+        final String id = "0123456789abcdef0123456789abcdef";
+
+        assertEquals(401, http.send(HttpRequest.newBuilder(URI.create(base + "/sparql/trace/" + id))
+                .header("Accept", "text/event-stream").GET().build(),
+                HttpResponse.BodyHandlers.ofString()).statusCode());
+        assertEquals(401, http.send(HttpRequest.newBuilder(URI.create(base + "/sparql/cancel/" + id))
+                .POST(HttpRequest.BodyPublishers.noBody()).build(),
+                HttpResponse.BodyHandlers.ofString()).statusCode());
+
+        // With the key the stream is served: the events of a traced request wait for it
+        assertEquals(200, http.send(HttpRequest.newBuilder(URI.create(base + "/sparql?query=ASK%20%7B%7D&trace=" + id))
+                .header("X-API-Key", KEY).GET().build(),
+                HttpResponse.BodyHandlers.ofString()).statusCode());
+        final HttpResponse<String> stream = http.send(HttpRequest.newBuilder(URI.create(base + "/sparql/trace/" + id))
+                .header("X-API-Key", KEY).header("Accept", "text/event-stream").GET().build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, stream.statusCode());
+        assertTrue(stream.body().contains("event:end"), stream.body());
+        // and the cancel is let through: the query with this id is over
+        assertEquals(404, http.send(HttpRequest.newBuilder(URI.create(base + "/sparql/cancel/" + id))
+                .header("X-API-Key", KEY).POST(HttpRequest.BodyPublishers.noBody()).build(),
+                HttpResponse.BodyHandlers.ofString()).statusCode());
+    }
+
+    /** EventSource cannot send request headers, so the trace panel must not use it. */
+    @Test
+    void theTracePanelSendsTheApiKey() throws Exception {
+        final String js = http.send(HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/ui/tripatha-trace.js")).GET().build(),
+                HttpResponse.BodyHandlers.ofString()).body();
+        assertTrue(!js.contains("new EventSource("), "the trace stream must be read with fetch");
+        assertTrue(js.contains("\"X-API-Key\""), "the trace stream and the cancel must send X-API-Key");
     }
 }
