@@ -488,3 +488,31 @@ tripatha.loader/bench.sh $B --suite selective --warmup 2 --runs 30 --timeout 600
 - **The write path** (the load's other rate): `run.sh load` of a slice into a prefix of its own, say `--triples 10M --threads 16`, gives triples per second through Accumulo's write path. Run it on one, then several machines with `--part K --parts N`, and watch the compaction backlog.
 - **Maintenance,** at this size: through the endpoint, `DROP GRAPH` of a small and of a large graph and `stats:approxSize`; with the loader, `rebuild` of an index under a prefix of its own.
 - **HBase and RocksDB** work the same way: `--hbase-properties FILE` or `--rocksdb-path DIR` instead of `--accumulo-properties`.
+
+## W3C RDF & SPARQL compliance
+
+`tripatha.loader/compliance.sh` runs the official W3C [`w3c/rdf-tests`](https://github.com/w3c/rdf-tests) suites against Tripatha on RocksDB:
+
+- **RDF 1.1 & RDF 1.2** (`W3cRdfComplianceRunner`): parses every syntax, eval, and c14n manifest with strict Rio settings, round-trips through Tripatha Sail + RocksDB, and fails if any Rio-passing test diverges (`--fail-on-store-delta`).
+- **SPARQL 1.0, 1.1 & 1.2** (`W3cManifestRunner`): runs every query, update, and syntax manifest against both Tripatha and RDF4J's `MemoryStore`, failing if any test passes on `MemoryStore` but fails on Tripatha (`--compare-memory --fail-on-delta`), across three store modes:
+  1. **default** (`tx.enabled=false`, `entityIndex=false`),
+  2. **active-tx** (`--tx`, `tx.enabled=true` with queries running against uncommitted staged writes),
+  3. **entity-index** (`--entity-index`).
+
+```bash
+# Run all four checks (clones w3c/rdf-tests at the pinned commit into /tmp/w3c-rdf-tests if absent)
+tripatha.loader/compliance.sh --build
+
+# Run a single suite or manifest prefix with detailed failure/win output
+tripatha.loader/compliance.sh --suite sparql-default --only sparql10-eval/open-world --verbose
+tripatha.loader/compliance.sh --suite rdf
+```
+
+To run the in-repo compliance and differential-parity integration tests across RocksDB, Accumulo, or HBase:
+
+```bash
+mvn -pl tripatha.sail -am verify \
+  -Dtripatha.test.backend=rocksdb \
+  -Dit.test=W3cSparqlComplianceIT,MemoryStoreParityIT,RdfTermRoundTripIT \
+  -Dtest=none -Dsurefire.failIfNoSpecifiedTests=false -Dfailsafe.failIfNoSpecifiedTests=false
+```

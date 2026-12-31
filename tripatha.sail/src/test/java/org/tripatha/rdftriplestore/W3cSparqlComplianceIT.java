@@ -40,9 +40,11 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.tripatha.RyaSailITBase;
 import org.tripatha.api.domain.RyaSchema;
+import org.tripatha.store.StoreRdfConfiguration;
 
 /**
  * W3C SPARQL 1.1 Query/Update and SPARQL 1.2 (RDF 1.2) Compliance Verification Suite.
@@ -62,30 +64,80 @@ import org.tripatha.api.domain.RyaSchema;
  *   <li>SPARQL 1.2 / RDF 1.2 (triple terms {@code <<( s p o )>>}, reifiers {@code << s p o >>}, annotations {@code {| p o |}}, {@code TRIPLE()}, {@code SUBJECT()}, {@code PREDICATE()}, {@code OBJECT()}, {@code isTRIPLE()}, directional language tags {@code @ar--rtl}, {@code LANGDIR()}, {@code hasLANGDIR()}, {@code STRLANGDIR()})</li>
  * </ol>
  */
-class W3cSparqlComplianceIT extends RyaSailITBase {
+class W3cSparqlComplianceIT {
     private static final ValueFactory VF = SimpleValueFactory.getInstance();
     private static final String EX = "http://example.org/w3c/";
 
-    private SailRepository repo;
-    private SailRepositoryConnection conn;
-
-    @BeforeEach
-    void openRepo() throws Exception {
-        repo = new SailRepository(newStore(newConf(), false));
-        repo.init();
-        conn = repo.getConnection();
-        seedDataset();
+    /** Default non-transactional mode. */
+    @Nested
+    class DefaultMode extends Cases {
     }
 
-    @AfterEach
-    void closeRepo() {
-        if (conn != null) {
-            conn.close();
+    /** Active uncommitted ACID transaction mode ({@code tx.enabled=true}). */
+    @Nested
+    class ActiveTransactionMode extends Cases {
+        @Override
+        protected StoreRdfConfiguration complianceConf() {
+            final StoreRdfConfiguration conf = newConf();
+            conf.setTxEnabled(true);
+            conf.setTxJournal(true);
+            return conf;
         }
-        if (repo != null) {
-            repo.shutDown();
+
+        @Override
+        protected boolean keepTransactionOpen() {
+            return true;
         }
     }
+
+    /** Entity-index and aggressive merge-join mode. */
+    @Nested
+    class EntityIndexMode extends Cases {
+        @Override
+        protected StoreRdfConfiguration complianceConf() {
+            final StoreRdfConfiguration conf = newConf();
+            conf.setEntityIndex(true);
+            conf.setJoinMergeRatio(1_000_000);
+            conf.setJoinMergeSingle(1);
+            return conf;
+        }
+    }
+
+    abstract static class Cases extends RyaSailITBase {
+        private SailRepository repo;
+        private SailRepositoryConnection conn;
+
+        protected StoreRdfConfiguration complianceConf() {
+            return newConf();
+        }
+
+        protected boolean keepTransactionOpen() {
+            return false;
+        }
+
+        @BeforeEach
+        void openRepo() throws Exception {
+            repo = new SailRepository(newStore(complianceConf(), false));
+            repo.init();
+            conn = repo.getConnection();
+            if (keepTransactionOpen()) {
+                conn.begin();
+            }
+            seedDataset();
+        }
+
+        @AfterEach
+        void closeRepo() {
+            if (conn != null) {
+                if (conn.isActive()) {
+                    conn.commit();
+                }
+                conn.close();
+            }
+            if (repo != null) {
+                repo.shutDown();
+            }
+        }
 
     private void seedDataset() {
         final String update = """
@@ -576,5 +628,6 @@ class W3cSparqlComplianceIT extends RyaSailITBase {
             }
         }
         return out;
+    }
     }
 }

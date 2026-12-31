@@ -75,6 +75,12 @@
             <artifactId>rdf4j-rio-nquads</artifactId>
             <scope>test</scope>
         </dependency>
+        <dependency>
+            <!-- W3cManifestRunner compares Tripatha against RDF4J MemoryStore. -->
+            <groupId>org.eclipse.rdf4j</groupId>
+            <artifactId>rdf4j-sail-memory</artifactId>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 
     <build>

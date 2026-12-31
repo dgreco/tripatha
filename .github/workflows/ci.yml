@@ -60,7 +60,7 @@ jobs:
         run: |
           # One file per bash -n: with several, it checks the first and passes the others to it as arguments.
           for f in tripatha.loader/run.sh tripatha.loader/configure.sh tripatha.sparql/configure.sh \
-            tripatha.loader/bench.sh tripatha.loader/compare.sh tripatha.loader/compare-bsbm.sh \
+            tripatha.loader/bench.sh tripatha.loader/compliance.sh tripatha.loader/compare.sh tripatha.loader/compare-bsbm.sh \
             tripatha.loader/compare-concurrent.sh tripatha.loader/compare-rdf12.sh \
             tripatha.loader/compare-lubm.sh tripatha.loader/compare-search.sh \
             examples/http-recipes.sh \
@@ -230,6 +230,38 @@ jobs:
             */target/surefire-reports/
             */target/failsafe-reports/
           retention-days: 14
+
+  w3c-compliance:
+    name: W3C RDF & SPARQL compliance (RocksDB)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      W3C_RDF_TESTS_SHA: d50a26826f57e04c356d5c30f47fc03125d2a370
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - uses: actions/cache@v6
+        with:
+          path: ~/.m2/repository
+          key: maven-w3c-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-w3c-
+
+      - name: Checkout pinned w3c/rdf-tests
+        run: |
+          mkdir -p "$RUNNER_TEMP/w3c-rdf-tests"
+          git -C "$RUNNER_TEMP/w3c-rdf-tests" init
+          git -C "$RUNNER_TEMP/w3c-rdf-tests" remote add origin https://github.com/w3c/rdf-tests.git
+          git -C "$RUNNER_TEMP/w3c-rdf-tests" fetch --depth 1 origin "$W3C_RDF_TESTS_SHA"
+          git -C "$RUNNER_TEMP/w3c-rdf-tests" checkout --detach FETCH_HEAD
+
+      - name: Run W3C RDF 1.1/1.2 & SPARQL 1.0/1.1/1.2 compliance suites
+        run: |
+          tripatha.loader/compliance.sh --build --rdf-tests "$RUNNER_TEMP/w3c-rdf-tests"
 
   native:
     name: Native executable (RocksDB)

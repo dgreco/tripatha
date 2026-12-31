@@ -132,44 +132,127 @@ public final class W3cManifestRunner {
     private final Path rootDir;
     private final Map<String, Counters> bySuite = new TreeMap<>();
     private final List<String> failures = new ArrayList<>();
+    private final Set<String> passedIds = new java.util.LinkedHashSet<>();
+    private final Map<String, String> failedById = new LinkedHashMap<>();
     private final Path tempDb;
     private final boolean useMemory;
+    private final boolean txEnabled;
+    private final boolean entityIndex;
+    private final String onlyPrefix;
     private RocksStore rocksStore;
     private SailRepository repo;
     private int testSeq;
 
-    private W3cManifestRunner(final Path rootDir, final Path tempDb, final boolean useMemory) {
+    private W3cManifestRunner(final Path rootDir, final Path tempDb, final boolean useMemory,
+            final boolean txEnabled, final boolean entityIndex, final String onlyPrefix) {
         this.rootDir = rootDir;
         this.tempDb = tempDb;
         this.useMemory = useMemory;
+        this.txEnabled = txEnabled;
+        this.entityIndex = entityIndex;
+        this.onlyPrefix = onlyPrefix;
     }
 
     public static void main(final String[] args) throws Exception {
         Path rdfTests = Path.of("/tmp/w3c-rdf-tests");
         boolean verbose = false;
         boolean useMemory = false;
+        boolean txEnabled = false;
+        boolean entityIndex = false;
+        boolean compareMemory = false;
+        boolean failOnDelta = false;
+        String onlyPrefix = null;
+        Path allowlistPath = null;
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
                 case "--rdf-tests" -> rdfTests = Path.of(args[++i]);
                 case "--verbose" -> verbose = true;
                 case "--memory" -> useMemory = true;
+                case "--tx" -> txEnabled = true;
+                case "--entity-index" -> entityIndex = true;
+                case "--compare-memory" -> compareMemory = true;
+                case "--fail-on-delta" -> failOnDelta = true;
+                case "--only" -> onlyPrefix = args[++i];
+                case "--allowlist" -> allowlistPath = Path.of(args[++i]);
                 default -> throw new IllegalArgumentException("Unknown arg: " + args[i]);
             }
         }
         final Path tempDir = Files.createTempDirectory("tripatha-w3c-");
         try {
-            final W3cManifestRunner runner = new W3cManifestRunner(rdfTests, tempDir.resolve("db"), useMemory);
-            runner.initStore();
-            try {
-                runner.runManifest(rdfTests.resolve("sparql/sparql11/manifest-sparql11-query.ttl"), "sparql11-query");
-                runner.runManifest(rdfTests.resolve("sparql/sparql11/manifest-sparql11-update.ttl"), "sparql11-update");
-                runner.runManifest(rdfTests.resolve("sparql/sparql12/manifest.ttl"), "sparql12");
-            } finally {
-                runner.closeStore();
-            }
+            final W3cManifestRunner runner = new W3cManifestRunner(
+                    rdfTests, tempDir.resolve("db"), useMemory, txEnabled, entityIndex, onlyPrefix);
+            runner.runAll();
             runner.printReport(verbose);
+
+            if (compareMemory && !useMemory) {
+                final W3cManifestRunner mem = new W3cManifestRunner(
+                        rdfTests, tempDir.resolve("mem"), true, false, false, onlyPrefix);
+                mem.runAll();
+
+                final Set<String> allowlist = loadAllowlist(allowlistPath);
+                final List<String> tripathaOnlyFails = new ArrayList<>();
+                final List<String> unexpectedFails = new ArrayList<>();
+                final List<String> tripathaWins = new ArrayList<>();
+
+                for (final Map.Entry<String, String> e : runner.failedById.entrySet()) {
+                    if (mem.passedIds.contains(e.getKey())) {
+                        tripathaOnlyFails.add(e.getKey() + " " + e.getValue());
+                        if (!allowlist.contains(e.getKey())) {
+                            unexpectedFails.add(e.getKey() + " " + e.getValue());
+                        }
+                    }
+                }
+                for (final String id : runner.passedIds) {
+                    if (mem.failedById.containsKey(id)) {
+                        tripathaWins.add(id);
+                    }
+                }
+                System.out.println("\n=== Comparison vs RDF4J MemoryStore ===");
+                System.out.println("Tripatha wins over MemoryStore: " + tripathaWins.size());
+                if (verbose) {
+                    for (final String w : tripathaWins) {
+                        System.out.println("  + " + w);
+                    }
+                }
+                System.out.println("Tripatha-only failures (MemoryStore passed): " + tripathaOnlyFails.size());
+                for (final String f : tripathaOnlyFails) {
+                    System.out.println("  - " + f);
+                }
+                if (failOnDelta && !unexpectedFails.isEmpty()) {
+                    System.err.println("\nFAIL: " + unexpectedFails.size()
+                            + " unexpected Tripatha-only failure(s) vs RDF4J MemoryStore.");
+                    System.exit(1);
+                }
+            }
         } finally {
             deleteTree(tempDir);
+        }
+    }
+
+    private static Set<String> loadAllowlist(final Path path) throws IOException {
+        final Set<String> out = new java.util.HashSet<>();
+        if (path == null || !Files.exists(path)) {
+            return out;
+        }
+        for (final String raw : Files.readAllLines(path, StandardCharsets.UTF_8)) {
+            final String line = raw.trim();
+            if (!line.isEmpty() && !line.startsWith("#")) {
+                out.add(line);
+            }
+        }
+        return out;
+    }
+
+    private void runAll() throws Exception {
+        initStore();
+        try {
+            runManifest(rootDir.resolve("sparql/sparql10/manifest-evaluation.ttl"), "sparql10-eval");
+            runManifest(rootDir.resolve("sparql/sparql10/manifest-syntax.ttl"), "sparql10-syntax");
+            runManifest(rootDir.resolve("sparql/sparql11/manifest-sparql11-query.ttl"), "sparql11-query");
+            runManifest(rootDir.resolve("sparql/sparql11/manifest-sparql11-update.ttl"), "sparql11-update");
+            runManifest(rootDir.resolve("sparql/sparql12/manifest.ttl"), "sparql12");
+        } finally {
+            closeStore();
         }
     }
 
@@ -191,7 +274,8 @@ public final class W3cManifestRunner {
         conf.setMaintainStats(true);
         conf.setUseStats(true);
         conf.setInfer(false);
-        conf.setEntityIndex(false);
+        conf.setEntityIndex(entityIndex);
+        conf.setTxEnabled(txEnabled);
         repo = RyaSailFactory.createRepository(rocksStore, conf);
     }
 
@@ -231,6 +315,9 @@ public final class W3cManifestRunner {
 
         // Execute mf:entries in order
         final String suiteKey = topLabel + "/" + dirName;
+        if (onlyPrefix != null && !suiteKey.startsWith(onlyPrefix)) {
+            return;
+        }
         for (final Statement st : m.getStatements(null, MF_ENTRIES, null)) {
             final List<Value> entries = RDFCollections.asValues(m, (Resource) st.getObject(), new ArrayList<>());
             for (final Value v : entries) {
@@ -263,6 +350,18 @@ public final class W3cManifestRunner {
         }
     }
 
+    private void recordPass(final String suiteKey, final String name, final Counters c) {
+        c.passed++;
+        passedIds.add(suiteKey + " :: " + name);
+    }
+
+    private void recordFail(final String suiteKey, final String name, final Counters c, final String detail) {
+        c.failed++;
+        final String id = suiteKey + " :: " + name;
+        failedById.put(id, detail);
+        failures.add(id + " " + detail);
+    }
+
     private void runSyntaxTest(final Model m, final Resource entry, final String suiteKey, final String name,
             final Counters c, final boolean positive, final boolean isUpdate) {
         final Optional<IRI> actionIri = Models.objectIRI(m.filter(entry, MF_ACTION, null));
@@ -282,17 +381,15 @@ public final class W3cManifestRunner {
                 }
             }
             if (positive) {
-                c.passed++;
+                recordPass(suiteKey, name, c);
             } else {
-                c.failed++;
-                failures.add(suiteKey + " :: " + name + " [expected syntax error, parsed ok]");
+                recordFail(suiteKey, name, c, "[expected syntax error, parsed ok]");
             }
         } catch (final Exception e) {
             if (!positive) {
-                c.passed++;
+                recordPass(suiteKey, name, c);
             } else {
-                c.failed++;
-                failures.add(suiteKey + " :: " + name + " [syntax parse failed: " + shortMsg(e) + "]");
+                recordFail(suiteKey, name, c, "[syntax parse failed: " + shortMsg(e) + "]");
             }
         }
     }
@@ -314,6 +411,9 @@ public final class W3cManifestRunner {
         try {
             clearStore();
             try (SailRepositoryConnection conn = repo.getConnection()) {
+                if (txEnabled) {
+                    conn.begin();
+                }
                 final List<IRI> loadedNamed = new ArrayList<>();
                 // Load default graph data
                 for (final IRI dataIri : Models.objectIRIs(m.filter(action, QT_DATA, null))) {
@@ -354,14 +454,23 @@ public final class W3cManifestRunner {
                 final Path resultFile = uriToPath(resultOpt.get());
 
                 final boolean ok;
+                String mismatchDetail = "[result mismatch]";
                 if (q instanceof TupleQuery tq) {
                     final MutableTupleQueryResult actual = normalizeBnodes(tq.evaluate());
                     final MutableTupleQueryResult expected = readExpectedTupleResult(resultFile);
                     ok = QueryResults.equals(actual, expected);
+                    if (!ok) {
+                        actual.beforeFirst();
+                        expected.beforeFirst();
+                        mismatchDetail = "[result mismatch: expected=" + toList(expected) + " actual=" + toList(actual) + "]";
+                    }
                 } else if (q instanceof BooleanQuery bq) {
                     final boolean actual = bq.evaluate();
                     final boolean expected = readExpectedBooleanResult(resultFile);
                     ok = actual == expected;
+                    if (!ok) {
+                        mismatchDetail = "[result mismatch: expected=" + expected + " actual=" + actual + "]";
+                    }
                 } else if (q instanceof GraphQuery gq) {
                     final Model actual = normalizeGraphBnodes(gq.evaluate());
                     final Model expected = readRdfFile(resultFile);
@@ -371,15 +480,16 @@ public final class W3cManifestRunner {
                     return;
                 }
                 if (ok) {
-                    c.passed++;
+                    recordPass(suiteKey, name, c);
                 } else {
-                    c.failed++;
-                    failures.add(suiteKey + " :: " + name + " [result mismatch]");
+                    recordFail(suiteKey, name, c, mismatchDetail);
+                }
+                if (txEnabled && conn.isActive()) {
+                    conn.commit();
                 }
             }
         } catch (final Exception e) {
-            c.failed++;
-            failures.add(suiteKey + " :: " + name + " [" + shortMsg(e) + "]");
+            recordFail(suiteKey, name, c, "[" + shortMsg(e) + "]");
         }
     }
 
@@ -470,15 +580,13 @@ public final class W3cManifestRunner {
                     }
                 }
                 if (ok) {
-                    c.passed++;
+                    recordPass(suiteKey, name, c);
                 } else {
-                    c.failed++;
-                    failures.add(suiteKey + " :: " + name + " [update state mismatch]");
+                    recordFail(suiteKey, name, c, "[update state mismatch]");
                 }
             }
         } catch (final Exception e) {
-            c.failed++;
-            failures.add(suiteKey + " :: " + name + " [" + shortMsg(e) + "]");
+            recordFail(suiteKey, name, c, "[" + shortMsg(e) + "]");
         }
     }
 
@@ -634,6 +742,14 @@ public final class W3cManifestRunner {
                     normalizeVal(t.getObject(), bnodes));
         }
         return v;
+    }
+
+    private static List<BindingSet> toList(final MutableTupleQueryResult res) {
+        final List<BindingSet> out = new ArrayList<>();
+        while (res.hasNext()) {
+            out.add(res.next());
+        }
+        return out;
     }
 
     private static Path uriToPath(final IRI iri) {
