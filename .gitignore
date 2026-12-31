@@ -78,6 +78,3 @@ tripatha-loader-*.progress
 cluster-tx-reports/
 tripatha-sparql.sh
 accumulo-client.properties
-
-# Archify diagrams and code analysis output
-.archify/
